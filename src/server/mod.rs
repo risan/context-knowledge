@@ -1,4 +1,5 @@
 pub mod jobs;
+pub mod memory;
 pub mod owner;
 pub mod routes;
 
@@ -14,7 +15,8 @@ use axum::{Json, Router};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::ErrorBody;
-use crate::config::{JobSettings, ServerConfig, check_listen_address};
+use crate::config::{EmbeddingModel, JobSettings, ServerConfig, check_listen_address};
+use crate::embedding::{EngineState, Semantic};
 use crate::model;
 use crate::server::owner::OwnerGate;
 use crate::store::jobs::BUILTIN_WORKER;
@@ -25,6 +27,7 @@ pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub owner_gate: Arc<OwnerGate>,
     pub jobs: Arc<JobSettings>,
+    pub semantic: Arc<Semantic>,
 }
 
 #[derive(Clone)]
@@ -221,12 +224,26 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
     runtime.block_on(run(config, store))
 }
 
-async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
+async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
     let settings = Arc::new(config.jobs.clone());
+    let initial = match config.embedding.model {
+        EmbeddingModel::None => EngineState::Disabled,
+        _ => EngineState::Loading,
+    };
+    let semantic = Semantic::new(config.embedding.model.name(), initial);
+    store.set_semantic(Arc::clone(&semantic));
+    let embedding_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::embedding::sync::start(
+        config.db.clone(),
+        config.embedding.clone(),
+        Arc::clone(&semantic),
+        Arc::clone(&embedding_stop),
+    );
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
         owner_gate: Arc::new(OwnerGate::new()),
         jobs: Arc::clone(&settings),
+        semantic,
     };
     let app = router(state.clone());
 
@@ -298,6 +315,7 @@ async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
     if let Some(stop) = &worker_stop {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    embedding_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = shutdown_tx.send(true);
     for task in tasks {
         match task.await {

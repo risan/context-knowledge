@@ -2,7 +2,8 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::api::{
-    CollectionStatus, Direction, JobsStatus, RecordView, RelatedItem, SearchHit, StatusResponse,
+    CollectionStatus, Direction, EmbeddingStatus, JobsStatus, ProcessStatus, RecordView,
+    RelatedItem, SearchHit, StatusResponse,
 };
 use crate::model::{Author, Source, Status};
 
@@ -273,6 +274,36 @@ pub fn status_text(server: &str, status: &StatusResponse, client_version: &str) 
         counts.conflict,
         counts.archived
     )
+}
+
+pub fn embedding_text(status: &EmbeddingStatus) -> String {
+    let mut text = format!(
+        "embedding: {} {}; {} indexed, {} pending",
+        status.model,
+        status.state.as_str(),
+        status.indexed,
+        status.pending
+    );
+    match status.state {
+        crate::api::EmbeddingState::Missing => {
+            text.push_str(" — run ck model install on the server host");
+        }
+        crate::api::EmbeddingState::Failed => {
+            if let Some(error) = &status.error {
+                text.push_str(&format!(": {error}"));
+            }
+        }
+        _ => {}
+    }
+
+    text
+}
+
+pub fn process_text(status: &ProcessStatus) -> String {
+    let mib = status.rss_bytes as f64 / (1024.0 * 1024.0);
+    let peak = status.peak_rss_bytes as f64 / (1024.0 * 1024.0);
+
+    format!("server memory: {mib:.1} MB resident, peak {peak:.1} MB")
 }
 
 fn job_identity(job: &crate::api::JobView) -> String {
@@ -655,6 +686,8 @@ mod tests {
             },
             collection: CollectionStatus::default(),
             jobs: JobsStatus::default(),
+            embedding: None,
+            process: None,
         };
 
         let text = status_text("http://127.0.0.1:7878", &response, "0.1.0");

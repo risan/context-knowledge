@@ -1,6 +1,7 @@
 pub mod index;
 pub mod install;
 pub mod static_model;
+pub mod sync;
 pub mod test_hash;
 pub mod wordpiece;
 
@@ -82,6 +83,57 @@ pub fn record_text(title: &str, aliases: &str, body: &str) -> String {
         .chars()
         .take(MAX_EMBED_CHARS)
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) struct GatedEmbedder {
+    inner: crate::embedding::test_hash::TestHash,
+    sender: std::sync::mpsc::Sender<String>,
+    permits: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+impl GatedEmbedder {
+    pub(crate) fn new() -> (
+        Self,
+        std::sync::mpsc::Receiver<String>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (sender, texts) = std::sync::mpsc::channel();
+        let (permits, receiver) = std::sync::mpsc::channel();
+
+        (
+            GatedEmbedder {
+                inner: crate::embedding::test_hash::TestHash::new(&[]),
+                sender,
+                permits: std::sync::Mutex::new(receiver),
+            },
+            texts,
+            permits,
+        )
+    }
+}
+
+#[cfg(test)]
+impl Embedder for GatedEmbedder {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+
+    fn embed(&self, text: &str) -> Option<Embedding> {
+        let _ = self.sender.send(text.to_string());
+        let permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = permits.recv();
+
+        self.inner.embed(text)
+    }
 }
 
 #[cfg(test)]
@@ -386,6 +438,34 @@ impl Semantic {
             .as_mut()
         {
             engine.index.apply(changes);
+        }
+    }
+
+    pub fn status(&self, pending: i64) -> crate::api::EmbeddingStatus {
+        let state = self.state();
+        let embedder = self.embedder();
+        let model = match &embedder {
+            Some(embedder) => embedder.model_id().to_string(),
+            None => self.model.clone(),
+        };
+
+        crate::api::EmbeddingStatus {
+            model,
+            state: match &state {
+                EngineState::Disabled => crate::api::EmbeddingState::Disabled,
+                EngineState::Missing => crate::api::EmbeddingState::Missing,
+                EngineState::Loading => crate::api::EmbeddingState::Loading,
+                EngineState::Indexing => crate::api::EmbeddingState::Indexing,
+                EngineState::Ready => crate::api::EmbeddingState::Ready,
+                EngineState::Failed(_) => crate::api::EmbeddingState::Failed,
+            },
+            error: match state {
+                EngineState::Failed(error) => Some(error),
+                _ => None,
+            },
+            dims: embedder.as_ref().map(|embedder| embedder.dims()),
+            indexed: self.indexed(),
+            pending,
         }
     }
 

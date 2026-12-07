@@ -41,6 +41,8 @@ pub fn status(
             "records": status.records,
             "collection": collection,
             "jobs": status.jobs,
+            "embedding": status.embedding,
+            "process": status.process,
         });
         println!("{}", serde_json::to_string(&body).expect("a JSON body"));
 
@@ -56,6 +58,12 @@ pub fn status(
         output::collection_text(&status.collection, crate::model::now())
     );
     print!("{}", output::jobs_text(&status.jobs));
+    if let Some(embedding) = &status.embedding {
+        println!("{}", output::embedding_text(embedding));
+    }
+    if let Some(process) = &status.process {
+        println!("{}", output::process_text(process));
+    }
     if let Some((report, delivery_error)) = local_run {
         let mut line = format!(
             "collect (this machine): last run {} {}",

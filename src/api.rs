@@ -159,6 +159,50 @@ pub struct StatusResponse {
     pub collection: CollectionStatus,
     #[serde(default)]
     pub jobs: JobsStatus,
+    #[serde(default)]
+    pub embedding: Option<EmbeddingStatus>,
+    #[serde(default)]
+    pub process: Option<ProcessStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingState {
+    Disabled,
+    Missing,
+    Loading,
+    Indexing,
+    Ready,
+    Failed,
+}
+
+impl EmbeddingState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EmbeddingState::Disabled => "disabled",
+            EmbeddingState::Missing => "missing",
+            EmbeddingState::Loading => "loading",
+            EmbeddingState::Indexing => "indexing",
+            EmbeddingState::Ready => "ready",
+            EmbeddingState::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingStatus {
+    pub model: String,
+    pub state: EmbeddingState,
+    pub error: Option<String>,
+    pub dims: Option<usize>,
+    pub indexed: i64,
+    pub pending: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessStatus {
+    pub rss_bytes: u64,
+    pub peak_rss_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -33,6 +33,9 @@ pub async fn status(
     .await?;
     let sessions = run_store(&state, move |store| store.session_counts()).await?;
     let runs = run_store(&state, move |store| store.collect_runs()).await?;
+    let pending = run_store(&state, move |store| store.embedding_pending()).await?;
+    let embedding = state.semantic.status(pending);
+    let process = crate::server::memory::process_memory();
 
     Ok(Json(StatusResponse {
         server_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -40,6 +43,8 @@ pub async fn status(
         records,
         collection: crate::api::CollectionStatus { sessions, runs },
         jobs,
+        embedding: Some(embedding),
+        process,
     }))
 }
 

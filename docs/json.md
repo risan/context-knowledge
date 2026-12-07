@@ -67,6 +67,13 @@ A refused HTTP request answers with:
   `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs. The
   `pending`, `running` and `failed` arrays hold `JobView` objects, described
   under `Job API`.
+- `embedding` — the embedding engine: `model` (the installed model's id, or the
+  configured name before it loads), `state` (`disabled`, `missing`, `loading`,
+  `indexing`, `ready` or `failed`), `error` (the failure, or `null`), `dims`
+  (or `null` before an embedder is installed), `indexed` (records in the vector
+  index) and `pending` (records waiting to be embedded).
+- `process` — the server process's memory: `rss_bytes` resident and
+  `peak_rss_bytes` since it started, or `null` when `/proc` is unavailable.
 
 ## `ck search --json`
 
