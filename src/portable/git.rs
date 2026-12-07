@@ -113,7 +113,11 @@ pub fn check_push_target(dir: &Path) -> Result<(), String> {
         ));
     }
 
-    let staged = run_git(dir, &["diff", "--cached", "--name-only", "-z"])?;
+    // --no-renames: a staged rename into records/ must still show its source.
+    let staged = run_git(
+        dir,
+        &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+    )?;
     if !staged.status.success() {
         return Err(git_error(&staged));
     }

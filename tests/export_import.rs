@@ -1259,6 +1259,56 @@ fn push_refuses_unrelated_staged_changes() {
 }
 
 #[test]
+fn push_refuses_a_staged_rename_into_the_export() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        create(&mut store, "Renamed", "body", "global");
+    }
+    let (remote, export) = clone_pair(server.root());
+    let first = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    std::fs::write(export.join("notes.txt"), b"notes").unwrap();
+    git_ok(server.root(), &export, &["add", "notes.txt"]);
+    git_ok(
+        server.root(),
+        &export,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "notes",
+        ],
+    );
+    git_ok(server.root(), &export, &["push", "-q", "origin", "HEAD"]);
+    git_ok(
+        server.root(),
+        &export,
+        &["mv", "notes.txt", "records/global/notes.txt"],
+    );
+
+    let output = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("staged changes outside the export (notes.txt)"),
+        "{stderr}"
+    );
+    assert!(export.join("records/global/notes.txt").is_file());
+    assert_eq!(commit_count(server.root(), &export), 2);
+    assert_eq!(commit_count(server.root(), &remote), 2);
+}
+
+#[test]
 fn fresh_clone_imports_byte_for_byte() {
     let server = TestServer::start();
     let seeded = {
