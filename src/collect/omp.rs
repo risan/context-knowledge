@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::claude::note_error;
 use super::jsonl::JsonlReader;
 use super::state::CollectState;
 use super::{
@@ -29,6 +30,16 @@ struct OmpLine {
     timestamp: Option<String>,
     #[serde(default)]
     message: Option<OmpMessage>,
+}
+
+/// Only the type and format version of a record, read when the whole record
+/// does not parse, so a newer `session` record stops the read (D8).
+#[derive(Debug, Deserialize)]
+struct OmpVersion {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    version: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,6 +91,12 @@ fn file_name(path: &Path) -> String {
         .to_string()
 }
 
+fn file_name_of(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+}
+
 fn file_stem(path: &Path) -> Option<String> {
     path.file_stem()
         .and_then(|stem| stem.to_str())
@@ -104,8 +121,13 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
     let mut children = Vec::new();
 
     for encoded in &encoded_dirs {
-        let Ok(files) = child_files(encoded) else {
-            continue;
+        let files = match child_files(encoded) {
+            Ok(files) => files,
+            Err(error) => {
+                note_error(&mut discovery, encoded, error);
+
+                Vec::new()
+            }
         };
         for file in files {
             if !is_jsonl(&file) {
@@ -117,19 +139,32 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
                 roots.insert(stem, header);
             }
         }
-        let Ok(dirs) = child_dirs(encoded) else {
-            continue;
+
+        let dirs = match child_dirs(encoded) {
+            Ok(dirs) => dirs,
+            Err(error) => {
+                note_error(&mut discovery, encoded, error);
+
+                continue;
+            }
         };
         for dir in dirs {
-            let Some(stem) = file_stem(&dir) else {
+            // The directory is named after the root file's whole stem, which
+            // can itself contain dots, so its full name is the key.
+            let Some(name) = file_name_of(&dir) else {
                 continue;
             };
-            let Ok(files) = child_files(&dir) else {
-                continue;
+            let files = match child_files(&dir) {
+                Ok(files) => files,
+                Err(error) => {
+                    note_error(&mut discovery, &dir, error);
+
+                    continue;
+                }
             };
             for file in files {
                 if is_jsonl(&file) {
-                    children.push((file, stem.clone()));
+                    children.push((file, name.clone()));
                 }
             }
         }
@@ -240,7 +275,8 @@ fn add_root(path: &Path, state: &CollectState, discovery: &mut Discovery) -> Opt
         });
         discovery.unknown_headers.push(header.clone());
 
-        return None;
+        // Still the parent of its children, which follow its scope (D7).
+        return Some(header);
     }
 
     discovery.found.push(Found {
@@ -332,6 +368,17 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
         let parsed: OmpLine = match reader.parse(&line) {
             Ok(parsed) => parsed,
             Err(_) => {
+                let newer = reader.parse::<OmpVersion>(&line).ok().and_then(|envelope| {
+                    envelope.version.filter(|version| {
+                        envelope.kind.as_deref() == Some("session") && *version > OMP_KNOWN_FORMAT
+                    })
+                });
+                if let Some(version) = newer {
+                    read.unknown_version = Some(version.to_string());
+                    read.end = line_start;
+
+                    break;
+                }
                 read.malformed += 1;
                 read.end = line_end;
 
@@ -367,15 +414,19 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
             .and_then(timestamp_from_millis)
             .or_else(|| parsed.timestamp.as_deref().and_then(parse_timestamp));
         let mut turns = Vec::new();
+        let reads_content = matches!(role, "user" | "assistant" | "toolResult");
+        if reads_content && message.content.is_none() {
+            read.malformed += 1;
+        }
 
         match role {
             "user" => {
                 if let Some(text) = message.content.as_ref().and_then(content_text) {
-                    let assistant = child || message.attribution.as_deref() == Some("agent");
-                    let author = if assistant {
-                        Author::Assistant
-                    } else {
+                    let typed = matches!(message.attribution.as_deref(), None | Some("user"));
+                    let author = if typed && !child {
                         Author::User
+                    } else {
+                        Author::Assistant
                     };
                     if let Some(turn) = make_turn(author, at, text) {
                         turns.push(turn);
@@ -555,6 +606,27 @@ mod tests {
     }
 
     #[test]
+    fn unknown_attribution_is_not_user() {
+        let temp = temp();
+        let path = temp.path().join("-work-widgets/2026_x/o1.jsonl");
+        let mut typed = message("m1", "user", json!([{"type":"text","text":"typed"}]));
+        typed["message"]["attribution"] = json!("user");
+        let mut other = message("m2", "user", json!([{"type":"text","text":"from a hook"}]));
+        other["message"]["attribution"] = json!("hook");
+        write_lines(&path, &[session("o1", "/work/widgets"), typed, other]);
+
+        let read = read(&path, 0, false);
+
+        assert_eq!(
+            turns(&read),
+            vec![
+                (Author::User, "typed".to_string()),
+                (Author::Assistant, "from a hook".to_string())
+            ]
+        );
+    }
+
+    #[test]
     fn custom_messages_and_other_roles_are_skipped() {
         let temp = temp();
         let path = temp.path().join("-work-widgets/2026_x/o1.jsonl");
@@ -626,6 +698,53 @@ mod tests {
             turns(&read_turns(&SourceRef::File(child_path(&discovery)), 0, true).unwrap()),
             vec![(Author::Assistant, "prompt".to_string())]
         );
+    }
+
+    #[test]
+    fn child_of_a_dotted_root_name_finds_its_parent() {
+        let temp = temp();
+        let root = temp.path().join("sessions");
+        let encoded = root.join("-work-widgets");
+        let root_file = encoded.join("2026-12-01T10-00-00.123Z_root1.jsonl");
+        write_lines(&root_file, &[session("root1", "/work/widgets")]);
+        let child = encoded.join("2026-12-01T10-00-00.123Z_root1/Agent.jsonl");
+        write_lines(&child, &[session("child1", "/work/widgets")]);
+
+        let mut state = CollectState::open_in_memory().unwrap();
+        let discovery = discover(&root, &mut state);
+
+        let child = discovery
+            .found
+            .iter()
+            .find(|found| found.header.child)
+            .expect("the child is found");
+        assert_eq!(child.header.parent.as_deref(), Some("root1"));
+    }
+
+    #[test]
+    fn unknown_format_root_is_still_the_parent_of_its_child() {
+        let temp = temp();
+        let root = temp.path().join("sessions");
+        let encoded = root.join("-work-widgets");
+        let mut newer = session("root1", "/work/widgets");
+        newer["version"] = json!(4);
+        write_lines(&encoded.join("2026_x.jsonl"), &[newer]);
+        write_lines(
+            &encoded.join("2026_x/Agent.jsonl"),
+            &[session("child1", "/work/widgets")],
+        );
+
+        let mut state = CollectState::open_in_memory().unwrap();
+        let discovery = discover(&root, &mut state);
+
+        assert_eq!(discovery.unknown.len(), 1);
+        assert_eq!(discovery.unknown_headers[0].native_id, "root1");
+        let child = discovery
+            .found
+            .iter()
+            .find(|found| found.header.child)
+            .expect("the child is found");
+        assert_eq!(child.header.parent.as_deref(), Some("root1"));
     }
 
     fn child_path(discovery: &crate::collect::Discovery) -> std::path::PathBuf {

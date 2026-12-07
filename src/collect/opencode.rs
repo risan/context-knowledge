@@ -261,7 +261,10 @@ fn read_in_transaction(
             }
         }
         let parts = if kind == "assistant" && data.content.as_ref().is_none_or(Vec::is_empty) {
-            load_parts(&transaction, &message_id)?
+            let (parts, malformed) = load_parts(&transaction, &message_id)?;
+            read.malformed += malformed;
+
+            parts
         } else {
             Vec::new()
         };
@@ -299,30 +302,52 @@ fn has_later_message(
     Ok(exists != 0)
 }
 
-fn load_parts(conn: &Connection, message_id: &str) -> Result<Vec<(String, PartData)>, String> {
+struct Part {
+    kind: String,
+    data: PartData,
+    at: Option<jiff::Timestamp>,
+}
+
+/// The message's parts in order, and the number of parts whose data is not
+/// valid JSON (skipped and counted as malformed).
+fn load_parts(conn: &Connection, message_id: &str) -> Result<(Vec<Part>, i64), String> {
     let mut statement = conn
-        .prepare("SELECT type, data FROM session_part WHERE message_id = ?1 ORDER BY ordinal")
+        .prepare(
+            "SELECT type, data, time_created FROM session_part
+             WHERE message_id = ?1 ORDER BY ordinal",
+        )
         .map_err(|error| format!("cannot read the message parts: {error}"))?;
     let rows = statement
         .query_map([message_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(|error| format!("cannot read the message parts: {error}"))?;
     let mut parts = Vec::new();
+    let mut malformed = 0;
     for row in rows {
-        let (kind, data) = row.map_err(|error| format!("cannot read a message part: {error}"))?;
-        if let Ok(data) = serde_json::from_str::<PartData>(&data) {
-            parts.push((kind, data));
+        let (kind, data, created) =
+            row.map_err(|error| format!("cannot read a message part: {error}"))?;
+        match serde_json::from_str::<PartData>(&data) {
+            Ok(data) => parts.push(Part {
+                kind,
+                data,
+                at: timestamp_from_millis(created),
+            }),
+            Err(_) => malformed += 1,
         }
     }
 
-    Ok(parts)
+    Ok((parts, malformed))
 }
 
 fn message_turns(
     kind: &str,
     data: &MessageData,
-    parts: &[(String, PartData)],
+    parts: &[Part],
     child: bool,
     at: Option<jiff::Timestamp>,
 ) -> Vec<crate::model::Turn> {
@@ -361,20 +386,21 @@ fn message_turns(
                     }
                 }
             } else {
-                for (part_kind, part) in parts {
-                    match part_kind.as_str() {
+                for part in parts {
+                    match part.kind.as_str() {
                         "text" => {
-                            if let Some(text) = &part.text
-                                && let Some(turn) = make_turn(Author::Assistant, at, text.clone())
+                            if let Some(text) = &part.data.text
+                                && let Some(turn) =
+                                    make_turn(Author::Assistant, part.at, text.clone())
                             {
                                 turns.push(turn);
                             }
                         }
                         "tool" => push_tool_turns(
                             &mut turns,
-                            part.name.as_deref(),
-                            part.state.as_ref(),
-                            at,
+                            part.data.name.as_deref(),
+                            part.data.state.as_ref(),
+                            part.at,
                         ),
                         _ => {}
                     }
@@ -599,6 +625,48 @@ CREATE TABLE session_part (
             ]
         );
         assert_eq!(read.end, 1);
+        // A user message keeps its own time; a part keeps the part's time, not
+        // its message's (10:00:02).
+        let times: Vec<Option<jiff::Timestamp>> = read
+            .records
+            .iter()
+            .flat_map(|record| record.turns.iter().map(|turn| turn.at))
+            .collect();
+        assert_eq!(
+            times,
+            vec![
+                Some("2026-12-01T10:00:01Z".parse().unwrap()),
+                Some("2026-12-01T10:00:01Z".parse().unwrap())
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_part_is_counted_and_the_rest_read() {
+        let (_temp, db, conn) = fixture();
+        add_session(&conn, "s1", None, "2.4.5", "2026-12-01T10:00:00Z");
+        add_message(
+            &conn,
+            "m1",
+            "s1",
+            "assistant",
+            0,
+            "2026-12-01T10:00:01Z",
+            json!({"time":{"created":millis("2026-12-01T10:00:01Z"),"completed":millis("2026-12-01T10:00:02Z")}}),
+        );
+        conn.execute(
+            "INSERT INTO session_part
+             (message_id, session_id, ordinal, type, time_created, time_updated, data)
+             VALUES ('m1', 's1', 0, 'text', 0, 0, '{not json')",
+            [],
+        )
+        .unwrap();
+        add_part(&conn, "m1", "s1", 1, "text", json!({"text":"kept"}));
+
+        let read = read_turns(&source(&db, "s1"), -1, false).unwrap();
+
+        assert_eq!(turns(&read), vec![(Author::Assistant, "kept".to_string())]);
+        assert_eq!(read.malformed, 1);
     }
 
     #[test]

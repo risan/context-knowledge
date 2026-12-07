@@ -57,6 +57,31 @@ struct CodexPayload {
     output: Option<ContentValue>,
 }
 
+/// Only the type and CLI version of a line, read when the whole line does not
+/// parse, so a newer `session_meta` stops the read (D8).
+#[derive(Debug, Deserialize)]
+struct CodexVersion {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    payload: Option<CodexVersionPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexVersionPayload {
+    #[serde(default)]
+    cli_version: Option<String>,
+}
+
+fn newer_version(version: Option<&str>) -> Option<String> {
+    let version = version?;
+    if major_version(version)? > CODEX_KNOWN_MAJOR {
+        return Some(version.to_string());
+    }
+
+    None
+}
+
 #[derive(Debug, Deserialize)]
 struct CodexGit {
     #[serde(default)]
@@ -273,6 +298,18 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
         let parsed: CodexLine = match reader.parse(&line) {
             Ok(parsed) => parsed,
             Err(_) => {
+                let newer = reader
+                    .parse::<CodexVersion>(&line)
+                    .ok()
+                    .filter(|envelope| envelope.kind.as_deref() == Some("session_meta"))
+                    .and_then(|envelope| envelope.payload)
+                    .and_then(|payload| newer_version(payload.cli_version.as_deref()));
+                if let Some(version) = newer {
+                    read.unknown_version = Some(version);
+                    read.end = line_start;
+
+                    break;
+                }
                 read.malformed += 1;
                 read.end = line_end;
 
@@ -280,14 +317,14 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
             }
         };
         if parsed.kind == "session_meta"
-            && let Some(version) = parsed
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.cli_version.as_deref())
-            && let Some(major) = major_version(version)
-            && major > CODEX_KNOWN_MAJOR
+            && let Some(version) = newer_version(
+                parsed
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.cli_version.as_deref()),
+            )
         {
-            read.unknown_version = Some(version.to_string());
+            read.unknown_version = Some(version);
             read.end = line_start;
 
             break;
@@ -315,7 +352,9 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
 
                     continue;
                 };
-                if role != "developer" {
+                // Only user and assistant messages are conversation; developer,
+                // system and any other role is harness text (D6).
+                if matches!(role, "user" | "assistant") {
                     let Some(text) = payload.content.as_ref().and_then(content_text) else {
                         read.malformed += 1;
 
@@ -358,7 +397,12 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
                 true
             }
             "function_call_output" | "custom_tool_call_output" => {
-                if let Some(text) = payload.output.as_ref().and_then(content_text)
+                let Some(output) = payload.output.as_ref() else {
+                    read.malformed += 1;
+
+                    continue;
+                };
+                if let Some(text) = content_text(output)
                     && let Some(turn) = make_turn(Author::Tool, at, text)
                 {
                     turns.push(turn);
@@ -723,6 +767,54 @@ mod tests {
         assert_eq!(turns(&read), vec![(Author::User, "hi".to_string())]);
         assert_eq!(read.unknown_version.as_deref(), Some("1.0.0"));
         assert_eq!(read.end, newer_line_start);
+    }
+
+    #[test]
+    fn later_session_meta_with_a_changed_shape_stops_the_read() {
+        let temp = temp();
+        let path = temp.path().join("2026/12/08/rollout-a.jsonl");
+        let mut newer = session_meta("c1", None, json!("exec"), None);
+        newer["payload"]["cli_version"] = json!("1.0.0");
+        newer["payload"]["git"] = json!("now a string");
+        let newer_line = newer.to_string();
+        write_lines(
+            &path,
+            &[
+                session_meta("c1", None, json!("exec"), None),
+                response_item("2026-12-01T10:00:01Z", message("user", "hi")),
+                newer,
+            ],
+        );
+        let newer_line_start = {
+            let text = std::fs::read_to_string(&path).unwrap();
+            text.find(&newer_line).unwrap() as i64
+        };
+
+        let read = read(&path, 0);
+
+        assert_eq!(turns(&read), vec![(Author::User, "hi".to_string())]);
+        assert_eq!(read.unknown_version.as_deref(), Some("1.0.0"));
+        assert_eq!(read.end, newer_line_start);
+        assert_eq!(read.malformed, 0);
+    }
+
+    #[test]
+    fn system_and_other_roles_are_not_user_turns() {
+        let temp = temp();
+        let path = temp.path().join("2026/12/08/rollout-a.jsonl");
+        write_lines(
+            &path,
+            &[
+                session_meta("c1", None, json!("exec"), None),
+                response_item("2026-12-01T10:00:01Z", message("system", "injected")),
+                response_item("2026-12-01T10:00:02Z", message("tool", "also injected")),
+                response_item("2026-12-01T10:00:03Z", message("user", "typed")),
+            ],
+        );
+
+        let read = read(&path, 0);
+
+        assert_eq!(turns(&read), vec![(Author::User, "typed".to_string())]);
     }
 
     #[test]

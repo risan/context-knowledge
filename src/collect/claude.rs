@@ -35,6 +35,24 @@ struct ClaudeLine {
     message: Option<ClaudeMessage>,
 }
 
+/// Only the version of a line, read when the whole line does not parse: a newer
+/// version may have changed the shape, and must stop the read rather than be
+/// skipped as malformed (D8).
+#[derive(Debug, Deserialize)]
+struct ClaudeVersion {
+    #[serde(default)]
+    version: Option<String>,
+}
+
+fn newer_version(version: Option<&str>) -> Option<String> {
+    let version = version?;
+    if major_version(version)? > CLAUDE_KNOWN_MAJOR {
+        return Some(version.to_string());
+    }
+
+    None
+}
+
 #[derive(Debug, Deserialize)]
 struct ClaudeMessage {
     #[serde(default)]
@@ -88,15 +106,27 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
         }
     };
     for encoded in encoded_dirs {
-        if let Ok(files) = child_files(&encoded) {
-            for file in files {
-                if is_jsonl(&file) {
-                    add_session(&file, false, None, None, state, &mut discovery);
-                }
+        let files = match child_files(&encoded) {
+            Ok(files) => files,
+            Err(error) => {
+                note_error(&mut discovery, &encoded, error);
+
+                Vec::new()
+            }
+        };
+        for file in files {
+            if is_jsonl(&file) {
+                add_session(&file, false, None, None, state, &mut discovery);
             }
         }
-        let Ok(subdirs) = child_dirs(&encoded) else {
-            continue;
+
+        let subdirs = match child_dirs(&encoded) {
+            Ok(subdirs) => subdirs,
+            Err(error) => {
+                note_error(&mut discovery, &encoded, error);
+
+                continue;
+            }
         };
         for sid_dir in subdirs {
             let subagents = sid_dir.join("subagents");
@@ -110,8 +140,13 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
             else {
                 continue;
             };
-            let Ok(files) = child_files(&subagents) else {
-                continue;
+            let files = match child_files(&subagents) {
+                Ok(files) => files,
+                Err(error) => {
+                    note_error(&mut discovery, &subagents, error);
+
+                    continue;
+                }
             };
             for file in files {
                 if !is_jsonl(&file) {
@@ -137,6 +172,16 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
     }
 
     discovery
+}
+
+/// Keeps the first I/O error of a discovery as the harness error, so the run is
+/// `partial`. A directory removed since it was listed is not an error.
+pub(crate) fn note_error(discovery: &mut Discovery, path: &Path, error: std::io::Error) {
+    if error.kind() == std::io::ErrorKind::NotFound || discovery.error.is_some() {
+        return;
+    }
+
+    discovery.error = Some(format!("cannot read {}: {error}", path.display()));
 }
 
 fn add_session(
@@ -283,17 +328,24 @@ pub(crate) fn read_with_limit(
         let parsed: ClaudeLine = match reader.parse(&line) {
             Ok(parsed) => parsed,
             Err(_) => {
+                let version = reader
+                    .parse::<ClaudeVersion>(&line)
+                    .ok()
+                    .and_then(|envelope| newer_version(envelope.version.as_deref()));
+                if let Some(version) = version {
+                    read.unknown_version = Some(version);
+                    read.end = line_start;
+
+                    break;
+                }
                 read.malformed += 1;
                 read.end = line_end;
 
                 continue;
             }
         };
-        if let Some(version) = parsed.version.as_deref()
-            && let Some(major) = major_version(version)
-            && major > CLAUDE_KNOWN_MAJOR
-        {
-            read.unknown_version = Some(version.to_string());
+        if let Some(version) = newer_version(parsed.version.as_deref()) {
+            read.unknown_version = Some(version);
             read.end = line_start;
 
             break;
@@ -859,6 +911,35 @@ mod tests {
         );
         assert_eq!(read.unknown_version.as_deref(), Some("3.0.0"));
         assert_eq!(read.end, newer_line_start);
+    }
+
+    #[test]
+    fn newer_version_with_a_changed_shape_stops_the_read() {
+        let temp = temp();
+        let path = temp.path().join("s1.jsonl");
+        // Version 3 changed `message.content` to an object: the line does not
+        // parse as version 2, and must stop the read instead of being skipped.
+        let mut newer = user("u2", "2026-12-01T10:00:02Z", json!("unused"));
+        newer["version"] = json!("3.0.0");
+        newer["message"]["content"] = json!({"parts":[{"text":"newer"}]});
+        write_lines(
+            &path,
+            &[
+                user("u1", "2026-12-01T10:00:01Z", json!("one")),
+                newer.clone(),
+            ],
+        );
+        let newer_line_start = {
+            let text = std::fs::read_to_string(&path).unwrap();
+            text.find(&newer.to_string()).unwrap() as i64
+        };
+
+        let read = read(&path, 0, false);
+
+        assert_eq!(turns(&read), vec![(Author::User, "one".to_string())]);
+        assert_eq!(read.unknown_version.as_deref(), Some("3.0.0"));
+        assert_eq!(read.end, newer_line_start);
+        assert_eq!(read.malformed, 0);
     }
 
     #[test]
