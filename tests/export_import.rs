@@ -3,13 +3,14 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use ck::model::{
     self, Action, Author, Change, Link, Quote, RecordContent, RecordState, Source, Status,
 };
 use ck::portable::format;
 use ck::store::{Store, StoredRecord};
-use common::TestServer;
+use common::{TestServer, base_command, ck_bin, run_with_timeout};
 
 const REPO: &str = "github.com/acme/api";
 
@@ -515,4 +516,341 @@ fn export_refuses_a_missing_database() {
     );
     assert!(!missing.exists());
     assert!(!dir.exists());
+}
+
+fn views(server: &TestServer, ids: &[String]) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    for id in ids {
+        let output = server.ck(server.root(), &["get", id, "--json"]);
+        assert!(
+            output.status.success(),
+            "get {id} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let current = value["current_version"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("no current_version for {id}"));
+        out.insert(id.clone(), value);
+        for version in 1..current {
+            let version = version.to_string();
+            let output = server.ck(server.root(), &["get", id, "--version", &version, "--json"]);
+            assert!(output.status.success(), "get {id} v{version} failed");
+            out.insert(
+                format!("{id}@{version}"),
+                serde_json::from_slice(&output.stdout).unwrap(),
+            );
+        }
+        let output = server.ck(server.root(), &["related", id, "--json"]);
+        assert!(
+            matches!(output.status.code(), Some(0) | Some(1)),
+            "related {id} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        out.insert(
+            format!("{id}#related"),
+            serde_json::from_slice(&output.stdout).unwrap(),
+        );
+    }
+
+    out
+}
+
+fn no_network(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = base_command(root, "unshare");
+    command
+        .args(["--user", "--map-root-user", "--net", "--"])
+        .arg(ck_bin())
+        .args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let finished = run_with_timeout(&mut command, 60);
+    assert!(!finished.timed_out, "ck {args:?} timed out without network");
+
+    finished.output
+}
+
+fn seeded_ids(seeded: &Seeded) -> Vec<String> {
+    vec![
+        seeded.deploy.clone(),
+        seeded.kafka.clone(),
+        seeded.check.clone(),
+        seeded.left.clone(),
+        seeded.right.clone(),
+        seeded.old.clone(),
+        seeded.empty.clone(),
+    ]
+}
+
+#[test]
+fn round_trip_restores_every_record_and_version_without_network() {
+    let a = TestServer::start();
+    let seeded = {
+        let mut store = a.store();
+        seed_rich_store(&mut store)
+    };
+    let ids = seeded_ids(&seeded);
+    let before = views(&a, &ids);
+    let dir = a.root().join("export");
+    export_dir(&a, &dir);
+
+    let b = TestServer::start();
+    let import = no_network(
+        b.root(),
+        &[
+            "import",
+            dir.to_str().unwrap(),
+            "--db",
+            b.db_path().to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        import.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&import.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&import.stdout).trim_end(),
+        format!("imported 7 records (16 versions) from {}", dir.display())
+    );
+
+    let status = no_network(
+        b.root(),
+        &["status"],
+        &[("CK_SERVER", b.url()), ("CK_TOKEN", b.token())],
+    );
+    assert_eq!(status.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&status.stderr).contains("cannot reach"),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    assert_eq!(views(&b, &ids), before);
+
+    let search = b.ck(b.root(), &["search", "zephyrine"]);
+    assert_eq!(search.status.code(), Some(1));
+    let history = b.ck(b.root(), &["search", "zephyrine", "--history"]);
+    assert!(history.status.success());
+    assert!(
+        String::from_utf8_lossy(&history.stdout).contains(&seeded.old),
+        "{}",
+        String::from_utf8_lossy(&history.stdout)
+    );
+
+    let retention = b.ck_with(b.root(), &["search", "retention", "--all-repos"], &[], None);
+    assert!(
+        retention.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retention.stderr)
+    );
+    let first = String::from_utf8_lossy(&retention.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert!(first.starts_with(&seeded.kafka), "{first}");
+
+    let quokka = b.ck(b.root(), &["search", "quokka"]);
+    assert!(quokka.status.success());
+    assert!(
+        String::from_utf8_lossy(&quokka.stdout).contains(&seeded.check),
+        "{}",
+        String::from_utf8_lossy(&quokka.stdout)
+    );
+
+    let dir2 = b.root().join("export2");
+    export_dir(&b, &dir2);
+    assert_eq!(tree(&dir2), tree(&dir));
+}
+
+#[test]
+fn corrupt_file_writes_nothing_and_names_it() {
+    let a = TestServer::start();
+    let seeded = {
+        let mut store = a.store();
+        seed_rich_store(&mut store)
+    };
+    let dir = a.root().join("export");
+    export_dir(&a, &dir);
+    let relative = relative(format::record_path(
+        "global",
+        "Deploy policy",
+        &seeded.deploy,
+    ));
+    let path = dir.join(&relative);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replacen("+++", "---", 1)).unwrap();
+
+    let b = TestServer::start();
+    let output = b.ck_at(
+        b.root(),
+        &[
+            "import",
+            dir.to_str().unwrap(),
+            "--db",
+            b.db_path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&relative), "{stderr}");
+    assert!(
+        stderr.trim_end().ends_with("nothing was written"),
+        "{stderr}"
+    );
+
+    let status = b.ck(b.root(), &["status", "--json"]);
+    assert!(status.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["records"]["total"].as_i64(), Some(0));
+
+    let new_db = b.root().join("new.db");
+    let output = b.ck_at(
+        b.root(),
+        &[
+            "import",
+            dir.to_str().unwrap(),
+            "--db",
+            new_db.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!new_db.exists());
+
+    let empty = b.root().join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    let output = b.ck_at(
+        b.root(),
+        &[
+            "import",
+            dir.to_str().unwrap(),
+            "--db",
+            empty.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+    let wal = PathBuf::from(format!("{}-wal", empty.display()));
+    assert!(!wal.exists());
+}
+
+#[test]
+fn every_problem_is_listed_and_replace_changes_nothing() {
+    let a = TestServer::start();
+    let seeded = {
+        let mut store = a.store();
+        seed_rich_store(&mut store)
+    };
+    let dir = a.root().join("export");
+    export_dir(&a, &dir);
+
+    let check_relative = format::record_path("global", "Cargo build jobs", &seeded.check);
+    let check_path = dir.join(&check_relative);
+    let text = std::fs::read_to_string(&check_path).unwrap();
+    std::fs::write(&check_path, text.replace(&seeded.kafka, "zzzzzzzzzz")).unwrap();
+
+    let deploy_relative = format::record_path("global", "Deploy policy", &seeded.deploy);
+    std::fs::copy(
+        dir.join(&deploy_relative),
+        dir.join(format!("records/global/copy-{}.md", seeded.deploy)),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join(format::history_path(&seeded.deploy, 1))).unwrap();
+
+    let c = TestServer::start();
+    let existing = {
+        let mut store = c.store();
+        create(&mut store, "Existing", "existing", "global")
+    };
+    let before = views(&c, std::slice::from_ref(&existing.id));
+
+    let output = c.ck_db(&["import", dir.to_str().unwrap(), "--replace"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("link target zzzzzzzzzz is not in the import")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line.contains("duplicate ID")),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("missing earlier version 1")),
+        "{stderr}"
+    );
+    assert_eq!(views(&c, std::slice::from_ref(&existing.id)), before);
+}
+
+#[test]
+fn non_empty_server_without_replace_is_refused() {
+    let a = TestServer::start();
+    {
+        let mut store = a.store();
+        seed_rich_store(&mut store);
+    }
+    let dir = a.root().join("export");
+    export_dir(&a, &dir);
+
+    let c = TestServer::start();
+    let existing = {
+        let mut store = c.store();
+        create(&mut store, "Existing", "existing", "global")
+    };
+    let before = views(&c, std::slice::from_ref(&existing.id));
+
+    let output = c.ck_db(&["import", dir.to_str().unwrap()]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already has 1 records"), "{stderr}");
+    assert!(stderr.contains("--replace"), "{stderr}");
+    assert_eq!(views(&c, std::slice::from_ref(&existing.id)), before);
+}
+
+#[test]
+fn replace_imports_and_keeps_device_tokens_and_owner_password() {
+    let a = TestServer::start();
+    let seeded = {
+        let mut store = a.store();
+        seed_rich_store(&mut store)
+    };
+    let ids = seeded_ids(&seeded);
+    let before = views(&a, &ids);
+    let dir = a.root().join("export");
+    export_dir(&a, &dir);
+
+    let c = TestServer::start();
+    let existing = {
+        let mut store = c.store();
+        create(&mut store, "Existing", "existing", "global")
+    };
+
+    let output = c.ck_db(&["import", dir.to_str().unwrap(), "--replace"]);
+
+    assert!(
+        output.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("replaced 1 records"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let gone = c.ck(c.root(), &["get", &existing.id]);
+    assert_eq!(gone.status.code(), Some(1));
+    assert_eq!(views(&c, &ids), before);
+    assert!(
+        c.store().owner_password_hash().unwrap().is_some(),
+        "owner password was replaced"
+    );
 }

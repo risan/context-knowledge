@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::cli::Failure;
 use crate::cli::server_commands;
 use crate::portable::export;
+use crate::portable::import::{self, ImportFailure, ImportOptions};
 
 pub fn export(dir: &Path, config: Option<PathBuf>, db: Option<PathBuf>) -> Result<(), Failure> {
     let path = server_commands::db_path(config.as_deref(), db.as_deref())?;
@@ -22,4 +23,55 @@ pub fn export(dir: &Path, config: Option<PathBuf>, db: Option<PathBuf>) -> Resul
     );
 
     Ok(())
+}
+
+pub fn import(
+    dir: &Path,
+    replace: bool,
+    config: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let path = server_commands::db_path(config.as_deref(), db.as_deref())?;
+    let options = ImportOptions { replace };
+    match import::import(&path, dir, &options) {
+        Ok(counts) => {
+            if replace {
+                println!(
+                    "imported {} records ({} versions) from {}; replaced {} records",
+                    counts.records,
+                    counts.versions,
+                    dir.display(),
+                    counts.replaced
+                );
+            } else {
+                println!(
+                    "imported {} records ({} versions) from {}",
+                    counts.records,
+                    counts.versions,
+                    dir.display()
+                );
+            }
+
+            Ok(())
+        }
+        Err(ImportFailure::Invalid(problems)) => {
+            for problem in &problems {
+                eprintln!("ck: {}: {}", problem.path.display(), problem.message);
+            }
+
+            Err(Failure::error(format!(
+                "import refused: {} problems in {}; nothing was written",
+                problems.len(),
+                dir.display()
+            )))
+        }
+        Err(ImportFailure::NotEmpty(existing)) => Err(Failure::error(format!(
+            "the store at {} already has {} records; ck import --replace replaces them; nothing was written",
+            path.display(),
+            existing
+        ))),
+        Err(ImportFailure::Failed(message)) => Err(Failure::error(format!(
+            "import failed: {message}; nothing was written"
+        ))),
+    }
 }
