@@ -1,14 +1,17 @@
 use std::time::Duration;
 
 use crate::api::{
-    CollectRunReport, CollectRunView, ConfirmRequest, EditRequest, ErrorBody, LinkRequest,
-    RecordView, RelatedResponse, RestoreRequest, SearchQuery, SearchResponse, SessionListResponse,
-    SessionUpload, StatusResponse, UploadResponse, WriteResponse,
+    ClaimRequest, ClaimResponse, CollectRunReport, CollectRunView, ConfirmRequest, EditRequest,
+    ErrorBody, JobView, LinkRequest, RecordView, RelatedResponse, RestoreRequest, SearchQuery,
+    SearchResponse, SessionListResponse, SessionUpload, StatusResponse, StepFailure, StepOutcome,
+    StepResult, UploadResponse, WriteResponse,
 };
 use crate::model::RecordContent;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
+// A claim carries a prompt of up to 1 000 000 chars, escaped twice.
+const CLAIM_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -139,6 +142,26 @@ impl Client {
         self.read_json(self.post("/api/v1/collect/runs", report)?)
     }
 
+    pub fn claim_step(&self, request: &ClaimRequest) -> Result<ClaimResponse, ClientError> {
+        let url = format!("{}{}", self.server, "/api/v1/jobs/claim");
+        let http = self.agent.post(&url).header("Authorization", self.bearer());
+        let text = self.finish_limited(http.send_json(request), CLAIM_BODY_LIMIT)?;
+
+        self.read_json(text)
+    }
+
+    pub fn submit_step(&self, job: i64, result: &StepResult) -> Result<StepOutcome, ClientError> {
+        self.read_json(self.post(&format!("/api/v1/jobs/{job}/result"), result)?)
+    }
+
+    pub fn fail_step(&self, job: i64, failure: &StepFailure) -> Result<StepOutcome, ClientError> {
+        self.read_json(self.post(&format!("/api/v1/jobs/{job}/fail"), failure)?)
+    }
+
+    pub fn retry_job(&self, job: i64) -> Result<JobView, ClientError> {
+        self.read_json(self.post(&format!("/api/v1/jobs/{job}/retry"), &serde_json::json!({}))?)
+    }
+
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, ClientError> {
         let url = format!("{}{}", self.server, path);
         let mut request = self.agent.get(&url).header("Authorization", self.bearer());
@@ -184,6 +207,36 @@ impl Client {
                 self.server
             ))
         })?;
+        if (200..300).contains(&status) {
+            return Ok(text);
+        }
+
+        Err(error_from_body(status, &text))
+    }
+
+    fn finish_limited(
+        &self,
+        result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+        limit: u64,
+    ) -> Result<String, ClientError> {
+        let mut response = result.map_err(|error| {
+            ClientError::Unreachable(format!(
+                "cannot reach ck server at {}: {error}",
+                self.server
+            ))
+        })?;
+        let status = response.status().as_u16();
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_string()
+            .map_err(|error| {
+                ClientError::Unreachable(format!(
+                    "cannot read the response from ck server at {}: {error}",
+                    self.server
+                ))
+            })?;
         if (200..300).contains(&status) {
             return Ok(text);
         }

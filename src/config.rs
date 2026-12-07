@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub struct ServerConfig {
     pub listen: Vec<SocketAddr>,
     pub db: PathBuf,
+    pub jobs: JobSettings,
+    pub providers: Vec<ProviderConfig>,
 }
 
 pub struct ServerConfigInput<'a> {
@@ -38,11 +40,30 @@ struct ClientFileConfig {
     token: Option<String>,
 }
 
+/// A TOML error without the source excerpt the default message carries: the
+/// failing line can hold an API key or a device token.
+fn toml_error(text: &str, error: &toml::de::Error) -> String {
+    let line = error
+        .span()
+        .and_then(|span| text.get(..span.start))
+        .map(|before| before.matches('\n').count() + 1);
+
+    match line {
+        Some(line) => format!("line {line}: {}", error.message()),
+        None => error.message().to_string(),
+    }
+}
+
 pub fn load_client_config(input: ClientConfigInput<'_>) -> Result<ClientConfig, String> {
     let path = client_config_path(input.config_path, input.xdg_config_home, input.home)?;
     let file = match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str::<ClientFileConfig>(&text)
-            .map_err(|error| format!("invalid client config {}: {error}", path.display()))?,
+        Ok(text) => toml::from_str::<ClientFileConfig>(&text).map_err(|error| {
+            format!(
+                "invalid client config {}: {}",
+                path.display(),
+                toml_error(&text, &error)
+            )
+        })?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ClientFileConfig::default(),
         Err(error) => {
             return Err(format!(
@@ -227,8 +248,13 @@ pub fn load_collect_config(path: &Path, home: &Path) -> Result<CollectConfig, St
             ));
         }
     };
-    let file = toml::from_str::<CollectFileConfig>(&text)
-        .map_err(|error| format!("invalid collect config {}: {error}", path.display()))?;
+    let file = toml::from_str::<CollectFileConfig>(&text).map_err(|error| {
+        format!(
+            "invalid collect config {}: {}",
+            path.display(),
+            toml_error(&text, &error)
+        )
+    })?;
     let section = file.collect.unwrap_or_default();
 
     let mut config = CollectConfig::default();
@@ -289,6 +315,10 @@ struct FileConfig {
     #[serde(default)]
     listen: Vec<String>,
     db: Option<String>,
+    #[serde(default)]
+    providers: Option<toml::Table>,
+    #[serde(default)]
+    jobs: Option<toml::Table>,
 }
 
 pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, String> {
@@ -310,7 +340,15 @@ pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, 
         default_db_path(input.xdg_data_home, input.home)?
     };
 
-    Ok(ServerConfig { listen, db })
+    let providers = parse_providers(file.providers.as_ref(), false, &config_path)?;
+    let jobs = parse_jobs(file.jobs.as_ref(), &config_path)?;
+
+    Ok(ServerConfig {
+        listen,
+        db,
+        jobs,
+        providers,
+    })
 }
 
 pub fn resolve_db_path(
@@ -379,8 +417,13 @@ pub fn default_db_path(xdg_data_home: Option<&str>, home: Option<&str>) -> Resul
 
 fn read_file(path: &Path, required: bool) -> Result<FileConfig, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text)
-            .map_err(|error| format!("invalid server config {}: {error}", path.display())),
+        Ok(text) => toml::from_str(&text).map_err(|error| {
+            format!(
+                "invalid server config {}: {}",
+                path.display(),
+                toml_error(&text, &error)
+            )
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
             Ok(FileConfig::default())
         }
@@ -880,5 +923,738 @@ mod client_tests {
         let config = load(temp.path(), None, Some("http://host:7878/"), Some("token")).unwrap();
 
         assert_eq!(config.server, "http://host:7878");
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobSettings {
+    pub routes: std::collections::BTreeMap<String, String>,
+    pub settle_minutes: i64,
+    pub poll_secs: u64,
+    pub step_timeout_secs: u64,
+}
+
+impl Default for JobSettings {
+    fn default() -> JobSettings {
+        JobSettings {
+            routes: std::collections::BTreeMap::new(),
+            settle_minutes: 30,
+            poll_secs: 10,
+            step_timeout_secs: 900,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    Deepseek,
+    OpencodeGo,
+    Claude,
+    Codex,
+}
+
+impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProviderKind::Deepseek => "deepseek",
+            ProviderKind::OpencodeGo => "opencode-go",
+            ProviderKind::Claude => "claude",
+            ProviderKind::Codex => "codex",
+        }
+    }
+
+    pub fn is_cli(&self) -> bool {
+        matches!(self, ProviderKind::Claude | ProviderKind::Codex)
+    }
+
+    fn default_base_url(&self) -> Option<&'static str> {
+        match self {
+            ProviderKind::Deepseek => Some("https://api.deepseek.com"),
+            ProviderKind::OpencodeGo => Some("https://opencode.ai/inference/go/openai/v1"),
+            ProviderKind::Claude | ProviderKind::Codex => None,
+        }
+    }
+
+    fn default_model(&self) -> &'static str {
+        match self {
+            ProviderKind::Deepseek => "deepseek-flash",
+            ProviderKind::OpencodeGo => "deepseek-v4.1-flash",
+            ProviderKind::Claude => "sonnet",
+            ProviderKind::Codex => "gpt-6-luna",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderConfig {
+    pub name: String,
+    pub kind: ProviderKind,
+    pub model: String,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub json_mode: bool,
+    pub max_output_tokens: Option<u32>,
+    pub max_input_chars: usize,
+    pub command: Option<String>,
+    pub effort: Option<String>,
+    pub home: Option<PathBuf>,
+}
+
+// The API key must never reach a log line, a panic message or a stored error.
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &self.api_key.as_ref().map(|_| "[redacted]".to_string()),
+            )
+            .field("json_mode", &self.json_mode)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("max_input_chars", &self.max_input_chars)
+            .field("command", &self.command)
+            .field("effort", &self.effort)
+            .field("home", &self.home)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProvider {
+    kind: ProviderKind,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    json_mode: Option<bool>,
+    max_output_tokens: Option<u32>,
+    max_input_chars: Option<usize>,
+    command: Option<String>,
+    effort: Option<String>,
+    home: Option<String>,
+}
+
+pub(crate) fn valid_provider_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+
+    name.len() <= 64
+        && chars.all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || character == '_'
+                || character == '-'
+        })
+}
+
+fn provider_error(name: &str, path: &Path, why: impl std::fmt::Display) -> String {
+    format!("invalid provider {name} in {}: {why}", path.display())
+}
+
+fn check_base_url(
+    name: &str,
+    path: &Path,
+    kind: ProviderKind,
+    raw: Option<String>,
+) -> Result<String, String> {
+    let default = kind
+        .default_base_url()
+        .ok_or_else(|| provider_error(name, path, "a cli provider has no base_url"))?;
+    let url = raw.unwrap_or_else(|| default.to_string());
+    let url = url.trim_end_matches('/').to_string();
+    if url.starts_with("https://") {
+        return Ok(url);
+    }
+
+    let Some(rest) = url.strip_prefix("http://") else {
+        return Err(provider_error(
+            name,
+            path,
+            format!("base_url {url:?} must start with https:// (or http:// on loopback)"),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // `http://127.0.0.1@remote.example` connects to remote.example: user info
+    // would hide the real host.
+    if authority.contains('@') {
+        return Err(provider_error(
+            name,
+            path,
+            format!("base_url {url:?} must not contain user info (@)"),
+        ));
+    }
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Ok(url);
+    }
+
+    Err(provider_error(
+        name,
+        path,
+        format!("base_url {url:?} uses plain http:// on a non-loopback host"),
+    ))
+}
+
+fn build_provider(
+    name: &str,
+    raw: RawProvider,
+    allow_cli: bool,
+    path: &Path,
+) -> Result<ProviderConfig, String> {
+    if !valid_provider_name(name) {
+        return Err(provider_error(
+            name,
+            path,
+            "the name must be 1 to 64 characters of a-z, 0-9, _ and -",
+        ));
+    }
+
+    let max_input_chars = raw.max_input_chars.unwrap_or(150_000);
+    if !(32_000..=1_000_000).contains(&max_input_chars) {
+        return Err(provider_error(
+            name,
+            path,
+            "max_input_chars must be 32000 to 1000000",
+        ));
+    }
+
+    if raw.kind.is_cli() {
+        if !allow_cli {
+            return Err(format!(
+                "provider {name}: claude and codex run in ck worker on a client"
+            ));
+        }
+        for (present, field) in [
+            (raw.api_key.is_some(), "api_key"),
+            (raw.base_url.is_some(), "base_url"),
+            (raw.json_mode.is_some(), "json_mode"),
+            (raw.max_output_tokens.is_some(), "max_output_tokens"),
+        ] {
+            if present {
+                return Err(provider_error(
+                    name,
+                    path,
+                    format!("{field} is not allowed for a cli provider"),
+                ));
+            }
+        }
+        if let Some(effort) = &raw.effort
+            && (effort.is_empty()
+                || effort.len() > 16
+                || !effort
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase()))
+        {
+            return Err(provider_error(
+                name,
+                path,
+                "effort must be 1 to 16 characters of a-z",
+            ));
+        }
+        let home = match raw.kind {
+            ProviderKind::Codex => {
+                let home = raw.home.ok_or_else(|| {
+                    provider_error(
+                        name,
+                        path,
+                        "codex needs home: a separate CODEX_HOME with its own login and no AGENTS.md",
+                    )
+                })?;
+                if !Path::new(&home).is_absolute() {
+                    return Err(provider_error(name, path, "home must be an absolute path"));
+                }
+
+                Some(PathBuf::from(home))
+            }
+            _ => {
+                if raw.home.is_some() {
+                    return Err(provider_error(name, path, "home is only allowed for codex"));
+                }
+
+                None
+            }
+        };
+
+        return Ok(ProviderConfig {
+            name: name.to_string(),
+            kind: raw.kind,
+            model: raw
+                .model
+                .unwrap_or_else(|| raw.kind.default_model().to_string()),
+            base_url: None,
+            api_key: None,
+            json_mode: false,
+            max_output_tokens: None,
+            max_input_chars,
+            command: raw.command,
+            effort: raw.effort,
+            home,
+        });
+    }
+
+    for (present, field) in [
+        (raw.command.is_some(), "command"),
+        (raw.effort.is_some(), "effort"),
+        (raw.home.is_some(), "home"),
+    ] {
+        if present {
+            return Err(provider_error(
+                name,
+                path,
+                format!("{field} is not allowed for an http provider"),
+            ));
+        }
+    }
+    let api_key = raw
+        .api_key
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| provider_error(name, path, "api_key is required"))?;
+    let base_url = check_base_url(name, path, raw.kind, raw.base_url)?;
+    let json_mode = raw.json_mode.unwrap_or(raw.kind == ProviderKind::Deepseek);
+
+    Ok(ProviderConfig {
+        name: name.to_string(),
+        kind: raw.kind,
+        model: raw
+            .model
+            .unwrap_or_else(|| raw.kind.default_model().to_string()),
+        base_url: Some(base_url),
+        api_key: Some(api_key),
+        json_mode,
+        max_output_tokens: raw.max_output_tokens,
+        max_input_chars,
+        command: None,
+        effort: None,
+        home: None,
+    })
+}
+
+pub fn parse_providers(
+    table: Option<&toml::Table>,
+    allow_cli: bool,
+    path: &Path,
+) -> Result<Vec<ProviderConfig>, String> {
+    let Some(table) = table else {
+        return Ok(Vec::new());
+    };
+    let mut names: Vec<&String> = table.keys().collect();
+    names.sort();
+    let mut providers = Vec::new();
+    for name in names {
+        let value = &table[name];
+        if !value.is_table() {
+            return Err(provider_error(
+                name,
+                path,
+                "expected a [providers.<name>] table",
+            ));
+        }
+        let raw = RawProvider::deserialize(value.clone())
+            .map_err(|error| provider_error(name, path, error))?;
+        providers.push(build_provider(name, raw, allow_cli, path)?);
+    }
+
+    Ok(providers)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJobSettings {
+    extraction: Option<String>,
+    settle_minutes: Option<i64>,
+    poll_secs: Option<u64>,
+    step_timeout_secs: Option<u64>,
+}
+
+fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, String> {
+    let Some(table) = table else {
+        return Ok(JobSettings::default());
+    };
+    let raw = RawJobSettings::deserialize(toml::Value::Table(table.clone()))
+        .map_err(|error| format!("invalid [jobs] in {}: {error}", path.display()))?;
+    let mut settings = JobSettings::default();
+    if let Some(route) = raw.extraction {
+        if !valid_provider_name(&route) {
+            return Err(format!(
+                "invalid [jobs] extraction in {}: {route:?} is not a provider name",
+                path.display()
+            ));
+        }
+        settings.routes.insert("extraction".to_string(), route);
+    }
+    if let Some(settle) = raw.settle_minutes {
+        if !(0..=10_080).contains(&settle) {
+            return Err(format!(
+                "invalid [jobs] settle_minutes in {}: must be 0 to 10080",
+                path.display()
+            ));
+        }
+        settings.settle_minutes = settle;
+    }
+    if let Some(poll) = raw.poll_secs {
+        if !(1..=3_600).contains(&poll) {
+            return Err(format!(
+                "invalid [jobs] poll_secs in {}: must be 1 to 3600",
+                path.display()
+            ));
+        }
+        settings.poll_secs = poll;
+    }
+    if let Some(timeout) = raw.step_timeout_secs {
+        if !(1..=7_200).contains(&timeout) {
+            return Err(format!(
+                "invalid [jobs] step_timeout_secs in {}: must be 1 to 7200",
+                path.display()
+            ));
+        }
+        settings.step_timeout_secs = timeout;
+    }
+
+    Ok(settings)
+}
+
+#[derive(Default, Deserialize)]
+struct ClientProvidersFile {
+    #[serde(default)]
+    providers: Option<toml::Table>,
+}
+
+pub fn load_client_providers(path: &Path) -> Result<Vec<ProviderConfig>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot read client config {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let file: ClientProvidersFile = toml::from_str(&text).map_err(|error| {
+        format!(
+            "invalid client config {}: {}",
+            path.display(),
+            toml_error(&text, &error)
+        )
+    })?;
+
+    parse_providers(file.providers.as_ref(), true, path)
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn write(dir: &std::path::Path, text: &str) -> PathBuf {
+        let path = dir.join("server.toml");
+        std::fs::write(&path, text).unwrap();
+
+        path
+    }
+
+    fn load(
+        dir: &std::path::Path,
+        listen: Vec<String>,
+        config: Option<PathBuf>,
+        db: Option<PathBuf>,
+    ) -> Result<ServerConfig, String> {
+        let xdg_config = dir.join("config");
+        let home = dir.join("home");
+        let xdg_data = dir.join("data");
+
+        load_server_config(ServerConfigInput {
+            config_path: config.as_deref(),
+            listen,
+            db: db.as_deref(),
+            xdg_config_home: Some(xdg_config.to_str().unwrap()),
+            home: Some(home.to_str().unwrap()),
+            xdg_data_home: Some(xdg_data.to_str().unwrap()),
+        })
+    }
+
+    fn server(dir: &std::path::Path, text: &str) -> Result<ServerConfig, String> {
+        let path = write(dir, text);
+        load(dir, vec!["127.0.0.1:7878".to_string()], Some(path), None)
+    }
+
+    #[test]
+    fn server_providers_and_jobs_parse_with_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(
+            temp.path(),
+            "listen = [\"127.0.0.1:7878\"]\n\
+             [providers.deepseek]\nkind = \"deepseek\"\napi_key = \"sk-test\"\n\
+             [providers.go]\nkind = \"opencode-go\"\napi_key = \"sk-other\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(config.providers.len(), 2);
+        let deepseek = &config.providers[0];
+        assert_eq!(deepseek.name, "deepseek");
+        assert_eq!(
+            deepseek.base_url.as_deref(),
+            Some("https://api.deepseek.com")
+        );
+        assert_eq!(deepseek.model, "deepseek-flash");
+        assert!(deepseek.json_mode);
+        assert_eq!(deepseek.max_input_chars, 150_000);
+        let go = &config.providers[1];
+        assert_eq!(
+            go.base_url.as_deref(),
+            Some("https://opencode.ai/inference/go/openai/v1")
+        );
+        assert_eq!(go.model, "deepseek-v4.1-flash");
+        assert!(!go.json_mode);
+        assert_eq!(config.jobs, JobSettings::default());
+        assert_eq!(config.jobs.settle_minutes, 30);
+        assert_eq!(config.jobs.poll_secs, 10);
+        assert_eq!(config.jobs.step_timeout_secs, 900);
+    }
+
+    #[test]
+    fn cli_kinds_are_refused_in_server_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = server(temp.path(), "[providers.claude]\nkind = \"claude\"\n").unwrap_err();
+
+        assert!(error.contains("ck worker"), "{error}");
+    }
+
+    fn client(dir: &std::path::Path, text: &str) -> Result<Vec<ProviderConfig>, String> {
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+
+        load_client_providers(&path)
+    }
+
+    #[test]
+    fn client_config_accepts_cli_kinds_with_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("codex-home");
+        let providers = client(
+            temp.path(),
+            &format!(
+                "server = \"http://127.0.0.1:7878\"\n\
+                 [providers.claude]\nkind = \"claude\"\n\
+                 [providers.codex]\nkind = \"codex\"\nhome = \"{}\"\n",
+                home.display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0].name, "claude");
+        assert_eq!(providers[0].model, "sonnet");
+        assert_eq!(providers[1].model, "gpt-6-luna");
+        assert_eq!(providers[1].home, Some(home));
+
+        let relative = client(
+            temp.path(),
+            "[providers.codex]\nkind = \"codex\"\nhome = \"codex-home\"\n",
+        )
+        .unwrap_err();
+        assert!(relative.contains("absolute"), "{relative}");
+    }
+
+    #[test]
+    fn http_kind_needs_an_api_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = server(temp.path(), "[providers.fake]\nkind = \"deepseek\"\n").unwrap_err();
+
+        assert!(error.contains("api_key is required"), "{error}");
+        assert!(error.contains("server.toml"), "{error}");
+    }
+
+    #[test]
+    fn malformed_config_errors_do_not_show_the_key_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let text = "[providers.fake]\nkind = \"deepseek\"\napi_key = \"sk-secret-4321\n";
+        let error = server(temp.path(), text).unwrap_err();
+        assert!(error.contains("invalid server config"), "{error}");
+        assert!(error.contains("line 3"), "{error}");
+        assert!(!error.contains("sk-secret-4321"), "{error}");
+
+        let client = temp.path().join("config.toml");
+        std::fs::write(&client, text).unwrap();
+        let error = load_client_providers(&client).unwrap_err();
+        assert!(error.contains("invalid client config"), "{error}");
+        assert!(!error.contains("sk-secret-4321"), "{error}");
+    }
+
+    #[test]
+    fn plain_http_only_on_loopback() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = server(
+            temp.path(),
+            "[providers.fake]\nkind = \"deepseek\"\napi_key = \"k\"\n\
+             base_url = \"http://10.0.0.5\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("non-loopback"), "{error}");
+
+        for url in [
+            "http://127.0.0.1:80@remote.example/v1",
+            "http://localhost@remote.example",
+            "http://[::1]@remote.example",
+        ] {
+            let error = server(
+                temp.path(),
+                &format!(
+                    "[providers.fake]\nkind = \"deepseek\"\napi_key = \"k\"\nbase_url = \"{url}\"\n"
+                ),
+            )
+            .unwrap_err();
+            assert!(error.contains("user info"), "{url}: {error}");
+        }
+
+        let config = server(
+            temp.path(),
+            "[providers.fake]\nkind = \"deepseek\"\napi_key = \"k\"\n\
+             base_url = \"http://127.0.0.1:9/\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.providers[0].base_url.as_deref(),
+            Some("http://127.0.0.1:9")
+        );
+    }
+
+    #[test]
+    fn unknown_keys_and_kind_specific_keys_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "[providers.fake]\nkind = \"deepseek\"\napi_key = \"k\"\ncommand = \"x\"\n",
+                "command",
+            ),
+            (
+                "[providers.fake]\nkind = \"claude\"\napi_key = \"k\"\n",
+                "ck worker",
+            ),
+            (
+                "[providers.fake]\nkind = \"deepseek\"\napi_key = \"k\"\ntypo = 1\n",
+                "unknown field",
+            ),
+        ];
+        for (index, (text, expected)) in cases.iter().enumerate() {
+            let path = temp.path().join(format!("server-{index}.toml"));
+            std::fs::write(&path, text).unwrap();
+            let error = load(
+                temp.path(),
+                vec!["127.0.0.1:7878".to_string()],
+                Some(path),
+                None,
+            )
+            .unwrap_err();
+
+            assert!(error.contains(expected), "{text}: {error}");
+            assert!(error.contains("provider fake"), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn bad_names_and_ranges_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "[providers.\"Deep Seek\"]\nkind = \"deepseek\"\napi_key = \"k\"\n",
+                "name",
+            ),
+            (
+                "[providers.fake]\nkind = \"deepseek\"\napi_key = \"k\"\nmax_input_chars = 10\n",
+                "max_input_chars",
+            ),
+        ];
+        for (index, (text, expected)) in cases.iter().enumerate() {
+            let path = temp.path().join(format!("bad-{index}.toml"));
+            std::fs::write(&path, text).unwrap();
+            let error = load(
+                temp.path(),
+                vec!["127.0.0.1:7878".to_string()],
+                Some(path),
+                None,
+            )
+            .unwrap_err();
+
+            assert!(error.contains(expected), "{text}: {error}");
+        }
+
+        for (text, expected) in [
+            ("[jobs]\npoll_secs = 0\n", "poll_secs"),
+            ("[jobs]\nstep_timeout_secs = 9000\n", "step_timeout_secs"),
+            ("[jobs]\nsettle_minutes = 20000\n", "settle_minutes"),
+        ] {
+            let path = temp.path().join("jobs.toml");
+            std::fs::write(&path, text).unwrap();
+            let error = load(
+                temp.path(),
+                vec!["127.0.0.1:7878".to_string()],
+                Some(path),
+                None,
+            )
+            .unwrap_err();
+
+            assert!(error.contains(expected), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn route_may_name_a_client_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "[jobs]\nextraction = \"claude\"\n").unwrap();
+
+        assert_eq!(
+            config.jobs.routes.get("extraction").map(String::as_str),
+            Some("claude")
+        );
+    }
+
+    #[test]
+    fn debug_never_prints_the_api_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(
+            temp.path(),
+            "[providers.fake]\nkind = \"deepseek\"\napi_key = \"sk-secret-1234\"\n",
+        )
+        .unwrap();
+
+        let debug = format!("{:?}", config.providers[0]);
+
+        assert!(!debug.contains("sk-secret-1234"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+    }
+
+    #[test]
+    fn device_commands_ignore_an_invalid_jobs_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("server.toml");
+        std::fs::write(&path, "[jobs]\ntypo = 1\n").unwrap();
+
+        let db = resolve_db_path(
+            None,
+            Some(&path),
+            Some(temp.path().join("config").to_str().unwrap()),
+            Some(temp.path().join("home").to_str().unwrap()),
+            Some(temp.path().join("data").to_str().unwrap()),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+
+        assert!(db.ends_with("ck.db"));
     }
 }

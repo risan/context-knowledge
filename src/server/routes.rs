@@ -23,7 +23,14 @@ pub async fn status(
     State(state): State<AppState>,
     Extension(device): Extension<Device>,
 ) -> Result<Json<StatusResponse>, ApiError> {
-    let records = run_store(&state, move |store| store.counts()).await?;
+    let settings = std::sync::Arc::clone(&state.jobs);
+    let (records, jobs) = run_store(&state, move |store| {
+        let records = store.counts()?;
+        let jobs = store.jobs_status(&settings, model::now())?;
+
+        Ok((records, jobs))
+    })
+    .await?;
     let sessions = run_store(&state, move |store| store.session_counts()).await?;
     let runs = run_store(&state, move |store| store.collect_runs()).await?;
 
@@ -32,6 +39,7 @@ pub async fn status(
         device: device.name,
         records,
         collection: crate::api::CollectionStatus { sessions, runs },
+        jobs,
     }))
 }
 

@@ -1,7 +1,9 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use crate::api::{CollectionStatus, Direction, RecordView, RelatedItem, SearchHit, StatusResponse};
+use crate::api::{
+    CollectionStatus, Direction, JobsStatus, RecordView, RelatedItem, SearchHit, StatusResponse,
+};
 use crate::model::{Author, Source, Status};
 
 fn timestamp_text(timestamp: Timestamp) -> String {
@@ -271,6 +273,72 @@ pub fn status_text(server: &str, status: &StatusResponse, client_version: &str) 
         counts.conflict,
         counts.archived
     )
+}
+
+fn job_identity(job: &crate::api::JobView) -> String {
+    let harness = job
+        .harness
+        .map(|harness| harness.as_str().to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let session = job.session.clone().unwrap_or_else(|| "-".to_string());
+
+    format!("{harness} {session}")
+}
+
+pub fn jobs_text(status: &JobsStatus) -> String {
+    let counts = &status.counts;
+    let mut text = format!(
+        "jobs: {} pending, {} running, {} failed, {} done; {} sessions settling\n",
+        counts.pending, counts.running, counts.failed, counts.done, status.waiting_sessions
+    );
+    text.push_str(&format!(
+        "findings: {} accepted, {} rejected (quote not found), {} invalid\n",
+        status.findings.accepted, status.findings.rejected, status.findings.invalid
+    ));
+    for job in &status.failed {
+        let mut line = format!(
+            "  failed {} {} {}: {} (attempts {}; ",
+            job.id,
+            job.job_type,
+            job_identity(job),
+            job.last_error.clone().unwrap_or_default(),
+            job.attempts
+        );
+        match job.retry_at {
+            Some(retry_at) => line.push_str(&format!("retry at {retry_at})")),
+            None => line.push_str(&format!("ck jobs retry {})", job.id)),
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    for job in &status.running {
+        text.push_str(&format!(
+            "  running {} {} {} {} on {} ({})\n",
+            job.id,
+            job.job_type,
+            job_identity(job),
+            job.step,
+            job.worker.clone().unwrap_or_else(|| "-".to_string()),
+            job.provider.clone().unwrap_or_else(|| "-".to_string())
+        ));
+    }
+    for job in &status.pending {
+        let mut line = format!(
+            "  pending {} {} {} {} since {}",
+            job.id,
+            job.job_type,
+            job_identity(job),
+            job.step,
+            job.created_at
+        );
+        if let Some(route) = &job.route {
+            line.push_str(&format!(" (provider {route})"));
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+
+    text
 }
 
 pub fn collection_text(status: &CollectionStatus, now: Timestamp) -> String {
@@ -586,6 +654,7 @@ mod tests {
                 archived: 0,
             },
             collection: CollectionStatus::default(),
+            jobs: JobsStatus::default(),
         };
 
         let text = status_text("http://127.0.0.1:7878", &response, "0.1.0");
@@ -642,6 +711,78 @@ mod tests {
                 next_run_at: next_run_at.map(ts),
             },
         }
+    }
+
+    fn job_view(id: i64, state: &str) -> crate::api::JobView {
+        crate::api::JobView {
+            id,
+            job_type: "extraction".to_string(),
+            state: crate::api::JobState::parse(state).unwrap(),
+            step: if state == "running" {
+                "extract"
+            } else {
+                "judge"
+            }
+            .to_string(),
+            harness: Some(crate::model::Harness::Claude),
+            session: Some(format!("s{id}")),
+            from_turn: Some(0),
+            to_turn: Some(4),
+            attempts: 2,
+            failures: 1,
+            last_error: Some("provider fake: HTTP 503".to_string()),
+            retry_at: Some(ts("2026-12-08T10:15:00Z")),
+            worker: Some("@server".to_string()),
+            provider: Some("fake".to_string()),
+            route: None,
+            created_at: ts("2026-12-08T10:00:00Z"),
+            updated_at: ts("2026-12-08T10:02:00Z"),
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn jobs_text_lists_failed_running_and_pending() {
+        let mut failed_retry = job_view(7, "failed");
+        failed_retry.attempts = 2;
+        let mut failed_manual = job_view(8, "failed");
+        failed_manual.attempts = 1;
+        failed_manual.retry_at = None;
+        failed_manual.harness = Some(crate::model::Harness::Codex);
+        failed_manual.last_error = Some("timeout".to_string());
+        let running = job_view(9, "running");
+        let mut pending = job_view(10, "pending");
+        pending.harness = Some(crate::model::Harness::Omp);
+        pending.route = Some("claude".to_string());
+        let status = JobsStatus {
+            counts: crate::api::JobCounts {
+                pending: 1,
+                running: 1,
+                failed: 2,
+                done: 4,
+            },
+            waiting_sessions: 2,
+            findings: crate::api::FindingCounts {
+                accepted: 3,
+                rejected: 2,
+                invalid: 1,
+            },
+            pending: vec![pending],
+            running: vec![running],
+            failed: vec![failed_retry, failed_manual],
+        };
+
+        let text = jobs_text(&status);
+
+        assert_eq!(
+            text,
+            "jobs: 1 pending, 1 running, 2 failed, 4 done; 2 sessions settling\n\
+             findings: 3 accepted, 2 rejected (quote not found), 1 invalid\n\
+             \x20 failed 7 extraction claude s7: provider fake: HTTP 503 (attempts 2; retry at 2026-12-08T10:15:00Z)\n\
+             \x20 failed 8 extraction codex s8: timeout (attempts 1; ck jobs retry 8)\n\
+             \x20 running 9 extraction claude s9 extract on @server (fake)\n\
+             \x20 pending 10 extraction omp s10 judge since 2026-12-08T10:00:00Z (provider claude)\n"
+        );
     }
 
     #[test]

@@ -1,7 +1,9 @@
+pub mod jobs;
 pub mod owner;
 pub mod routes;
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header::AUTHORIZATION};
@@ -12,14 +14,17 @@ use axum::{Json, Router};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::ErrorBody;
-use crate::config::{ServerConfig, check_listen_address};
+use crate::config::{JobSettings, ServerConfig, check_listen_address};
+use crate::model;
 use crate::server::owner::OwnerGate;
+use crate::store::jobs::BUILTIN_WORKER;
 use crate::store::{Store, StoreError};
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub owner_gate: Arc<OwnerGate>,
+    pub jobs: Arc<JobSettings>,
 }
 
 #[derive(Clone)]
@@ -73,6 +78,9 @@ impl From<StoreError> for ApiError {
             StoreError::Invalid(message) => ApiError::invalid(message),
             StoreError::Busy(message) => {
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "store_busy", message)
+            }
+            StoreError::LeaseLost(message) => {
+                ApiError::new(StatusCode::CONFLICT, "lease_lost", message)
             }
             StoreError::Sqlite(error) => ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -156,6 +164,7 @@ pub async fn require_device(
 }
 
 pub const SESSION_BODY_LIMIT: usize = 8 * 1024 * 1024;
+pub const JOB_RESULT_BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -175,6 +184,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/sessions", get(routes::list_sessions))
         .route("/api/v1/collect/runs", post(routes::report_collect_run))
+        .route("/api/v1/jobs/claim", post(jobs::claim))
+        .route(
+            "/api/v1/jobs/{id}/result",
+            post(jobs::submit).layer(axum::extract::DefaultBodyLimit::max(JOB_RESULT_BODY_LIMIT)),
+        )
+        .route("/api/v1/jobs/{id}/fail", post(jobs::fail))
+        .route("/api/v1/jobs/{id}/retry", post(jobs::retry))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_device,
@@ -191,8 +207,11 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
         check_listen_address(address)?;
     }
 
-    let store = Store::open(&config.db)
+    let mut store = Store::open(&config.db)
         .map_err(|error| format!("cannot open database {}: {error}", config.db.display()))?;
+    store
+        .release_worker_leases(BUILTIN_WORKER, model::now())
+        .map_err(|error| format!("cannot release the built-in worker's leases: {error}"))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -203,11 +222,13 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
 }
 
 async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
+    let settings = Arc::new(config.jobs.clone());
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
         owner_gate: Arc::new(OwnerGate::new()),
+        jobs: Arc::clone(&settings),
     };
-    let app = router(state);
+    let app = router(state.clone());
 
     let mut listeners = Vec::new();
     for address in config.listen {
@@ -223,6 +244,40 @@ async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut tasks = Vec::new();
+    let mut tick_shutdown = shutdown_rx.clone();
+    let tick_state = state.clone();
+    let tick_settings = Arc::clone(&settings);
+    let poll_secs = config.jobs.poll_secs.max(1);
+    let poll = Duration::from_secs(poll_secs);
+    let mut worker_stop: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+    if !config.providers.is_empty() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host = Arc::new(jobs::ServerHost {
+            store: Arc::clone(&state.store),
+            settings: Arc::clone(&settings),
+        });
+        let _worker =
+            jobs::spawn_builtin_worker(host, config.providers.clone(), poll, Arc::clone(&stop));
+        worker_stop = Some(stop);
+    }
+
+    let _ticker = tokio::spawn(async move {
+        loop {
+            let settings = Arc::clone(&tick_settings);
+            let tick_state = tick_state.clone();
+            if let Err(error) = run_store(&tick_state, move |store| {
+                store.job_tick(&settings, model::now())
+            })
+            .await
+            {
+                eprintln!("ck serve: job tick: {}", error.body.message);
+            }
+            tokio::select! {
+                _ = tick_shutdown.changed() => break,
+                _ = tokio::time::sleep(poll) => {}
+            }
+        }
+    });
     for listener in listeners {
         let app = app.clone();
         let mut shutdown = shutdown_rx.clone();
@@ -240,6 +295,9 @@ async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
         _ = terminate_signal() => {},
     }
 
+    if let Some(stop) = &worker_stop {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let _ = shutdown_tx.send(true);
     for task in tasks {
         match task.await {
@@ -269,7 +327,17 @@ mod tests {
         ServerConfig {
             listen: listen.iter().map(|entry| entry.parse().unwrap()).collect(),
             db: db.to_path_buf(),
+            jobs: Default::default(),
+            providers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn lease_lost_maps_to_409() {
+        let error = ApiError::from(StoreError::LeaseLost("x".to_string()));
+
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.body.error, "lease_lost");
     }
 
     #[test]

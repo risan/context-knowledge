@@ -1,9 +1,11 @@
 pub mod devices;
+pub mod jobs;
 pub mod owner;
 pub mod records;
 pub mod schema;
 pub mod search;
 pub mod sessions;
+pub mod similar;
 
 use std::path::Path;
 use std::time::Duration;
@@ -43,6 +45,7 @@ pub enum StoreError {
     VersionConflict { id: String, current_version: i64 },
     Invalid(String),
     Busy(String),
+    LeaseLost(String),
     Sqlite(rusqlite::Error),
     Data(String),
 }
@@ -60,6 +63,7 @@ impl std::fmt::Display for StoreError {
             ),
             StoreError::Invalid(message) => write!(f, "{message}"),
             StoreError::Busy(message) => write!(f, "{message}"),
+            StoreError::LeaseLost(message) => write!(f, "{message}"),
             StoreError::Sqlite(error) => write!(f, "{error}"),
             StoreError::Data(message) => write!(f, "{message}"),
         }

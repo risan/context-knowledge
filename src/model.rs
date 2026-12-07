@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::repo;
 
 pub const CONFLICTS_WITH: &str = "conflicts_with";
+pub const SUPERSEDES: &str = "supersedes";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -190,6 +191,7 @@ pub enum Action {
     Confirm,
     Restore,
     Link,
+    Extract,
 }
 
 impl Action {
@@ -200,6 +202,7 @@ impl Action {
             Action::Confirm => "confirm",
             Action::Restore => "restore",
             Action::Link => "link",
+            Action::Extract => "extract",
         }
     }
 
@@ -210,6 +213,7 @@ impl Action {
             "confirm" => Some(Action::Confirm),
             "restore" => Some(Action::Restore),
             "link" => Some(Action::Link),
+            "extract" => Some(Action::Extract),
             _ => None,
         }
     }
@@ -493,6 +497,12 @@ mod tests {
         }
 
         assert_eq!(Author::parse("system"), None);
+    }
+
+    #[test]
+    fn action_extract_round_trips() {
+        assert_eq!(Action::Extract.as_str(), "extract");
+        assert_eq!(Action::parse("extract"), Some(Action::Extract));
     }
 
     #[test]

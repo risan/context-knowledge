@@ -239,7 +239,7 @@ fn clean_snippet(text: &str) -> String {
     collapsed.chars().take(SNIPPET_CHARS).collect()
 }
 
-fn search_terms(query: &str) -> Vec<String> {
+pub(crate) fn search_terms(query: &str) -> Vec<String> {
     query
         .split(|character: char| !character.is_alphanumeric())
         .filter(|term| !term.is_empty())

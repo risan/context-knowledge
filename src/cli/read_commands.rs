@@ -40,6 +40,7 @@ pub fn status(
             "device": status.device,
             "records": status.records,
             "collection": collection,
+            "jobs": status.jobs,
         });
         println!("{}", serde_json::to_string(&body).expect("a JSON body"));
 
@@ -54,6 +55,7 @@ pub fn status(
         "{}",
         output::collection_text(&status.collection, crate::model::now())
     );
+    print!("{}", output::jobs_text(&status.jobs));
     if let Some((report, delivery_error)) = local_run {
         let mut line = format!(
             "collect (this machine): last run {} {}",

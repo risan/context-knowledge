@@ -1,0 +1,190 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::api::{
+    ClaimRequest, ClaimedStep, JobState, ProviderOffer, StepFailure, StepOutcome, StepResult,
+};
+use crate::client::{Client, ClientError};
+use crate::config::ProviderConfig;
+use crate::extract::MAX_STEP_OUTPUT;
+use crate::providers::run_step;
+
+#[derive(Debug)]
+pub enum HostError {
+    LeaseLost(String),
+    Failed(String),
+}
+
+pub trait JobHost {
+    fn claim(&self, offers: &[ProviderOffer]) -> Result<Option<ClaimedStep>, HostError>;
+    fn submit(&self, job: i64, result: &StepResult) -> Result<StepOutcome, HostError>;
+    fn fail(&self, job: i64, failure: &StepFailure) -> Result<StepOutcome, HostError>;
+}
+
+fn host_error(error: ClientError, server: &str) -> HostError {
+    match error {
+        ClientError::Conflict { message, .. } => HostError::LeaseLost(message),
+        other => HostError::Failed(crate::cli::client_failure(other, server).message),
+    }
+}
+
+impl JobHost for Client {
+    fn claim(&self, offers: &[ProviderOffer]) -> Result<Option<ClaimedStep>, HostError> {
+        let request = ClaimRequest {
+            providers: offers.to_vec(),
+        };
+
+        self.claim_step(&request)
+            .map(|response| response.step)
+            .map_err(|error| host_error(error, self.base_url()))
+    }
+
+    fn submit(&self, job: i64, result: &StepResult) -> Result<StepOutcome, HostError> {
+        self.submit_step(job, result)
+            .map_err(|error| host_error(error, self.base_url()))
+    }
+
+    fn fail(&self, job: i64, failure: &StepFailure) -> Result<StepOutcome, HostError> {
+        self.fail_step(job, failure)
+            .map_err(|error| host_error(error, self.base_url()))
+    }
+}
+
+pub struct WorkerOptions {
+    pub follow: bool,
+    pub poll: Duration,
+    pub job_dir: Option<PathBuf>,
+    pub stop: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerSummary {
+    pub steps: i64,
+    pub done: i64,
+    pub failed: i64,
+}
+
+fn sleep_until_poll(poll: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + poll;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+}
+
+fn count(summary: &mut WorkerSummary, outcome: &StepOutcome) {
+    match outcome.state {
+        JobState::Done => summary.done += 1,
+        JobState::Failed => summary.failed += 1,
+        _ => {}
+    }
+}
+
+pub fn run_worker(
+    host: &dyn JobHost,
+    providers: &[ProviderConfig],
+    options: &WorkerOptions,
+    report: &mut dyn FnMut(String),
+) -> Result<WorkerSummary, String> {
+    let offers: Vec<ProviderOffer> = providers
+        .iter()
+        .map(|provider| ProviderOffer {
+            name: provider.name.clone(),
+            max_input_chars: provider.max_input_chars,
+        })
+        .collect();
+    let mut summary = WorkerSummary::default();
+
+    loop {
+        if options.stop.load(Ordering::SeqCst) {
+            return Ok(summary);
+        }
+        let step = match host.claim(&offers) {
+            Ok(Some(step)) => step,
+            Ok(None) => {
+                if !options.follow {
+                    return Ok(summary);
+                }
+                sleep_until_poll(options.poll, &options.stop);
+                continue;
+            }
+            Err(HostError::LeaseLost(message)) => {
+                report(format!("job: result discarded: {message}"));
+                continue;
+            }
+            Err(HostError::Failed(message)) => {
+                if !options.follow {
+                    return Err(message);
+                }
+                report(message);
+                sleep_until_poll(options.poll, &options.stop);
+                continue;
+            }
+        };
+        summary.steps += 1;
+
+        let outcome = match providers
+            .iter()
+            .find(|provider| provider.name == step.provider)
+        {
+            None => host.fail(
+                step.job,
+                &StepFailure {
+                    lease: step.lease.clone(),
+                    error: format!(
+                        "provider {} is not configured on this worker",
+                        step.provider
+                    ),
+                },
+            ),
+            Some(provider) => match run_step(provider, &step, options.job_dir.as_deref()) {
+                Ok(output) if output.len() > MAX_STEP_OUTPUT => host.fail(
+                    step.job,
+                    &StepFailure {
+                        lease: step.lease.clone(),
+                        error: "model output is larger than 1 MiB".to_string(),
+                    },
+                ),
+                Ok(output) => host.submit(
+                    step.job,
+                    &StepResult {
+                        lease: step.lease.clone(),
+                        output,
+                    },
+                ),
+                Err(error) => host.fail(
+                    step.job,
+                    &StepFailure {
+                        lease: step.lease.clone(),
+                        error: error.chars().take(2_000).collect(),
+                    },
+                ),
+            },
+        };
+
+        match outcome {
+            Ok(outcome) => {
+                report(format!(
+                    "job {} {}: {}",
+                    step.job, step.step, outcome.message
+                ));
+                count(&mut summary, &outcome);
+            }
+            Err(HostError::LeaseLost(message)) => {
+                report(format!("job {}: result discarded: {message}", step.job));
+            }
+            Err(HostError::Failed(message)) => {
+                if !options.follow {
+                    return Err(message);
+                }
+                report(message);
+                sleep_until_poll(options.poll, &options.stop);
+            }
+        }
+    }
+}

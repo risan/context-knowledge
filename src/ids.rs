@@ -13,6 +13,10 @@ pub fn new_id() -> String {
     random_string(10)
 }
 
+pub fn new_lease() -> String {
+    random_string(26)
+}
+
 pub fn is_valid_id(id: &str) -> bool {
     id.len() == 10 && id.bytes().all(|byte| ALPHABET.contains(&byte))
 }
@@ -41,6 +45,19 @@ mod tests {
 
             assert_eq!(id.len(), 10);
             assert!(id.chars().all(|c| ALPHABET.contains(c)), "bad id {id}");
+        }
+    }
+
+    #[test]
+    fn new_lease_is_26_chars_of_the_alphabet() {
+        for _ in 0..100 {
+            let lease = new_lease();
+
+            assert_eq!(lease.len(), 26);
+            assert!(
+                lease.chars().all(|c| ALPHABET.contains(c)),
+                "bad lease {lease}"
+            );
         }
     }
 

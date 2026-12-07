@@ -1,4 +1,4 @@
-pub const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE records (
@@ -106,5 +106,46 @@ CREATE TABLE collect_runs (
     device TEXT PRIMARY KEY,
     report TEXT NOT NULL,
     received_at TEXT NOT NULL
+) STRICT;
+"#;
+
+const MIGRATION_3: &str = r#"
+CREATE TABLE jobs (
+    id INTEGER PRIMARY KEY,
+    job_type TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed')),
+    session_seq INTEGER REFERENCES sessions (seq),
+    from_turn INTEGER,
+    to_turn INTEGER,
+    order_at TEXT NOT NULL,
+    step TEXT NOT NULL,
+    progress TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    retry_at TEXT,
+    lease TEXT,
+    lease_expires_at TEXT,
+    worker TEXT,
+    provider TEXT,
+    stats TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT,
+    turns_purged_at TEXT
+) STRICT;
+CREATE INDEX jobs_claim ON jobs (state, order_at, id);
+CREATE UNIQUE INDEX jobs_open_extraction ON jobs (session_seq)
+    WHERE job_type = 'extraction' AND state <> 'done';
+CREATE INDEX jobs_retention ON jobs (finished_at)
+    WHERE job_type = 'extraction' AND state = 'done' AND turns_purged_at IS NULL;
+
+CREATE TABLE session_summaries (
+    session_seq INTEGER PRIMARY KEY REFERENCES sessions (seq),
+    summary TEXT NOT NULL,
+    through_turn INTEGER NOT NULL,
+    record_ids TEXT NOT NULL,
+    job_id INTEGER NOT NULL REFERENCES jobs (id),
+    updated_at TEXT NOT NULL
 ) STRICT;
 "#;

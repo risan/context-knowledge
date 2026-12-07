@@ -4,6 +4,7 @@ pub mod output;
 pub mod password;
 pub mod read_commands;
 pub mod server_commands;
+pub mod worker_commands;
 pub mod write_commands;
 
 use std::path::PathBuf;
@@ -111,6 +112,19 @@ pub enum Command {
         #[arg(long)]
         server: Option<String>,
     },
+    Worker {
+        #[arg(long)]
+        follow: bool,
+    },
+    Jobs {
+        #[command(subcommand)]
+        command: JobsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum JobsCommand {
+    Retry { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -286,6 +300,10 @@ pub fn run() -> ExitCode {
         Command::Edit { id } => with_client(|client| edit::edit(client, &id)),
         Command::Collect { history, dry_run } => collect_commands::collect(history, dry_run),
         Command::Setup { server } => collect_commands::setup(server),
+        Command::Worker { follow } => worker_commands::worker(follow),
+        Command::Jobs { command } => match command {
+            JobsCommand::Retry { id } => worker_commands::jobs_retry(id),
+        },
     };
 
     match result {

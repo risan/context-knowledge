@@ -146,7 +146,7 @@ fn stored_record(
     })
 }
 
-fn load_record(
+pub(crate) fn load_record(
     conn: &Connection,
     id: &str,
     version: Option<i64>,
@@ -303,55 +303,119 @@ fn validate_links(
     Ok(())
 }
 
+pub(crate) fn create_record_tx(
+    conn: &Connection,
+    state: RecordState,
+    change: &Change,
+    now: Timestamp,
+) -> Result<String, StoreError> {
+    let state = normalize_state(state)?;
+    validate_links(conn, &state, None)?;
+
+    for _ in 0..5 {
+        let id = ids::new_id();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM records WHERE id = ?1)",
+            [&id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            continue;
+        }
+
+        let snapshot = Snapshot {
+            state: &state,
+            change,
+            created_at: now,
+        };
+        insert_head(conn, &id, 1, &snapshot)?;
+        insert_version(conn, &id, 1, &snapshot)?;
+        replace_derived(conn, &id, &state)?;
+        let seq: i64 = conn.query_row("SELECT seq FROM records WHERE id = ?1", [&id], |row| {
+            row.get(0)
+        })?;
+        insert_fts(conn, seq, &state.content)?;
+
+        return Ok(id);
+    }
+
+    Err(StoreError::Data(
+        "could not allocate a unique record id".to_string(),
+    ))
+}
+
+pub(crate) fn write_version_tx(
+    conn: &Connection,
+    id: &str,
+    base_version: i64,
+    state: RecordState,
+    change: &Change,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let state = normalize_state(state)?;
+
+    let Some(head) = head_row(conn, id)? else {
+        return Err(StoreError::NotFound(format!("no record {id}")));
+    };
+    if head.version != base_version {
+        return Err(StoreError::VersionConflict {
+            id: id.to_string(),
+            current_version: head.version,
+        });
+    }
+
+    let Some(head_record) = load_record(conn, id, None)? else {
+        return Err(StoreError::Data(format!("record {id} has no head version")));
+    };
+    if head_record.state == state && change.action != Action::Restore {
+        return Ok(false);
+    }
+
+    validate_links(conn, &state, Some(id))?;
+
+    let next_version = head.version + 1;
+    let snapshot = Snapshot {
+        state: &state,
+        change,
+        created_at: now,
+    };
+    insert_version(conn, id, next_version, &snapshot)?;
+    conn.execute(
+        "UPDATE records SET version = ?2, kind = ?3, title = ?4, title_norm = ?5, scope = ?6,
+         status = ?7, valid_from = ?8, valid_until = ?9, updated_at = ?10 WHERE id = ?1",
+        params![
+            id,
+            next_version,
+            state.content.kind,
+            state.content.title,
+            model::normalize_key(&state.content.title),
+            state.content.scope,
+            state.status.as_str(),
+            state.content.valid_from.map(|value| value.to_string()),
+            state.content.valid_until.map(|value| value.to_string()),
+            now.to_string(),
+        ],
+    )?;
+    replace_derived(conn, id, &state)?;
+    conn.execute("DELETE FROM records_fts WHERE rowid = ?1", [head.seq])?;
+    insert_fts(conn, head.seq, &state.content)?;
+
+    Ok(true)
+}
+
 impl Store {
     pub fn create_record(
         &mut self,
         state: RecordState,
         change: &Change,
     ) -> Result<StoredRecord, StoreError> {
-        let state = normalize_state(state)?;
-        validate_links(&self.conn, &state, None)?;
         let now = model::now();
+        let transaction = self.conn.unchecked_transaction()?;
+        let id = create_record_tx(&transaction, state, change, now)?;
+        transaction.commit()?;
 
-        let mut last_id_error = None;
-        for _ in 0..5 {
-            let transaction = self.conn.unchecked_transaction()?;
-            let id = ids::new_id();
-            let snapshot = Snapshot {
-                state: &state,
-                change,
-                created_at: now,
-            };
-
-            match insert_head(&transaction, &id, 1, &snapshot)
-                .and_then(|()| insert_version(&transaction, &id, 1, &snapshot))
-                .and_then(|()| replace_derived(&transaction, &id, &state))
-                .and_then(|()| {
-                    let seq: i64 = transaction.query_row(
-                        "SELECT seq FROM records WHERE id = ?1",
-                        [&id],
-                        |row| row.get(0),
-                    )?;
-
-                    insert_fts(&transaction, seq, &state.content)
-                }) {
-                Ok(()) => {
-                    transaction.commit()?;
-
-                    return load_record(&self.conn, &id, None)?.ok_or_else(|| {
-                        StoreError::Data("record vanished after it was created".to_string())
-                    });
-                }
-                Err(StoreError::Sqlite(error)) if error.to_string().contains("records.id") => {
-                    last_id_error = Some(StoreError::Sqlite(error));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-
-        Err(last_id_error.unwrap_or_else(|| {
-            StoreError::Data("could not allocate a unique record id".to_string())
-        }))
+        load_record(&self.conn, &id, None)?
+            .ok_or_else(|| StoreError::Data("record vanished after it was created".to_string()))
     }
 
     pub fn get_record(&self, id: &str) -> Result<Option<StoredRecord>, StoreError> {
@@ -369,67 +433,15 @@ impl Store {
         state: RecordState,
         change: &Change,
     ) -> Result<WriteResult, StoreError> {
-        let state = normalize_state(state)?;
         let now = model::now();
-
         let transaction = self.conn.unchecked_transaction()?;
-        let Some(head) = head_row(&transaction, id)? else {
-            return Err(StoreError::NotFound(format!("no record {id}")));
-        };
-        if head.version != base_version {
-            return Err(StoreError::VersionConflict {
-                id: id.to_string(),
-                current_version: head.version,
-            });
-        }
-
-        let Some(head_record) = load_record(&transaction, id, None)? else {
-            return Err(StoreError::Data(format!("record {id} has no head version")));
-        };
-        if head_record.state == state && change.action != Action::Restore {
-            return Ok(WriteResult {
-                changed: false,
-                record: head_record,
-            });
-        }
-
-        validate_links(&transaction, &state, Some(id))?;
-
-        let next_version = head.version + 1;
-        let snapshot = Snapshot {
-            state: &state,
-            change,
-            created_at: now,
-        };
-        insert_version(&transaction, id, next_version, &snapshot)?;
-        transaction.execute(
-            "UPDATE records SET version = ?2, kind = ?3, title = ?4, title_norm = ?5, scope = ?6,
-             status = ?7, valid_from = ?8, valid_until = ?9, updated_at = ?10 WHERE id = ?1",
-            params![
-                id,
-                next_version,
-                state.content.kind,
-                state.content.title,
-                model::normalize_key(&state.content.title),
-                state.content.scope,
-                state.status.as_str(),
-                state.content.valid_from.map(|value| value.to_string()),
-                state.content.valid_until.map(|value| value.to_string()),
-                now.to_string(),
-            ],
-        )?;
-        replace_derived(&transaction, id, &state)?;
-        transaction.execute("DELETE FROM records_fts WHERE rowid = ?1", [head.seq])?;
-        insert_fts(&transaction, head.seq, &state.content)?;
+        let changed = write_version_tx(&transaction, id, base_version, state, change, now)?;
         transaction.commit()?;
 
         let record = load_record(&self.conn, id, None)?
             .ok_or_else(|| StoreError::Data(format!("record {id} vanished after a write")))?;
 
-        Ok(WriteResult {
-            changed: true,
-            record,
-        })
+        Ok(WriteResult { changed, record })
     }
 
     pub fn view_of(&self, record: &StoredRecord) -> Result<RecordView, StoreError> {
@@ -722,6 +734,55 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn writes_in_one_transaction_roll_back_together() {
+        let mut store = Store::open_in_memory().unwrap();
+        let existing = create(&mut store, "Existing", "one");
+        let total = store.counts().unwrap().total;
+
+        {
+            let transaction = store.conn.unchecked_transaction().unwrap();
+            create_record_tx(
+                &transaction,
+                state("Rolled back", "body"),
+                &add_change(),
+                model::now(),
+            )
+            .unwrap();
+            write_version_tx(
+                &transaction,
+                &existing.id,
+                1,
+                with_body(&existing, "two"),
+                &edit_change(),
+                model::now(),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(store.counts().unwrap().total, total);
+        assert_eq!(store.get_record(&existing.id).unwrap().unwrap().version, 1);
+    }
+
+    #[test]
+    fn extract_action_round_trips_through_the_store() {
+        let mut store = Store::open_in_memory().unwrap();
+        let created = create(&mut store, "Title", "one");
+        let change = Change {
+            action: Action::Extract,
+            device: None,
+            restored_from: None,
+        };
+
+        store
+            .write_version(&created.id, 1, with_body(&created, "two"), &change)
+            .unwrap();
+
+        let view = store.record_view(&created.id, None).unwrap().unwrap();
+        assert_eq!(view.updated_by.action, "extract");
+        assert_eq!(view.updated_by.device, None);
     }
 
     #[test]

@@ -157,6 +157,8 @@ pub struct StatusResponse {
     pub records: RecordCounts,
     #[serde(default)]
     pub collection: CollectionStatus,
+    #[serde(default)]
+    pub jobs: JobsStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -308,4 +310,140 @@ impl RunResult {
             RunResult::Failed => "failed",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+impl JobState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobState::Pending => "pending",
+            JobState::Running => "running",
+            JobState::Done => "done",
+            JobState::Failed => "failed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<JobState> {
+        match text {
+            "pending" => Some(JobState::Pending),
+            "running" => Some(JobState::Running),
+            "done" => Some(JobState::Done),
+            "failed" => Some(JobState::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOffer {
+    pub name: String,
+    pub max_input_chars: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRequest {
+    pub providers: Vec<ProviderOffer>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimResponse {
+    pub step: Option<ClaimedStep>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedStep {
+    pub job: i64,
+    pub lease: String,
+    pub job_type: String,
+    pub step: String,
+    pub provider: String,
+    pub timeout_secs: u64,
+    pub system: String,
+    pub prompt: String,
+}
+
+// The prompt is session text, so a Debug of the whole step would put it in logs.
+impl std::fmt::Debug for ClaimedStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimedStep")
+            .field("job", &self.job)
+            .field("step", &self.step)
+            .field("provider", &self.provider)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepResult {
+    pub lease: String,
+    pub output: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepFailure {
+    pub lease: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepOutcome {
+    pub job: i64,
+    pub state: JobState,
+    pub step: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobView {
+    pub id: i64,
+    pub job_type: String,
+    pub state: JobState,
+    pub step: String,
+    pub harness: Option<Harness>,
+    pub session: Option<String>,
+    pub from_turn: Option<i64>,
+    pub to_turn: Option<i64>,
+    pub attempts: i64,
+    pub failures: i64,
+    pub last_error: Option<String>,
+    pub retry_at: Option<Timestamp>,
+    pub worker: Option<String>,
+    pub provider: Option<String>,
+    pub route: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCounts {
+    pub pending: i64,
+    pub running: i64,
+    pub failed: i64,
+    pub done: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingCounts {
+    pub accepted: i64,
+    pub rejected: i64,
+    pub invalid: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobsStatus {
+    pub counts: JobCounts,
+    pub waiting_sessions: i64,
+    pub findings: FindingCounts,
+    pub pending: Vec<JobView>,
+    pub running: Vec<JobView>,
+    pub failed: Vec<JobView>,
 }

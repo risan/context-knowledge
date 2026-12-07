@@ -26,14 +26,15 @@ A refused HTTP request answers with:
 
 - `error` — a stable code: `invalid`, `unauthorized`, `owner_password_required`,
   `owner_password_invalid`, `owner_password_not_set`, `not_found`,
-  `version_conflict`, `owner_throttled`, `store_busy`, `store_error`.
+  `version_conflict`, `owner_throttled`, `store_busy`, `lease_lost`,
+  `store_error`.
 - `message` — the human-readable reason.
 - `current_version` — the record's current version on a `version_conflict`.
 
 ## `ck status --json`
 
 ```json
-{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]}}
+{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"pending":[],"running":[],"failed":[]}}
 ```
 
 - `server` — the configured server URL.
@@ -61,6 +62,11 @@ A refused HTTP request answers with:
     confirmed, or `null`. It has the run report's keys plus `delivery_error`
     (why the report could not be posted, or `null`). A run's `result` is
     `failed` when it stopped early, for example with the server unreachable.
+- `jobs` — the job queue: `counts` (`pending`, `running`, `failed`, `done`),
+  `waiting_sessions` (sessions with unextracted turns and no open job), and
+  `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs. The
+  `pending`, `running` and `failed` arrays hold `JobView` objects, described
+  under `Job API`.
 
 ## `ck search --json`
 
@@ -108,8 +114,8 @@ Each result:
   and `sources`.
 - `created_at`, `updated_at` — the record's first and last change.
 - `updated_by` — the last change: `device` (`null` for a server-side change),
-  `action` (`add`, `edit`, `confirm`, `restore` or `link`) and `restored_from`
-  (the restored version on a restore, else `null`).
+  `action` (`add`, `edit`, `confirm`, `restore`, `link` or `extract`) and
+  `restored_from` (the restored version on a restore, else `null`).
 
 ### Source objects
 
@@ -166,3 +172,43 @@ sit behind the same device-token check as every other route.
 stores only the turns at or past `first_turn` that the server does not already
 have, and never rewrites a turn it holds; a resend therefore stores nothing
 twice, and the client advances its local position only from `turn_count`.
+
+## Job API (HTTP, workers only)
+
+A worker claims one step, calls its provider and posts the text back. The
+routes have no CLI form and sit behind the same device-token check as every
+other route.
+
+- `POST /api/v1/jobs/claim` takes `{"providers":[{"name":"deepseek","max_input_chars":150000}]}`
+  (1 to 16 offers) and answers `{"step":{...}}`, or `{"step":null}` when no
+  job is claimable. The step has `job`, `lease`, `job_type`, `step`
+  (`extract` or `judge`), `provider`, `timeout_secs`, `system` and `prompt`.
+- `POST /api/v1/jobs/{id}/result` takes `{"lease":"<lease>","output":"<model text>"}`
+  and answers a `StepOutcome`. An output above 1 MiB fails the job, not the
+  request.
+- `POST /api/v1/jobs/{id}/fail` takes `{"lease":"<lease>","error":"<message>"}`
+  and answers a `StepOutcome`.
+- `POST /api/v1/jobs/{id}/retry` re-queues a `failed` job and answers a
+  `JobView`.
+- A result or failure with a lease the job no longer holds answers `409` with
+  error `lease_lost`.
+
+A `StepOutcome` is `{"job":12,"state":"done","step":"extract","message":"done: 2 findings (...)"}`;
+`state` is `pending`, `running`, `done` or `failed`.
+
+A `JobView` is:
+
+```json
+{"id":12,"job_type":"extraction","state":"pending","step":"extract","harness":"claude","session":"ses_1","from_turn":0,"to_turn":8,"attempts":1,"failures":0,"last_error":null,"retry_at":null,"worker":"@server","provider":"deepseek","route":"deepseek","created_at":"2026-12-08T10:02:00Z","updated_at":"2026-12-08T10:02:00Z","finished_at":null}
+```
+
+- `id`, `job_type`, `state`, `step` — the job and its next step.
+- `harness`, `session`, `from_turn`, `to_turn` — the session range it
+  extracts, or `null` for a job without a session.
+- `attempts`, `failures` — claims so far and consecutive failed steps.
+- `last_error` — the last failure's message, or `null`.
+- `retry_at` — when an automatic retry runs, or `null`.
+- `worker`, `provider` — who ran the last step and through which provider.
+- `route` — the provider name configured for this job type, or `null`.
+- `created_at`, `updated_at`, `finished_at` — the job's first, last and
+  finishing times.
