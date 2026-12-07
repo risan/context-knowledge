@@ -272,6 +272,8 @@ mod tests {
         ServerConfig {
             listen: listen.iter().map(|entry| entry.parse().unwrap()).collect(),
             db: db.to_path_buf(),
+            jobs: Default::default(),
+            providers: Vec::new(),
         }
     }
 
