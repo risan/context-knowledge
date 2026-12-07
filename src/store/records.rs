@@ -167,7 +167,11 @@ fn json_column(value: &impl serde::Serialize, field: &str) -> Result<String, Sto
         .map_err(|error| StoreError::Data(format!("cannot serialize {field}: {error}")))
 }
 
-fn insert_fts(conn: &Connection, seq: i64, content: &RecordContent) -> Result<(), StoreError> {
+pub(super) fn insert_fts(
+    conn: &Connection,
+    seq: i64,
+    content: &RecordContent,
+) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO records_fts (rowid, title, aliases, body) VALUES (?1, ?2, ?3, ?4)",
         params![seq, content.title, content.aliases.join("\n"), content.body],
@@ -180,13 +184,13 @@ fn link_type_error(error: String) -> StoreError {
     StoreError::Invalid(error)
 }
 
-struct Snapshot<'a> {
-    state: &'a RecordState,
-    change: &'a Change,
-    created_at: Timestamp,
+pub(super) struct Snapshot<'a> {
+    pub(super) state: &'a RecordState,
+    pub(super) change: &'a Change,
+    pub(super) created_at: Timestamp,
 }
 
-fn insert_version(
+pub(super) fn insert_version(
     conn: &Connection,
     id: &str,
     version: i64,
@@ -249,7 +253,11 @@ fn insert_head(
     Ok(())
 }
 
-fn replace_derived(conn: &Connection, id: &str, state: &RecordState) -> Result<(), StoreError> {
+pub(super) fn replace_derived(
+    conn: &Connection,
+    id: &str,
+    state: &RecordState,
+) -> Result<(), StoreError> {
     conn.execute("DELETE FROM record_aliases WHERE record_id = ?1", [id])?;
     for alias in &state.content.aliases {
         conn.execute(
