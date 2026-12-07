@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Author, Quote, RecordContent};
 
+pub mod output;
+
 /// Bytes of model output a step may return; larger output fails the step.
 pub const MAX_STEP_OUTPUT: usize = 1_048_576;
 
