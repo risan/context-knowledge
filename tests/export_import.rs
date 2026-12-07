@@ -854,3 +854,520 @@ fn replace_imports_and_keeps_device_tokens_and_owner_password() {
         "owner password was replaced"
     );
 }
+
+fn git(root: &Path, dir: &Path, args: &[&str]) -> Output {
+    let mut command = base_command(root, "git");
+    command.current_dir(dir).args(args);
+    let finished = run_with_timeout(&mut command, 20);
+    assert!(!finished.timed_out, "git {args:?} timed out");
+
+    finished.output
+}
+
+fn git_ok(root: &Path, dir: &Path, args: &[&str]) -> Output {
+    let output = git(root, dir, args);
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    output
+}
+
+fn clone_pair(root: &Path) -> (PathBuf, PathBuf) {
+    let remote = root.join("remote.git");
+    git_ok(
+        root,
+        root,
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    let export = root.join("export");
+    git_ok(
+        root,
+        root,
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            export.to_str().unwrap(),
+        ],
+    );
+
+    (remote, export)
+}
+
+fn commit_count(root: &Path, dir: &Path) -> i64 {
+    let output = git_ok(root, dir, &["rev-list", "--all", "--count"]);
+
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+fn commit_field(root: &Path, dir: &Path, format: &str) -> String {
+    let output = git_ok(root, dir, &["log", "-1", &format!("--format={format}")]);
+
+    String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string()
+}
+
+fn ls_tree(root: &Path, dir: &Path) -> BTreeSet<String> {
+    let output = git_ok(root, dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn test_git_has_no_identity() {
+    let server = TestServer::start();
+    let (_remote, export) = clone_pair(server.root());
+
+    let output = git(server.root(), &export, &["config", "--get", "user.email"]);
+
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn push_commits_once_and_skips_unchanged() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        create(&mut store, "First", "one", "global");
+        create(&mut store, "Second", "two", "global");
+    }
+    let (remote, export) = clone_pair(server.root());
+
+    let first = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(
+        first.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(stdout.contains("committed "), "{stdout}");
+    assert!(stdout.contains("pushed to origin"), "{stdout}");
+    assert_eq!(commit_count(server.root(), &remote), 1);
+
+    let second = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(second.status.success());
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(stdout.contains("no change to commit"), "{stdout}");
+    assert_eq!(commit_count(server.root(), &remote), 1);
+    assert_eq!(commit_count(server.root(), &export), 1);
+}
+
+#[test]
+fn commit_message_summarizes_the_changes() {
+    let server = TestServer::start();
+    let first = {
+        let mut store = server.store();
+        create(&mut store, "First", "one", "global")
+    };
+    let (remote, export) = clone_pair(server.root());
+    let pushed = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(pushed.status.success());
+
+    let second = {
+        let mut store = server.store();
+        let head = store.get_record(&first.id).unwrap().unwrap();
+        let mut state = head.state.clone();
+        state.content.title = "First renamed".to_string();
+        store
+            .write_version(
+                &first.id,
+                head.version,
+                state,
+                &edit_change(Action::Edit, None),
+            )
+            .unwrap();
+        create(&mut store, "Second", "two", "global")
+    };
+
+    let output = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(
+        output.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(
+        commit_field(server.root(), &remote, "%s"),
+        "ck export: 1 added, 1 updated, 0 removed"
+    );
+    let body = commit_field(server.root(), &remote, "%b");
+    assert!(
+        body.lines()
+            .any(|line| line == format!("added {} Second", second.id)),
+        "{body}"
+    );
+    assert!(
+        body.lines()
+            .any(|line| line == format!("updated {} First renamed", first.id)),
+        "{body}"
+    );
+    assert_eq!(
+        commit_field(server.root(), &remote, "%an <%ae>"),
+        "ck <ck@localhost>"
+    );
+}
+
+#[test]
+fn failed_push_keeps_the_commit_and_the_next_export_pushes_it() {
+    let server = TestServer::start();
+    let record = {
+        let mut store = server.store();
+        create(&mut store, "First", "one", "global")
+    };
+    let (remote, export) = clone_pair(server.root());
+    let pushed = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(pushed.status.success());
+
+    git_ok(
+        server.root(),
+        &export,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            server.root().join("missing.git").to_str().unwrap(),
+        ],
+    );
+    {
+        let mut store = server.store();
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        let mut state = head.state.clone();
+        state.content.body = "changed".to_string();
+        store
+            .write_version(
+                &record.id,
+                head.version,
+                state,
+                &edit_change(Action::Edit, None),
+            )
+            .unwrap();
+    }
+
+    let failed = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert_eq!(failed.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("git push failed"), "{stderr}");
+    assert!(stderr.contains("committed locally"), "{stderr}");
+    assert_eq!(commit_count(server.root(), &export), 2);
+    assert_eq!(commit_count(server.root(), &remote), 1);
+
+    git_ok(
+        server.root(),
+        &export,
+        &["remote", "set-url", "origin", remote.to_str().unwrap()],
+    );
+    let retried = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(
+        retried.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&retried.stdout);
+    assert!(stdout.contains("no change to commit"), "{stdout}");
+    assert!(stdout.contains("pushed to origin"), "{stdout}");
+    assert_eq!(commit_count(server.root(), &remote), 2);
+}
+
+#[test]
+fn push_needs_a_repository_root_with_origin() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        create(&mut store, "First", "one", "global");
+    }
+    let no_origin = server.root().join("no-origin");
+    std::fs::create_dir_all(&no_origin).unwrap();
+    git_ok(server.root(), &no_origin, &["init", "-q"]);
+    let (_remote, export) = clone_pair(server.root());
+    let subdirectory = export.join("sub");
+    std::fs::create_dir_all(&subdirectory).unwrap();
+    let plain = server.root().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let missing = server.root().join("missing");
+
+    let cases = [
+        (no_origin, "no origin remote"),
+        (subdirectory, "must be the top directory"),
+        (plain, "must be the top directory"),
+        (missing, "does not exist"),
+    ];
+    for (dir, expected) in cases {
+        let output = server.ck_db(&["export", dir.to_str().unwrap(), "--push"]);
+
+        assert_eq!(output.status.code(), Some(2), "{}", dir.display());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!dir.join(format::MARKER).exists());
+        assert!(!dir.join("records").exists());
+    }
+}
+
+#[test]
+fn push_uses_the_repository_identity_when_set() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        create(&mut store, "First", "one", "global");
+    }
+    let (remote, export) = clone_pair(server.root());
+    git_ok(server.root(), &export, &["config", "user.name", "Owner"]);
+    git_ok(
+        server.root(),
+        &export,
+        &["config", "user.email", "owner@example.com"],
+    );
+
+    let output = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(
+        output.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        commit_field(server.root(), &remote, "%an <%ae>"),
+        "Owner <owner@example.com>"
+    );
+}
+
+#[test]
+fn push_commits_only_the_export() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        seed_rich_store(&mut store);
+    }
+    let (_remote, export) = clone_pair(server.root());
+    std::fs::write(export.join("ck.db"), b"database").unwrap();
+    std::fs::write(export.join("notes.txt"), b"notes").unwrap();
+
+    let output = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+
+    assert!(
+        output.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected: BTreeSet<String> = tree(&export)
+        .keys()
+        .filter(|key| *key != "ck.db" && *key != "notes.txt")
+        .cloned()
+        .collect();
+    assert_eq!(ls_tree(server.root(), &export), expected);
+}
+
+#[test]
+fn push_refuses_unrelated_staged_changes() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        seed_rich_store(&mut store);
+    }
+    let (_remote, export) = clone_pair(server.root());
+    std::fs::write(export.join("notes.txt"), b"notes").unwrap();
+    git_ok(server.root(), &export, &["add", "notes.txt"]);
+
+    let output = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("staged changes outside the export"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!export.join(format::MARKER).exists());
+    assert!(!export.join("records").exists());
+    let staged = git_ok(server.root(), &export, &["diff", "--cached", "--name-only"]);
+    assert_eq!(String::from_utf8_lossy(&staged.stdout).trim(), "notes.txt");
+    let head = git(
+        server.root(),
+        &export,
+        &["rev-parse", "--verify", "-q", "HEAD"],
+    );
+    assert!(!head.status.success());
+}
+
+#[test]
+fn fresh_clone_imports_byte_for_byte() {
+    let server = TestServer::start();
+    let seeded = {
+        let mut store = server.store();
+        seed_rich_store(&mut store)
+    };
+    let ids = seeded_ids(&seeded);
+    let before = views(&server, &ids);
+    let (remote, export) = clone_pair(server.root());
+    std::fs::write(export.join(".gitattributes"), b"* text eol=crlf\n").unwrap();
+    git_ok(server.root(), &export, &["config", "user.name", "Owner"]);
+    git_ok(
+        server.root(),
+        &export,
+        &["config", "user.email", "owner@example.com"],
+    );
+    git_ok(server.root(), &export, &["add", ".gitattributes"]);
+    git_ok(
+        server.root(),
+        &export,
+        &["commit", "-q", "-m", "root attributes"],
+    );
+
+    let pushed = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(
+        pushed.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+
+    let fresh = server.root().join("fresh");
+    git_ok(
+        server.root(),
+        server.root(),
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            fresh.to_str().unwrap(),
+        ],
+    );
+    let b = TestServer::start();
+    let imported = b.ck_at(
+        b.root(),
+        &[
+            "import",
+            fresh.to_str().unwrap(),
+            "--db",
+            b.db_path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        imported.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    assert_eq!(views(&b, &ids), before);
+}
+
+#[test]
+fn info_attributes_that_change_bytes_are_refused() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        seed_rich_store(&mut store);
+    }
+    let (remote, export) = clone_pair(server.root());
+    std::fs::write(export.join(".git/info/attributes"), b"* text eol=lf\n").unwrap();
+
+    let output = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("would change the bytes of records/"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(commit_count(server.root(), &export), 0);
+    assert_eq!(commit_count(server.root(), &remote), 0);
+}
+
+#[test]
+fn push_refuses_a_change_that_filters_would_erase() {
+    let server = TestServer::start();
+    let record = {
+        let mut store = server.store();
+        create(&mut store, "Title", "a\nb", "global")
+    };
+    let (remote, export) = clone_pair(server.root());
+    let pushed = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+    assert!(
+        pushed.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&pushed.stderr)
+    );
+
+    let scratch = server.root().join("scratch");
+    export_dir(&server, &scratch);
+    let relative = format::record_path("global", "Title", &record.id);
+    let path = scratch.join(&relative);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("a\nb", "a\r\nb")).unwrap();
+
+    let b = TestServer::start();
+    let imported = b.ck_at(
+        b.root(),
+        &[
+            "import",
+            scratch.to_str().unwrap(),
+            "--db",
+            b.db_path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        imported.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+
+    std::fs::write(export.join(".git/info/attributes"), b"* text eol=lf\n").unwrap();
+    let output = b.ck_at(
+        b.root(),
+        &[
+            "export",
+            export.to_str().unwrap(),
+            "--push",
+            "--db",
+            b.db_path().to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("would change the bytes of records/"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(commit_count(server.root(), &export), 1);
+    assert_eq!(commit_count(server.root(), &remote), 1);
+}
+
+#[test]
+fn push_includes_ignored_export_files() {
+    let server = TestServer::start();
+    {
+        let mut store = server.store();
+        seed_rich_store(&mut store);
+    }
+    let (_remote, export) = clone_pair(server.root());
+    std::fs::write(export.join(".gitignore"), b"*.md\n").unwrap();
+    std::fs::write(export.join(".git/info/exclude"), b"records/\n").unwrap();
+    let global_ignore = server.root().join("config/git/ignore");
+    std::fs::create_dir_all(global_ignore.parent().unwrap()).unwrap();
+    std::fs::write(&global_ignore, b"history/\n").unwrap();
+
+    let output = server.ck_db(&["export", export.to_str().unwrap(), "--push"]);
+
+    assert!(
+        output.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected: BTreeSet<String> = tree(&export)
+        .keys()
+        .filter(|key| *key != ".gitignore")
+        .cloned()
+        .collect();
+    assert_eq!(ls_tree(server.root(), &export), expected);
+}

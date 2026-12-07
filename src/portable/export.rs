@@ -1,25 +1,37 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::portable::format;
+use crate::portable::git;
 use crate::store::Store;
+
+pub struct ExportOptions {
+    pub push: bool,
+}
 
 pub struct ExportReport {
     pub records: usize,
     pub versions: usize,
+    pub commit: Option<git::Commit>,
+    pub push: Option<Result<(), String>>,
 }
 
-pub fn export(store: &Store, dir: &Path) -> Result<ExportReport, String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+pub fn export(store: &Store, dir: &Path, options: &ExportOptions) -> Result<ExportReport, String> {
+    if options.push {
+        git::check_push_target(dir)?;
+    } else {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
     let _lock = lock_directory(dir)?;
     check_marker(dir)?;
     remove_symlinks(&dir.join("records"))?;
     remove_symlinks(&dir.join("history"))?;
 
     let mut written = HashSet::new();
+    let mut titles = BTreeMap::new();
     let mut records = 0;
     let mut versions = 0;
     {
@@ -46,6 +58,7 @@ pub fn export(store: &Store, dir: &Path) -> Result<ExportReport, String> {
             let text = format::render(head, true)?;
             write_if_changed(dir, &path, text.as_bytes())?;
             written.insert(path);
+            titles.insert(id.clone(), head.state.content.title.clone());
             records += 1;
             versions += history.versions.len();
         }
@@ -64,7 +77,21 @@ pub fn export(store: &Store, dir: &Path) -> Result<ExportReport, String> {
     sweep(dir, "records", &written)?;
     sweep(dir, "history", &written)?;
 
-    Ok(ExportReport { records, versions })
+    let (commit, push) = if options.push {
+        let commit = git::commit_all(dir, &titles)?;
+        let push = Some(git::push(dir));
+
+        (commit, push)
+    } else {
+        (None, None)
+    };
+
+    Ok(ExportReport {
+        records,
+        versions,
+        commit,
+        push,
+    })
 }
 
 fn lock_directory(dir: &Path) -> Result<File, String> {

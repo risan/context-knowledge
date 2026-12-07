@@ -2,10 +2,15 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::Failure;
 use crate::cli::server_commands;
-use crate::portable::export;
+use crate::portable::export::{self, ExportOptions};
 use crate::portable::import::{self, ImportFailure, ImportOptions};
 
-pub fn export(dir: &Path, config: Option<PathBuf>, db: Option<PathBuf>) -> Result<(), Failure> {
+pub fn export(
+    dir: &Path,
+    push: bool,
+    config: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<(), Failure> {
     let path = server_commands::db_path(config.as_deref(), db.as_deref())?;
     if !path.is_file() {
         return Err(Failure::error(format!(
@@ -14,13 +19,23 @@ pub fn export(dir: &Path, config: Option<PathBuf>, db: Option<PathBuf>) -> Resul
         )));
     }
     let store = server_commands::open_store(&path)?;
-    let report = export::export(&store, dir).map_err(Failure::error)?;
+    let report = export::export(&store, dir, &ExportOptions { push }).map_err(Failure::error)?;
     println!(
         "exported {} records ({} versions) to {}",
         report.records,
         report.versions,
         dir.display()
     );
+    if push {
+        match &report.commit {
+            Some(commit) => println!("committed {} {}", commit.id, commit.subject),
+            None => println!("no change to commit"),
+        }
+        if let Some(Err(error)) = &report.push {
+            return Err(Failure::error(error));
+        }
+        println!("pushed to origin");
+    }
 
     Ok(())
 }

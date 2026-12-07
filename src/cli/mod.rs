@@ -124,6 +124,8 @@ pub enum Command {
     Export {
         dir: PathBuf,
         #[arg(long)]
+        push: bool,
+        #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
@@ -321,7 +323,12 @@ pub fn run() -> ExitCode {
         Command::Jobs { command } => match command {
             JobsCommand::Retry { id } => worker_commands::jobs_retry(id),
         },
-        Command::Export { dir, config, db } => portable_commands::export(&dir, config, db),
+        Command::Export {
+            dir,
+            push,
+            config,
+            db,
+        } => portable_commands::export(&dir, push, config, db),
         Command::Import {
             dir,
             replace,

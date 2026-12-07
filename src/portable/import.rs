@@ -884,7 +884,7 @@ mod tests {
             )
             .unwrap();
         let dir = temp.join("valid-export");
-        export::export(&source, &dir).unwrap();
+        export::export(&source, &dir, &export::ExportOptions { push: false }).unwrap();
         let index = scan(&dir).unwrap();
 
         (source, record.id, dir, index)
