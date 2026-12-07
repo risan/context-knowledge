@@ -771,8 +771,25 @@ fn retention_deletes_old_turns_and_keeps_quotes() {
         turns.is_some_and(|turns| turns.len() == 2 && turns[0].seq == 2)
     });
 
+    let kept = server.store().get_record(&record.id).unwrap().unwrap();
+    match &kept.state.sources[..] {
+        [Source::Session { quotes, .. }] => {
+            assert_eq!(
+                quotes,
+                &vec![Quote {
+                    author: Author::User,
+                    at: Some(at(T1)),
+                    text: "turn zero".to_string(),
+                }]
+            );
+        }
+        other => panic!("unexpected sources {other:?}"),
+    }
     let get = home_get(&server, &record.id);
-    assert!(get.contains("turn zero"), "{get}");
+    assert!(
+        get.contains(&format!("[user {}] turn zero", at(T1))),
+        "{get}"
+    );
 }
 
 fn home_get(server: &TestServer, id: &str) -> String {
