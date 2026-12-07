@@ -1,9 +1,1826 @@
+use std::collections::{BTreeMap, HashSet};
+
+use jiff::{SignedDuration, Timestamp};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::api::{
+    ClaimedStep, FindingCounts, JobCounts, JobState, JobView, JobsStatus, ProviderOffer,
+    StepOutcome,
+};
+use crate::config::JobSettings;
+use crate::extract::merge::{self, MergePlan, RecordRef};
+use crate::extract::output::{parse_extract, parse_judge};
+use crate::extract::prompt::{
+    EXTRACT_SYSTEM, JUDGE_SYSTEM, JudgeItem, PromptSession, extract_context, extract_prompt,
+    judge_budget, judge_item_cost, judge_prompt, plan_part,
+};
+use crate::extract::{
+    Decision, Finding, Listed, MAX_STEP_OUTPUT, PartSpan, PartTurn, Progress, Target,
+};
+use crate::ids;
+use crate::model::{Action, Change, Harness, Link, Status};
+use crate::store::records::{create_record_tx, load_record, write_version_tx};
+use crate::store::similar::{CandidateQuery, candidates, fill_job_findings, job_candidates};
+use crate::store::{Store, StoreError, StoredRecord};
+
+pub const BUILTIN_WORKER: &str = "@server";
+pub const RETENTION_DAYS: i64 = 30;
+pub const AUTO_RETRY_LIMIT: i64 = 5;
+pub const MAX_REJUDGES: i64 = 3;
+pub const CANDIDATE_LIMIT: usize = 5;
+pub const MAX_LISTED: usize = 20;
+
+const JOB_COLUMNS: &str = "id, job_type, state, session_seq, from_turn, to_turn, step, \
+     progress, attempts, failures, last_error, retry_at, lease, worker, provider, \
+     created_at, updated_at, finished_at";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickReport {
+    pub released: i64,
+    pub requeued: i64,
+    pub enqueued: i64,
+    pub purged_turns: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSummary {
+    pub summary: String,
+    pub through_turn: i64,
+    pub record_ids: Vec<String>,
+    pub job_id: i64,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Debug)]
+struct JobRow {
+    id: i64,
+    job_type: String,
+    state: JobState,
+    session_seq: Option<i64>,
+    from_turn: Option<i64>,
+    to_turn: Option<i64>,
+    step: String,
+    progress: String,
+    attempts: i64,
+    failures: i64,
+    last_error: Option<String>,
+    retry_at: Option<String>,
+    lease: Option<String>,
+    worker: Option<String>,
+    provider: Option<String>,
+    created_at: String,
+    updated_at: String,
+    finished_at: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct JobSession {
+    seq: i64,
+    harness: Harness,
+    native_id: String,
+    repo: Option<String>,
+    started_at: Timestamp,
+}
+
+impl JobSession {
+    fn scope(&self) -> String {
+        self.repo.clone().unwrap_or_else(|| "global".to_string())
+    }
+}
+
+enum CheckOutcome {
+    Pending { step: String, message: String },
+    Done { message: String, stats: Value },
+    Failed { error: String },
+}
+
+enum ClaimAttempt {
+    Claimed(Box<ClaimedStep>),
+    Again,
+    None,
+}
+
+fn parse_time(text: &str, field: &str) -> Result<Timestamp, StoreError> {
+    text.parse()
+        .map_err(|_| StoreError::Data(format!("invalid {field} timestamp {text:?}")))
+}
+
+fn optional_time(text: Option<String>, field: &str) -> Result<Option<Timestamp>, StoreError> {
+    text.map(|text| parse_time(&text, field)).transpose()
+}
+
+fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+    let state: String = row.get(2)?;
+    let state = JobState::parse(&state).ok_or_else(|| {
+        rusqlite::Error::InvalidColumnType(2, "state".to_string(), rusqlite::types::Type::Text)
+    })?;
+
+    Ok(JobRow {
+        id: row.get(0)?,
+        job_type: row.get(1)?,
+        state,
+        session_seq: row.get(3)?,
+        from_turn: row.get(4)?,
+        to_turn: row.get(5)?,
+        step: row.get(6)?,
+        progress: row.get(7)?,
+        attempts: row.get(8)?,
+        failures: row.get(9)?,
+        last_error: row.get(10)?,
+        retry_at: row.get(11)?,
+        lease: row.get(12)?,
+        worker: row.get(13)?,
+        provider: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
+        finished_at: row.get(17)?,
+    })
+}
+
+fn load_job(conn: &Connection, id: i64) -> Result<Option<JobRow>, StoreError> {
+    let row = conn
+        .query_row(
+            &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"),
+            [id],
+            job_row,
+        )
+        .optional()?;
+
+    Ok(row)
+}
+
+fn load_session(conn: &Connection, seq: i64) -> Result<Option<JobSession>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT seq, harness, native_id, repo, started_at FROM sessions WHERE seq = ?1",
+            [seq],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((seq, harness, native_id, repo, started_at)) = row else {
+        return Ok(None);
+    };
+    let harness = Harness::parse(&harness)
+        .ok_or_else(|| StoreError::Data(format!("unknown session harness {harness:?}")))?;
+
+    Ok(Some(JobSession {
+        seq,
+        harness,
+        native_id,
+        repo,
+        started_at: parse_time(&started_at, "started_at")?,
+    }))
+}
+
+fn progress_of(row: &JobRow) -> Result<Progress, StoreError> {
+    serde_json::from_str(&row.progress)
+        .map_err(|error| StoreError::Data(format!("invalid job progress JSON: {error}")))
+}
+
+fn job_error(error: String) -> StoreError {
+    StoreError::Data(error)
+}
+
+fn check_lease(row: &JobRow, lease: &str) -> Result<(), StoreError> {
+    if row.state != JobState::Running || row.lease.as_deref() != Some(lease) {
+        return Err(StoreError::LeaseLost(format!(
+            "job {} is no longer leased to this worker",
+            row.id
+        )));
+    }
+
+    Ok(())
+}
+
+fn cut_error(error: &str) -> String {
+    error.chars().take(2_000).collect()
+}
+
+fn backoff_seconds(failures: i64) -> i64 {
+    60 * 4i64.pow(u32::try_from(failures.saturating_sub(1)).unwrap_or(0))
+}
+
+fn provider_for(
+    job_type: &str,
+    settings: &JobSettings,
+    offers: &[ProviderOffer],
+) -> Option<(String, usize)> {
+    match settings.routes.get(job_type) {
+        Some(route) => offers
+            .iter()
+            .find(|offer| &offer.name == route)
+            .map(|offer| (offer.name.clone(), offer.max_input_chars)),
+        None => offers
+            .iter()
+            .min_by(|a, b| a.name.cmp(&b.name))
+            .map(|offer| (offer.name.clone(), offer.max_input_chars)),
+    }
+}
+
+fn store_sets(records: &[Vec<StoredRecord>]) -> Vec<Vec<(String, i64)>> {
+    records
+        .iter()
+        .map(|records| {
+            records
+                .iter()
+                .map(|record| (record.id.clone(), record.version))
+                .collect()
+        })
+        .collect()
+}
+
+fn candidate_records(
+    conn: &Connection,
+    findings: &[Finding],
+    scope: &str,
+) -> Result<Vec<Vec<StoredRecord>>, StoreError> {
+    let mut result = Vec::new();
+    for finding in findings {
+        result.push(candidates(
+            conn,
+            scope,
+            &CandidateQuery::of(&finding.content),
+            CANDIDATE_LIMIT,
+        )?);
+    }
+
+    Ok(result)
+}
+
+fn load_turns(
+    conn: &Connection,
+    session_seq: i64,
+    from: i64,
+    to: i64,
+) -> Result<Vec<PartTurn>, StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT seq, author, at, text FROM session_turns
+         WHERE session_seq = ?1 AND seq >= ?2 AND seq < ?3 ORDER BY seq",
+    )?;
+    let rows = statement.query_map(params![session_seq, from, to], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+
+    let mut turns = Vec::new();
+    for row in rows {
+        let (turn, author, at, text) = row?;
+        let author = crate::model::Author::parse(&author)
+            .ok_or_else(|| StoreError::Data(format!("unknown turn author {author:?}")))?;
+        turns.push(PartTurn {
+            turn,
+            author,
+            at: optional_time(at, "turn at")?,
+            text,
+        });
+    }
+
+    Ok(turns)
+}
+
+fn part_turns(
+    conn: &Connection,
+    session_seq: i64,
+    part: &PartSpan,
+) -> Result<Vec<PartTurn>, StoreError> {
+    if part.chars.is_some() {
+        return load_turns(conn, session_seq, part.first, part.first + 1);
+    }
+
+    load_turns(conn, session_seq, part.first, part.end)
+}
+
+fn stored_summary(
+    conn: &Connection,
+    session_seq: i64,
+) -> Result<Option<StoredSummary>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT summary, through_turn, record_ids, job_id, updated_at
+             FROM session_summaries WHERE session_seq = ?1",
+            [session_seq],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((summary, through_turn, record_ids, job_id, updated_at)) = row else {
+        return Ok(None);
+    };
+    let record_ids: Vec<String> = serde_json::from_str(&record_ids)
+        .map_err(|error| StoreError::Data(format!("invalid summary record ids: {error}")))?;
+
+    Ok(Some(StoredSummary {
+        summary,
+        through_turn,
+        record_ids,
+        job_id,
+        updated_at: parse_time(&updated_at, "updated_at")?,
+    }))
+}
+
+fn claim_titles(
+    conn: &Connection,
+    session_seq: i64,
+    progress: &Progress,
+) -> Result<Vec<String>, StoreError> {
+    let stored = stored_summary(conn, session_seq)?
+        .map(|summary| summary.record_ids)
+        .unwrap_or_default();
+    let mut titles = Vec::new();
+    for finding in progress.findings.iter().rev() {
+        titles.push(finding.content.title.clone());
+    }
+    for id in stored.iter().rev() {
+        if let Some(record) = load_record(conn, id, None)? {
+            titles.push(record.state.content.title);
+        }
+    }
+
+    Ok(titles)
+}
+
+struct OwnedCandidate {
+    handle: String,
+    content: crate::model::RecordContent,
+    status: Option<Status>,
+}
+
+struct BuiltItem {
+    finding: usize,
+    candidates: Vec<OwnedCandidate>,
+    set: Vec<(String, i64)>,
+    handles: Vec<(String, Target)>,
+}
+
+fn build_judge_items(
+    conn: &Connection,
+    findings: &[Finding],
+    progress: &Progress,
+    undecided: &[usize],
+    scope: &str,
+) -> Result<Vec<BuiltItem>, StoreError> {
+    let records = candidate_records(conn, findings, scope)?;
+    let mut items = Vec::new();
+    let mut handle_number = 0;
+    for &index in undecided {
+        let retarget = progress.retarget.get(&index);
+        let excluded: HashSet<Target> = retarget
+            .map(|retarget| retarget.excluded.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut candidates = Vec::new();
+        let mut handles = Vec::new();
+
+        for record in &records[index] {
+            let target = Target::Record(record.id.clone());
+            if excluded.contains(&target) {
+                continue;
+            }
+            handle_number += 1;
+            let handle = format!("R{handle_number}");
+            candidates.push(OwnedCandidate {
+                handle: handle.clone(),
+                content: record.state.content.clone(),
+                status: Some(record.state.status),
+            });
+            handles.push((handle, target));
+        }
+
+        let mut earlier = job_candidates(conn, findings, index, CANDIDATE_LIMIT)?;
+        if let Some(retarget) = retarget {
+            for offer in &retarget.offer {
+                if !earlier.contains(offer) {
+                    earlier.push(*offer);
+                }
+            }
+        }
+        for earlier_index in earlier {
+            let target = Target::Finding(earlier_index);
+            if earlier_index >= index || excluded.contains(&target) {
+                continue;
+            }
+            let handle = format!("F{earlier_index}");
+            candidates.push(OwnedCandidate {
+                handle: handle.clone(),
+                content: findings[earlier_index].content.clone(),
+                status: None,
+            });
+            handles.push((handle, target));
+        }
+
+        items.push(BuiltItem {
+            finding: index,
+            candidates,
+            set: records[index]
+                .iter()
+                .map(|record| (record.id.clone(), record.version))
+                .collect(),
+            handles,
+        });
+    }
+
+    Ok(items)
+}
+
+fn write_progress(conn: &Connection, id: i64, progress: &Progress) -> Result<(), StoreError> {
+    let text = serde_json::to_string(progress)
+        .map_err(|error| StoreError::Data(format!("cannot serialize the job progress: {error}")))?;
+    conn.execute(
+        "UPDATE jobs SET progress = ?2 WHERE id = ?1",
+        params![id, text],
+    )?;
+
+    Ok(())
+}
+
+fn set_pending(
+    conn: &Connection,
+    row: &JobRow,
+    progress: &Progress,
+    step: &str,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let text = serde_json::to_string(progress)
+        .map_err(|error| StoreError::Data(format!("cannot serialize the job progress: {error}")))?;
+    conn.execute(
+        "UPDATE jobs SET state = 'pending', step = ?2, progress = ?3, lease = NULL,
+         lease_expires_at = NULL, updated_at = ?4 WHERE id = ?1",
+        params![row.id, step, text, now.to_string()],
+    )?;
+
+    Ok(())
+}
+
+fn set_failed(
+    conn: &Connection,
+    row: &mut JobRow,
+    error: &str,
+    now: Timestamp,
+) -> Result<StepOutcome, StoreError> {
+    let failures = row.failures + 1;
+    let retry_at = if failures <= AUTO_RETRY_LIMIT {
+        Some(now + SignedDuration::from_secs(backoff_seconds(failures)))
+    } else {
+        None
+    };
+    let error = cut_error(error);
+    conn.execute(
+        "UPDATE jobs SET state = 'failed', failures = ?2, last_error = ?3, retry_at = ?4,
+         lease = NULL, lease_expires_at = NULL, updated_at = ?5 WHERE id = ?1",
+        params![
+            row.id,
+            failures,
+            error,
+            retry_at.map(|value| value.to_string()),
+            now.to_string()
+        ],
+    )?;
+    row.failures = failures;
+    row.last_error = Some(error.clone());
+    row.retry_at = retry_at.map(|value| value.to_string());
+    row.updated_at = now.to_string();
+
+    Ok(StepOutcome {
+        job: row.id,
+        state: JobState::Failed,
+        step: row.step.clone(),
+        message: format!("failed: {error}"),
+    })
+}
+
+fn set_done(
+    conn: &Connection,
+    row: &mut JobRow,
+    stats: &Value,
+    message: &str,
+    now: Timestamp,
+) -> Result<StepOutcome, StoreError> {
+    let stats = serde_json::to_string(stats)
+        .map_err(|error| StoreError::Data(format!("cannot serialize job stats: {error}")))?;
+    conn.execute(
+        "UPDATE jobs SET state = 'done', progress = '{}', stats = ?2, lease = NULL,
+         lease_expires_at = NULL, finished_at = ?3, updated_at = ?3 WHERE id = ?1",
+        params![row.id, stats, now.to_string()],
+    )?;
+    row.updated_at = now.to_string();
+    row.finished_at = Some(now.to_string());
+
+    Ok(StepOutcome {
+        job: row.id,
+        state: JobState::Done,
+        step: row.step.clone(),
+        message: message.to_string(),
+    })
+}
+
+fn apply_outcome(
+    conn: &Connection,
+    row: &mut JobRow,
+    progress: &Progress,
+    outcome: CheckOutcome,
+    now: Timestamp,
+) -> Result<StepOutcome, StoreError> {
+    match outcome {
+        CheckOutcome::Failed { error } => set_failed(conn, row, &error, now),
+        CheckOutcome::Pending { step, message } => {
+            set_pending(conn, row, progress, &step, now)?;
+            row.state = JobState::Pending;
+            row.step = step.clone();
+            row.updated_at = now.to_string();
+
+            Ok(StepOutcome {
+                job: row.id,
+                state: JobState::Pending,
+                step,
+                message,
+            })
+        }
+        CheckOutcome::Done { message, stats } => set_done(conn, row, &stats, &message, now),
+    }
+}
+
+fn decide(conn: &Connection, progress: &mut Progress, scope: &str) -> Result<(), StoreError> {
+    fill_job_findings(conn, &progress.findings)?;
+    let records = candidate_records(conn, &progress.findings, scope)?;
+    for index in 0..progress.findings.len() {
+        if progress.decided.get(index).cloned().flatten().is_some() {
+            continue;
+        }
+        let set: Vec<(String, i64)> = records[index]
+            .iter()
+            .map(|record| (record.id.clone(), record.version))
+            .collect();
+        let earlier = job_candidates(conn, &progress.findings, index, CANDIDATE_LIMIT)?;
+        let exact_store = records[index]
+            .iter()
+            .find(|record| {
+                record
+                    .state
+                    .content
+                    .same_claim(&progress.findings[index].content)
+            })
+            .map(|record| Decision::Same(Target::Record(record.id.clone())));
+        let exact_finding = earlier
+            .iter()
+            .find(|&&earlier| {
+                progress.findings[earlier]
+                    .content
+                    .same_claim(&progress.findings[index].content)
+            })
+            .map(|&earlier| Decision::Same(Target::Finding(earlier)));
+        let both_empty = set.is_empty() && earlier.is_empty();
+        let decision = exact_store.or(exact_finding).or(if both_empty {
+            Some(Decision::New)
+        } else {
+            None
+        });
+        if let Some(decision) = decision {
+            progress.decided[index] = Some(decision);
+            progress.judged_against[index] = Some(set);
+        }
+    }
+
+    Ok(())
+}
+
+fn final_check(
+    conn: &Connection,
+    row: &JobRow,
+    progress: &mut Progress,
+    session: &JobSession,
+    now: Timestamp,
+) -> Result<CheckOutcome, StoreError> {
+    fill_job_findings(conn, &progress.findings)?;
+    let records = candidate_records(conn, &progress.findings, &session.scope())?;
+    let sets = store_sets(&records);
+
+    let mut stale = false;
+    for index in 0..progress.findings.len() {
+        let decided = progress.decided.get(index).cloned().flatten().is_some();
+        if !decided {
+            continue;
+        }
+        let judged = progress
+            .judged_against
+            .get(index)
+            .cloned()
+            .flatten()
+            .unwrap_or_default();
+        if judged != sets[index] {
+            progress.decided[index] = None;
+            stale = true;
+        }
+    }
+    if stale {
+        progress.rejudges += 1;
+    }
+    if progress.rejudges > MAX_REJUDGES {
+        return Ok(CheckOutcome::Failed {
+            error: "candidate records kept changing during the merge".to_string(),
+        });
+    }
+
+    let undecided: Vec<usize> = (0..progress.findings.len())
+        .filter(|index| progress.decided.get(*index).cloned().flatten().is_none())
+        .collect();
+    if !undecided.is_empty() {
+        return Ok(CheckOutcome::Pending {
+            step: "judge".to_string(),
+            message: format!(
+                "{} findings; judging {} against existing knowledge",
+                progress.findings.len(),
+                undecided.len()
+            ),
+        });
+    }
+
+    let decisions: Vec<Decision> = progress
+        .decided
+        .iter()
+        .map(|decision| decision.clone().unwrap_or(Decision::New))
+        .collect();
+    let mut loaded: BTreeMap<String, StoredRecord> = BTreeMap::new();
+    for decision in &decisions {
+        let id = match decision {
+            Decision::Same(Target::Record(id)) | Decision::Changed(Target::Record(id)) => id,
+            _ => continue,
+        };
+        if let Some(record) = load_record(conn, id, None)? {
+            loaded.insert(id.clone(), record);
+        }
+    }
+    let plan = merge::plan(
+        &progress.findings,
+        &decisions,
+        &loaded,
+        (session.harness.as_str(), &session.native_id),
+        now,
+    );
+    if !plan.redo.is_empty() {
+        progress.redos += 1;
+        for (index, retarget) in &plan.redo {
+            if let Some(decision) = progress.decided.get_mut(*index) {
+                *decision = None;
+            }
+            if let Some(judged) = progress.judged_against.get_mut(*index) {
+                *judged = None;
+            }
+            progress.retarget.insert(*index, retarget.clone());
+        }
+        return Ok(CheckOutcome::Pending {
+            step: "judge".to_string(),
+            message: format!(
+                "{} findings to judge again against this session's changes",
+                plan.redo.len()
+            ),
+        });
+    }
+
+    let stats = apply(conn, row, progress, session, &plan, now)?;
+    let findings = progress.findings.len();
+    let message = format!(
+        "done: {findings} findings ({} new, {} evidence, {} superseded, {} conflict), {} rejected, {} invalid",
+        plan.stats.new,
+        plan.stats.evidence,
+        plan.stats.superseded,
+        plan.stats.conflict,
+        progress.rejected,
+        progress.invalid
+    );
+    let mut stats = stats;
+    stats["parts"] = json!(progress.parts);
+    stats["findings"] = json!(findings);
+    stats["rejected"] = json!(progress.rejected);
+    stats["invalid"] = json!(progress.invalid);
+
+    Ok(CheckOutcome::Done { message, stats })
+}
+
+fn apply(
+    conn: &Connection,
+    row: &JobRow,
+    progress: &Progress,
+    session: &JobSession,
+    plan: &MergePlan,
+    now: Timestamp,
+) -> Result<Value, StoreError> {
+    let change = Change {
+        action: Action::Extract,
+        device: None,
+        restored_from: None,
+    };
+
+    let mut created_ids: Vec<String> = Vec::new();
+    for (index, state) in plan.creates.iter().enumerate() {
+        let mut state = state.clone();
+        for (from, link_type, to) in &plan.links {
+            if *from == RecordRef::Created(index)
+                && let RecordRef::Existing(id) = to
+            {
+                state.links.push(Link {
+                    link_type: link_type.clone(),
+                    target: id.clone(),
+                });
+            }
+        }
+        let id = create_record_tx(conn, state, &change, now)?;
+        created_ids.push(id);
+    }
+    let resolve = |reference: &RecordRef| -> Option<String> {
+        match reference {
+            RecordRef::Existing(id) => Some(id.clone()),
+            RecordRef::Created(index) => created_ids.get(*index).cloned(),
+        }
+    };
+
+    let mut updates: BTreeMap<String, (i64, crate::model::RecordState)> = plan.updates.clone();
+    for (from, link_type, to) in &plan.links {
+        let RecordRef::Existing(id) = from else {
+            continue;
+        };
+        let Some(target) = resolve(to) else {
+            continue;
+        };
+        let entry = match updates.get_mut(id) {
+            Some(entry) => entry,
+            None => {
+                let Some(loaded) = load_record(conn, id, None)? else {
+                    continue;
+                };
+                updates.insert(id.clone(), (loaded.version, loaded.state));
+                updates.get_mut(id).expect("just inserted")
+            }
+        };
+        entry.1.links.push(Link {
+            link_type: link_type.clone(),
+            target,
+        });
+    }
+    for (id, (base_version, state)) in &updates {
+        write_version_tx(conn, id, *base_version, state.clone(), &change, now)?;
+    }
+
+    for (index, state) in plan.creates.iter().enumerate() {
+        let has_created_link = plan.links.iter().any(|(from, _, to)| {
+            *from == RecordRef::Created(index) && matches!(to, RecordRef::Created(_))
+        });
+        if !has_created_link {
+            continue;
+        }
+        let mut state = state.clone();
+        for (from, link_type, to) in &plan.links {
+            if *from != RecordRef::Created(index) {
+                continue;
+            }
+            let Some(target) = resolve(to) else {
+                continue;
+            };
+            state.links.push(Link {
+                link_type: link_type.clone(),
+                target,
+            });
+        }
+        write_version_tx(conn, &created_ids[index], 1, state, &change, now)?;
+    }
+
+    let mut record_ids: Vec<String> = stored_summary(conn, session.seq)?
+        .map(|summary| summary.record_ids)
+        .unwrap_or_default();
+    for (index, reference) in plan.finding_records.iter().enumerate() {
+        if reference.is_none() {
+            continue;
+        }
+        let target = plan.finding_records[index].as_ref().and_then(resolve);
+        if let Some(id) = target
+            && !record_ids.contains(&id)
+        {
+            record_ids.push(id);
+        }
+    }
+    let record_ids_text = serde_json::to_string(&record_ids)
+        .map_err(|error| StoreError::Data(format!("cannot serialize record ids: {error}")))?;
+    let summary = progress.summary.clone().unwrap_or_default();
+    let to_turn = row.to_turn.unwrap_or(0);
+    conn.execute(
+        "INSERT INTO session_summaries (session_seq, summary, through_turn, record_ids, job_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (session_seq) DO UPDATE SET
+             summary = excluded.summary,
+             through_turn = excluded.through_turn,
+             record_ids = excluded.record_ids,
+             job_id = excluded.job_id,
+             updated_at = excluded.updated_at",
+        params![
+            session.seq,
+            summary,
+            to_turn,
+            record_ids_text,
+            row.id,
+            now.to_string()
+        ],
+    )?;
+    let from_turn = row.from_turn.unwrap_or(0);
+    let moved = conn.execute(
+        "UPDATE sessions SET extracted_turns = ?2 WHERE seq = ?1 AND extracted_turns = ?3",
+        params![session.seq, to_turn, from_turn],
+    )?;
+    if moved == 0 {
+        return Err(StoreError::Data(format!(
+            "session {} moved during extraction",
+            session.native_id
+        )));
+    }
+
+    Ok(json!({
+        "new": plan.stats.new,
+        "evidence": plan.stats.evidence,
+        "superseded": plan.stats.superseded,
+        "conflict": plan.stats.conflict,
+        "redos": progress.redos,
+        "rejudges": progress.rejudges,
+    }))
+}
+
+fn claim_attempt(
+    conn: &Connection,
+    worker: &str,
+    offers: &[ProviderOffer],
+    settings: &JobSettings,
+    now: Timestamp,
+) -> Result<ClaimAttempt, StoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' AND job_type = 'extraction'
+         ORDER BY order_at, id"
+    ))?;
+    let rows: Vec<JobRow> = statement
+        .query_map([], job_row)?
+        .collect::<Result<_, _>>()?;
+    drop(statement);
+
+    for mut row in rows {
+        let Some((provider, max_input_chars)) = provider_for(&row.job_type, settings, offers)
+        else {
+            continue;
+        };
+        let Some(session_seq) = row.session_seq else {
+            continue;
+        };
+        let Some(session) = load_session(conn, session_seq)? else {
+            continue;
+        };
+        let mut progress = progress_of(&row)?;
+        let to_turn = row
+            .to_turn
+            .ok_or_else(|| job_error(format!("job {} has no to_turn", row.id)))?;
+
+        let (step, system, prompt) = if row.step == "extract" {
+            let turns = load_turns(conn, session.seq, progress.next_turn, to_turn)?;
+            if turns.is_empty() {
+                progress.next_turn = to_turn;
+                write_progress(conn, row.id, &progress)?;
+                decide(conn, &mut progress, &session.scope())?;
+                let outcome = final_check(conn, &row, &mut progress, &session, now)?;
+                apply_outcome(conn, &mut row, &progress, outcome, now)?;
+
+                return Ok(ClaimAttempt::Again);
+            }
+
+            let prompt_session = PromptSession {
+                harness: session.harness,
+                repo: session.repo.clone(),
+                started_at: session.started_at,
+            };
+            let previous = match progress.summary.clone() {
+                Some(summary) => Some(summary),
+                None => stored_summary(conn, session.seq)?.map(|summary| summary.summary),
+            };
+            let titles = claim_titles(conn, session.seq, &progress)?;
+            let context = extract_context(
+                &prompt_session,
+                previous.as_deref(),
+                &titles,
+                max_input_chars,
+            );
+            let span = plan_part(&turns, progress.next_char, context.budget);
+            let covered: Vec<PartTurn> = if span.chars.is_some() {
+                vec![turns[0].clone()]
+            } else {
+                turns
+                    .into_iter()
+                    .filter(|turn| turn.turn >= span.first && turn.turn < span.end)
+                    .collect()
+            };
+            let prompt = extract_prompt(
+                &prompt_session,
+                previous.as_deref(),
+                &context.already_extracted,
+                &covered,
+                Some(&span),
+            );
+            progress.part = Some(span);
+            ("extract".to_string(), EXTRACT_SYSTEM.to_string(), prompt)
+        } else {
+            let undecided: Vec<usize> = (0..progress.findings.len())
+                .filter(|index| progress.decided.get(*index).cloned().flatten().is_none())
+                .collect();
+            if undecided.is_empty() {
+                decide(conn, &mut progress, &session.scope())?;
+                let outcome = final_check(conn, &row, &mut progress, &session, now)?;
+                apply_outcome(conn, &mut row, &progress, outcome, now)?;
+
+                return Ok(ClaimAttempt::Again);
+            }
+
+            fill_job_findings(conn, &progress.findings)?;
+            let built = build_judge_items(
+                conn,
+                &progress.findings,
+                &progress,
+                &undecided,
+                &session.scope(),
+            )?;
+            let budget = judge_budget(max_input_chars);
+            let items: Vec<JudgeItem<'_>> = built
+                .iter()
+                .map(|item| JudgeItem {
+                    finding: item.finding,
+                    content: &progress.findings[item.finding].content,
+                    candidates: item
+                        .candidates
+                        .iter()
+                        .map(|candidate| {
+                            (
+                                candidate.handle.clone(),
+                                &candidate.content,
+                                candidate.status,
+                            )
+                        })
+                        .collect(),
+                })
+                .collect();
+
+            let mut batch = Vec::new();
+            let mut selected = Vec::new();
+            let mut used = 0usize;
+            for (position, item) in items.iter().enumerate() {
+                let cost = judge_item_cost(item);
+                if cost > budget {
+                    let title = &progress.findings[item.finding].content.title;
+                    let error = format!(
+                        "judge input for finding \"{title}\" needs {cost} chars; provider {provider} allows {budget}; raise its max_input_chars or route extraction to a provider with a larger context"
+                    );
+                    let outcome = CheckOutcome::Failed { error };
+                    apply_outcome(conn, &mut row, &progress, outcome, now)?;
+
+                    return Ok(ClaimAttempt::Again);
+                }
+                if !batch.is_empty() && (used + cost > budget || batch.len() >= MAX_LISTED) {
+                    break;
+                }
+                used += cost;
+                batch.push(Listed {
+                    finding: built[position].finding,
+                    set: built[position].set.clone(),
+                    handles: built[position].handles.clone(),
+                });
+                selected.push(position);
+            }
+            let prompt = judge_prompt(
+                &selected
+                    .iter()
+                    .map(|position| JudgeItem {
+                        finding: items[*position].finding,
+                        content: items[*position].content,
+                        candidates: items[*position].candidates.clone(),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            progress.batch = batch;
+            progress.part = None;
+            ("judge".to_string(), JUDGE_SYSTEM.to_string(), prompt)
+        };
+
+        let lease = ids::new_lease();
+        let expires = now + SignedDuration::from_secs(2 * settings.step_timeout_secs as i64);
+        let progress_text = serde_json::to_string(&progress).map_err(|error| {
+            StoreError::Data(format!("cannot serialize the job progress: {error}"))
+        })?;
+        conn.execute(
+            "UPDATE jobs SET state = 'running', step = ?2, progress = ?3, lease = ?4,
+             lease_expires_at = ?5, attempts = attempts + 1, worker = ?6, provider = ?7,
+             updated_at = ?8 WHERE id = ?1",
+            params![
+                row.id,
+                step,
+                progress_text,
+                lease,
+                expires.to_string(),
+                worker,
+                provider,
+                now.to_string()
+            ],
+        )?;
+
+        return Ok(ClaimAttempt::Claimed(Box::new(ClaimedStep {
+            job: row.id,
+            lease,
+            job_type: row.job_type.clone(),
+            step,
+            provider,
+            timeout_secs: settings.step_timeout_secs,
+            system,
+            prompt,
+        })));
+    }
+
+    Ok(ClaimAttempt::None)
+}
+
+fn job_view(
+    conn: &Connection,
+    row: &JobRow,
+    settings: &JobSettings,
+) -> Result<JobView, StoreError> {
+    let session = match row.session_seq {
+        Some(seq) => load_session(conn, seq)?,
+        None => None,
+    };
+
+    Ok(JobView {
+        id: row.id,
+        job_type: row.job_type.clone(),
+        state: row.state,
+        step: row.step.clone(),
+        harness: session.as_ref().map(|session| session.harness),
+        session: session.as_ref().map(|session| session.native_id.clone()),
+        from_turn: row.from_turn,
+        to_turn: row.to_turn,
+        attempts: row.attempts,
+        failures: row.failures,
+        last_error: row.last_error.clone(),
+        retry_at: optional_time(row.retry_at.clone(), "retry_at")?,
+        worker: row.worker.clone(),
+        provider: row.provider.clone(),
+        route: settings.routes.get(&row.job_type).cloned(),
+        created_at: parse_time(&row.created_at, "created_at")?,
+        updated_at: parse_time(&row.updated_at, "updated_at")?,
+        finished_at: optional_time(row.finished_at.clone(), "finished_at")?,
+    })
+}
+
+impl Store {
+    pub fn job_tick(
+        &mut self,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<TickReport, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let now_text = now.to_string();
+
+        let released = transaction.execute(
+            "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
+             worker = NULL, updated_at = ?2
+             WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
+            params![now_text, now_text],
+        )? as i64;
+
+        let requeued = transaction.execute(
+            "UPDATE jobs SET state = 'pending', retry_at = NULL,
+             progress = json_set(progress, '$.rejudges', 0), updated_at = ?2
+             WHERE state = 'failed' AND retry_at IS NOT NULL AND retry_at <= ?1",
+            params![now_text, now_text],
+        )? as i64;
+
+        let settle = now - SignedDuration::from_secs(settings.settle_minutes.max(0) * 60);
+        let enqueued = transaction.execute(
+            "INSERT INTO jobs (job_type, state, session_seq, from_turn, to_turn, order_at,
+                               step, progress, attempts, failures, created_at, updated_at)
+             SELECT 'extraction', 'pending', s.seq, s.extracted_turns, s.turn_count,
+                    COALESCE((SELECT MIN(t.at) FROM session_turns t
+                              WHERE t.session_seq = s.seq AND t.seq >= s.extracted_turns),
+                             s.started_at),
+                    'extract', '{\"next_turn\":' || s.extracted_turns || '}', 0, 0, ?1, ?1
+             FROM sessions s
+             WHERE s.turn_count > s.extracted_turns
+               AND s.updated_at <= ?2
+               AND NOT EXISTS (SELECT 1 FROM jobs j
+                               WHERE j.session_seq = s.seq AND j.job_type = 'extraction'
+                                 AND j.state <> 'done')",
+            params![now_text, settle.to_string()],
+        )? as i64;
+
+        let cutoff = now - SignedDuration::from_secs(RETENTION_DAYS * 24 * 60 * 60);
+        let mut purged_turns = 0i64;
+        let expired: Vec<(i64, i64, Option<i64>, Option<i64>)> = {
+            let mut statement = transaction.prepare(
+                "SELECT id, session_seq, from_turn, to_turn FROM jobs
+                 WHERE job_type = 'extraction' AND state = 'done'
+                   AND turns_purged_at IS NULL AND finished_at IS NOT NULL AND finished_at <= ?1",
+            )?;
+            let rows = statement.query_map([cutoff.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (id, session_seq, from_turn, to_turn) in expired {
+            let (Some(from_turn), Some(to_turn)) = (from_turn, to_turn) else {
+                transaction.execute(
+                    "UPDATE jobs SET turns_purged_at = ?2 WHERE id = ?1",
+                    params![id, now_text],
+                )?;
+                continue;
+            };
+            purged_turns += transaction.execute(
+                "DELETE FROM session_turns WHERE session_seq = ?1 AND seq >= ?2 AND seq < ?3",
+                params![session_seq, from_turn, to_turn],
+            )? as i64;
+            transaction.execute(
+                "UPDATE jobs SET turns_purged_at = ?2 WHERE id = ?1",
+                params![id, now_text],
+            )?;
+        }
+
+        transaction.commit()?;
+
+        Ok(TickReport {
+            released,
+            requeued,
+            enqueued,
+            purged_turns,
+        })
+    }
+
+    pub fn claim_step(
+        &mut self,
+        worker: &str,
+        offers: &[ProviderOffer],
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<Option<ClaimedStep>, StoreError> {
+        self.job_tick(settings, now)?;
+
+        loop {
+            let transaction = self.conn.unchecked_transaction()?;
+            let attempt = claim_attempt(&transaction, worker, offers, settings, now)?;
+            transaction.commit()?;
+            match attempt {
+                ClaimAttempt::Claimed(step) => return Ok(Some(*step)),
+                ClaimAttempt::Again => {}
+                ClaimAttempt::None => return Ok(None),
+            }
+        }
+    }
+
+    pub fn submit_step(
+        &mut self,
+        job: i64,
+        lease: &str,
+        output: &str,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<StepOutcome, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let mut row = load_job(&transaction, job)?
+            .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
+        check_lease(&row, lease)?;
+        let Some(session_seq) = row.session_seq else {
+            return Err(job_error(format!("job {job} has no session")));
+        };
+        let Some(session) = load_session(&transaction, session_seq)? else {
+            return Err(job_error(format!("job {job} has no session")));
+        };
+        let mut progress = progress_of(&row)?;
+
+        if output.len() > MAX_STEP_OUTPUT {
+            let outcome = set_failed(
+                &transaction,
+                &mut row,
+                "model output is larger than 1 MiB",
+                now,
+            )?;
+            transaction.commit()?;
+
+            return Ok(outcome);
+        }
+
+        let outcome = if row.step == "extract" {
+            submit_extract(
+                &transaction,
+                &mut row,
+                &mut progress,
+                &session,
+                output,
+                settings,
+                now,
+            )?
+        } else {
+            submit_judge(
+                &transaction,
+                &mut row,
+                &mut progress,
+                &session,
+                output,
+                settings,
+                now,
+            )?
+        };
+        transaction.commit()?;
+
+        Ok(outcome)
+    }
+
+    pub fn fail_step(
+        &mut self,
+        job: i64,
+        lease: &str,
+        error: &str,
+        _settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<StepOutcome, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let mut row = load_job(&transaction, job)?
+            .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
+        check_lease(&row, lease)?;
+        let outcome = set_failed(&transaction, &mut row, error, now)?;
+        transaction.commit()?;
+
+        Ok(outcome)
+    }
+
+    pub fn retry_job(&mut self, job: i64, now: Timestamp) -> Result<JobView, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let row = load_job(&transaction, job)?
+            .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
+        if row.state != JobState::Failed {
+            return Err(StoreError::Invalid(format!(
+                "job {job} is {}, not failed",
+                row.state.as_str()
+            )));
+        }
+        transaction.execute(
+            "UPDATE jobs SET state = 'pending', failures = 0, retry_at = NULL,
+             progress = json_set(progress, '$.rejudges', 0), updated_at = ?2 WHERE id = ?1",
+            params![job, now.to_string()],
+        )?;
+        let row = load_job(&transaction, job)?
+            .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
+        let settings = JobSettings::default();
+        let view = job_view(&transaction, &row, &settings)?;
+        transaction.commit()?;
+
+        Ok(view)
+    }
+
+    pub fn release_worker_leases(
+        &mut self,
+        worker: &str,
+        now: Timestamp,
+    ) -> Result<i64, StoreError> {
+        let updated = self.conn.execute(
+            "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
+             updated_at = ?2 WHERE state = 'running' AND worker = ?1",
+            params![worker, now.to_string()],
+        )?;
+
+        Ok(updated as i64)
+    }
+
+    pub fn jobs_status(
+        &self,
+        settings: &JobSettings,
+        _now: Timestamp,
+    ) -> Result<JobsStatus, StoreError> {
+        let mut counts = JobCounts::default();
+        {
+            let mut statement = self
+                .conn
+                .prepare("SELECT state, COUNT(*) FROM jobs GROUP BY state")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (state, count) = row?;
+                match state.as_str() {
+                    "pending" => counts.pending = count,
+                    "running" => counts.running = count,
+                    "failed" => counts.failed = count,
+                    "done" => counts.done = count,
+                    _ => {}
+                }
+            }
+        }
+
+        let waiting_sessions: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions s
+             WHERE s.turn_count > s.extracted_turns
+               AND NOT EXISTS (SELECT 1 FROM jobs j
+                               WHERE j.session_seq = s.seq AND j.job_type = 'extraction'
+                                 AND j.state <> 'done')",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let findings: (i64, i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(json_extract(stats, '$.findings')), 0),
+                    COALESCE(SUM(json_extract(stats, '$.rejected')), 0),
+                    COALESCE(SUM(json_extract(stats, '$.invalid')), 0)
+             FROM jobs WHERE job_type = 'extraction' AND state = 'done' AND stats IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let mut status = JobsStatus {
+            counts,
+            waiting_sessions,
+            findings: FindingCounts {
+                accepted: findings.0,
+                rejected: findings.1,
+                invalid: findings.2,
+            },
+            pending: Vec::new(),
+            running: Vec::new(),
+            failed: Vec::new(),
+        };
+        for (list, sql, limit) in [
+            (
+                &mut status.pending,
+                "SELECT {columns} FROM jobs WHERE state = 'pending' ORDER BY order_at, id LIMIT 20",
+                20,
+            ),
+            (
+                &mut status.running,
+                "SELECT {columns} FROM jobs WHERE state = 'running' ORDER BY order_at, id",
+                0,
+            ),
+            (
+                &mut status.failed,
+                "SELECT {columns} FROM jobs WHERE state = 'failed' ORDER BY updated_at DESC, id DESC LIMIT 20",
+                20,
+            ),
+        ] {
+            let _ = limit;
+            let sql = sql.replace("{columns}", JOB_COLUMNS);
+            let mut statement = self.conn.prepare(&sql)?;
+            let rows: Vec<JobRow> = statement
+                .query_map([], job_row)?
+                .collect::<Result<_, _>>()?;
+            for row in rows {
+                list.push(job_view(&self.conn, &row, settings)?);
+            }
+        }
+
+        Ok(status)
+    }
+
+    pub fn job(&self, id: i64) -> Result<Option<JobView>, StoreError> {
+        let Some(row) = load_job(&self.conn, id)? else {
+            return Ok(None);
+        };
+
+        Ok(Some(job_view(&self.conn, &row, &JobSettings::default())?))
+    }
+
+    pub fn session_summary(
+        &self,
+        harness: Harness,
+        native_id: &str,
+    ) -> Result<Option<StoredSummary>, StoreError> {
+        let seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM sessions WHERE harness = ?1 AND native_id = ?2",
+                params![harness.as_str(), native_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(seq) = seq else {
+            return Ok(None);
+        };
+
+        stored_summary(&self.conn, seq)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_extract(
+    conn: &Connection,
+    row: &mut JobRow,
+    progress: &mut Progress,
+    session: &JobSession,
+    output: &str,
+    _settings: &JobSettings,
+    now: Timestamp,
+) -> Result<StepOutcome, StoreError> {
+    let Some(part) = progress.part.clone() else {
+        let outcome = set_failed(conn, row, "no part is planned for this job", now)?;
+
+        return Ok(outcome);
+    };
+    let turns = part_turns(conn, session.seq, &part)?;
+    let parsed = match parse_extract(output, &turns, &session.scope()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return set_failed(conn, row, &format!("invalid model output: {error}"), now);
+        }
+    };
+
+    let offset = progress.findings.len();
+    let added = parsed.findings.len();
+    for mut finding in parsed.findings {
+        for link in &mut finding.links {
+            link.1 += offset;
+        }
+        progress.findings.push(finding);
+    }
+    for _ in 0..added {
+        progress.decided.push(None);
+        progress.judged_against.push(None);
+    }
+    progress.summary = Some(parsed.summary);
+    progress.rejected += parsed.rejected;
+    progress.invalid += parsed.invalid;
+    progress.parts += 1;
+    row.failures = 0;
+    conn.execute("UPDATE jobs SET failures = 0 WHERE id = ?1", [row.id])?;
+
+    let mut advanced = false;
+    if let Some((_, end)) = part.chars
+        && turns.len() == 1
+    {
+        let length = turns[0].text.chars().count();
+        if end < length {
+            progress.next_char = end;
+            advanced = true;
+        }
+    }
+    if !advanced {
+        progress.next_turn = part.end;
+        progress.next_char = 0;
+    }
+
+    let to_turn = row.to_turn.unwrap_or(0);
+    if progress.next_turn < to_turn {
+        set_pending(conn, row, progress, "extract", now)?;
+        row.state = JobState::Pending;
+        row.step = "extract".to_string();
+        row.updated_at = now.to_string();
+
+        return Ok(StepOutcome {
+            job: row.id,
+            state: JobState::Pending,
+            step: "extract".to_string(),
+            message: format!(
+                "part {} (turns {}-{}): {added} findings, {} rejected",
+                progress.parts, part.first, part.end, parsed.rejected
+            ),
+        });
+    }
+
+    decide(conn, progress, &session.scope())?;
+    let outcome = final_check(conn, row, progress, session, now)?;
+    apply_outcome(conn, row, progress, outcome, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_judge(
+    conn: &Connection,
+    row: &mut JobRow,
+    progress: &mut Progress,
+    session: &JobSession,
+    output: &str,
+    _settings: &JobSettings,
+    now: Timestamp,
+) -> Result<StepOutcome, StoreError> {
+    let batch = progress.batch.clone();
+    let decisions = match parse_judge(output, &batch) {
+        Ok(decisions) => decisions,
+        Err(error) => {
+            return set_failed(conn, row, &error, now);
+        }
+    };
+
+    let records = candidate_records(conn, &progress.findings, &session.scope())?;
+    let sets = store_sets(&records);
+    let mut undecided = false;
+    for (index, decision) in decisions {
+        let listed = batch.iter().find(|listed| listed.finding == index);
+        let Some(listed) = listed else {
+            continue;
+        };
+        if index >= progress.findings.len() {
+            continue;
+        }
+        if sets[index] != listed.set {
+            undecided = true;
+            continue;
+        }
+        if let Some(slot) = progress.decided.get_mut(index) {
+            *slot = Some(decision);
+        }
+        if let Some(judged) = progress.judged_against.get_mut(index) {
+            *judged = Some(sets[index].clone());
+        }
+        progress.retarget.remove(&index);
+    }
+    for listed in &batch {
+        if progress
+            .decided
+            .get(listed.finding)
+            .cloned()
+            .flatten()
+            .is_none()
+        {
+            undecided = true;
+        }
+    }
+    if undecided {
+        progress.rejudges += 1;
+    }
+    progress.batch = Vec::new();
+
+    let outcome = final_check(conn, row, progress, session, now)?;
+    apply_outcome(conn, row, progress, outcome, now)
+}
+
 #[cfg(test)]
 mod tests {
+    use jiff::{SignedDuration, Timestamp};
     use rusqlite::Connection;
+    use serde_json::{Value, json};
 
+    use super::*;
+    use crate::api::{ClaimedStep, JobState, ProviderOffer, StepOutcome};
+    use crate::config::JobSettings;
+    use crate::extract::prompt::{EXTRACT_SYSTEM, JUDGE_SYSTEM};
+    use crate::model::{Author, Harness, RecordContent, RecordState, Source, Turn};
     use crate::store::Store;
     use crate::store::schema;
+    use crate::store::sessions::SessionMeta;
+
+    const T0: &str = "2026-11-01T00:00:00Z";
+    const T1: &str = "2026-12-01T00:00:00Z";
+    const T2: &str = "2026-12-02T00:00:00Z";
+    const T3: &str = "2026-12-03T00:00:00Z";
+    const T4: &str = "2026-12-04T00:00:00Z";
+
+    fn at(text: &str) -> Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn user(text: &'static str) -> (Author, Option<&'static str>, &'static str) {
+        (Author::User, Some(T1), text)
+    }
+
+    fn assistant(text: &'static str) -> (Author, Option<&'static str>, &'static str) {
+        (Author::Assistant, Some(T1), text)
+    }
+
+    fn settings() -> JobSettings {
+        JobSettings {
+            settle_minutes: 0,
+            poll_secs: 1,
+            step_timeout_secs: 60,
+            routes: BTreeMap::new(),
+        }
+    }
+
+    fn offers(items: &[(&str, usize)]) -> Vec<ProviderOffer> {
+        items
+            .iter()
+            .map(|(name, max)| ProviderOffer {
+                name: name.to_string(),
+                max_input_chars: *max,
+            })
+            .collect()
+    }
+
+    fn seed_session_at(
+        store: &mut Store,
+        harness: Harness,
+        id: &str,
+        repo: Option<&str>,
+        turns: &[(Author, Option<&str>, &str)],
+        uploaded_at: Timestamp,
+    ) {
+        let started_at = turns
+            .first()
+            .and_then(|turn| turn.1)
+            .map(at)
+            .unwrap_or(uploaded_at);
+        let meta = SessionMeta {
+            harness,
+            native_id: id.to_string(),
+            parent: None,
+            cwd: format!("/work/{id}"),
+            repo: repo.map(str::to_string),
+            started_at,
+        };
+        let turns: Vec<Turn> = turns
+            .iter()
+            .map(|(author, time, text)| Turn {
+                author: *author,
+                at: time.map(at),
+                text: text.to_string(),
+            })
+            .collect();
+        store
+            .append_turns("laptop", &meta, 0, &turns, uploaded_at)
+            .unwrap();
+    }
+
+    fn seed_session(
+        store: &mut Store,
+        harness: Harness,
+        id: &str,
+        repo: Option<&str>,
+        turns: &[(Author, Option<&str>, &str)],
+    ) {
+        seed_session_at(store, harness, id, repo, turns, at(T0));
+    }
+
+    fn append_session(
+        store: &mut Store,
+        harness: Harness,
+        id: &str,
+        first_turn: i64,
+        turns: &[(Author, Option<&str>, &str)],
+    ) {
+        let started_at = at(T0);
+        let meta = SessionMeta {
+            harness,
+            native_id: id.to_string(),
+            parent: None,
+            cwd: format!("/work/{id}"),
+            repo: None,
+            started_at,
+        };
+        let turns: Vec<Turn> = turns
+            .iter()
+            .map(|(author, time, text)| Turn {
+                author: *author,
+                at: time.map(at),
+                text: text.to_string(),
+            })
+            .collect();
+        store
+            .append_turns("laptop", &meta, first_turn, &turns, at(T1))
+            .unwrap();
+    }
+
+    fn quote_json(turn: i64, text: &str, states_fact: bool) -> Value {
+        json!({"turn": turn, "text": text, "states_fact": states_fact})
+    }
+
+    fn finding_json(kind: &str, title: &str, body: &str, quotes: Value) -> Value {
+        json!({
+            "kind": kind,
+            "title": title,
+            "body": body,
+            "aliases": [],
+            "valid_from": null,
+            "valid_until": null,
+            "links": [],
+            "quotes": quotes,
+        })
+    }
+
+    fn extract_json(summary: &str, findings: Value) -> String {
+        json!({"summary": summary, "findings": findings}).to_string()
+    }
+
+    fn decision_json(finding: usize, relation: &str, record: Option<&str>) -> Value {
+        json!({"finding": finding, "relation": relation, "record": record})
+    }
+
+    fn judge_json(decisions: Value) -> String {
+        json!({"decisions": decisions}).to_string()
+    }
+
+    fn claim_at(
+        store: &mut Store,
+        settings: &JobSettings,
+        offers: &[ProviderOffer],
+        now: Timestamp,
+    ) -> Option<ClaimedStep> {
+        store.claim_step("worker-1", offers, settings, now).unwrap()
+    }
+
+    fn submit_at(
+        store: &mut Store,
+        step: &ClaimedStep,
+        output: &str,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> StepOutcome {
+        store
+            .submit_step(step.job, &step.lease, output, settings, now)
+            .unwrap()
+    }
+
+    fn pending_jobs(store: &Store) -> Vec<JobRow> {
+        let mut statement = store
+            .conn
+            .prepare(&format!(
+                "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' ORDER BY id"
+            ))
+            .unwrap();
+        let rows = statement
+            .query_map([], job_row)
+            .unwrap()
+            .collect::<Result<_, _>>();
+
+        rows.unwrap()
+    }
+
+    fn all_jobs(store: &Store) -> Vec<JobRow> {
+        let mut statement = store
+            .conn
+            .prepare(&format!("SELECT {JOB_COLUMNS} FROM jobs ORDER BY id"))
+            .unwrap();
+        let rows = statement
+            .query_map([], job_row)
+            .unwrap()
+            .collect::<Result<_, _>>();
+
+        rows.unwrap()
+    }
+
+    fn job_row_of(store: &Store, id: i64) -> JobRow {
+        load_job(&store.conn, id).unwrap().unwrap()
+    }
+
+    fn progress_at(store: &Store, id: i64) -> Progress {
+        progress_of(&job_row_of(store, id)).unwrap()
+    }
+
+    fn extracted_turns(store: &Store, id: &str) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT extracted_turns FROM sessions WHERE native_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn seed_record(
+        store: &mut Store,
+        title: &str,
+        body: &str,
+        scope: &str,
+        status: Status,
+        added_at: &str,
+    ) -> StoredRecord {
+        let content = RecordContent {
+            kind: "fact".to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            aliases: Vec::new(),
+            scope: scope.to_string(),
+            valid_from: None,
+            valid_until: None,
+        };
+        let state = RecordState {
+            content,
+            status,
+            sources: vec![Source::Owner {
+                note: None,
+                added_at: at(added_at),
+            }],
+            links: Vec::new(),
+        };
+
+        store
+            .create_record(
+                state,
+                &Change {
+                    action: Action::Add,
+                    device: Some("dev".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap()
+    }
 
     fn user_version(store: &Store) -> i64 {
         store
@@ -55,5 +1872,2413 @@ mod tests {
         assert_eq!(store.list_sessions(true, 10).unwrap().len(), 1);
         assert_eq!(count_rows(&store, "jobs"), 0);
         assert_eq!(count_rows(&store, "session_summaries"), 0);
+    }
+
+    #[test]
+    fn settled_session_gets_one_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("one"), assistant("two"), user("three")],
+        );
+
+        let report = store.job_tick(&settings(), at(T2)).unwrap();
+
+        assert_eq!(report.enqueued, 1);
+        let jobs = pending_jobs(&store);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].from_turn, Some(0));
+        assert_eq!(jobs[0].to_turn, Some(3));
+        assert_eq!(store.job_tick(&settings(), at(T2)).unwrap().enqueued, 0);
+    }
+
+    #[test]
+    fn unsettled_session_waits() {
+        let mut store = Store::open_in_memory().unwrap();
+        let uploaded = at("2026-12-01T10:00:00Z");
+        seed_session_at(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("one")],
+            uploaded,
+        );
+        let settings = JobSettings {
+            settle_minutes: 30,
+            ..settings()
+        };
+
+        assert_eq!(store.job_tick(&settings, uploaded).unwrap().enqueued, 0);
+        let later = uploaded + SignedDuration::from_secs(30 * 60);
+        assert_eq!(store.job_tick(&settings, later).unwrap().enqueued, 1);
+    }
+
+    #[test]
+    fn one_turn_session_gets_a_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+
+        store.job_tick(&settings(), at(T2)).unwrap();
+
+        let jobs = pending_jobs(&store);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!((jobs[0].from_turn, jobs[0].to_turn), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn appended_turns_wait_for_the_open_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("one"), user("two"), user("three")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        append_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            3,
+            &[user("four"), user("five")],
+        );
+
+        store.job_tick(&settings, at(T2)).unwrap();
+        assert_eq!(all_jobs(&store).len(), 1);
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json("summary one", json!([]));
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+        assert_eq!(outcome.state, JobState::Done);
+
+        store.job_tick(&settings, at(T3)).unwrap();
+        let jobs = all_jobs(&store);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((jobs[1].from_turn, jobs[1].to_turn), (Some(3), Some(5)));
+    }
+
+    #[test]
+    fn jobs_are_claimed_in_turn_time_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        let early = at("2026-11-01T00:00:00Z");
+        let late = at("2026-12-01T00:00:00Z");
+        seed_session_at(
+            &mut store,
+            Harness::Claude,
+            "early",
+            None,
+            &[(Author::User, Some(early.to_string().leak() as &str), "one")],
+            at(T0),
+        );
+        seed_session_at(
+            &mut store,
+            Harness::Claude,
+            "late",
+            None,
+            &[(Author::User, Some(late.to_string().leak() as &str), "two")],
+            at(T0),
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.session_seq, Some(1));
+    }
+
+    #[test]
+    fn claim_returns_the_extract_prompt_and_leases_the_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        assert_eq!(step.step, "extract");
+        assert_eq!(step.provider, "fake");
+        assert_eq!(step.timeout_secs, 60);
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        assert_eq!(prompt["task"], "extract");
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.state, JobState::Running);
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.lease.as_deref(), Some(step.lease.as_str()));
+    }
+
+    #[test]
+    fn nothing_to_claim_returns_none() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        assert!(
+            claim_at(
+                &mut store,
+                &settings(),
+                &offers(&[("fake", 150_000)]),
+                at(T2)
+            )
+            .is_none()
+        );
+        assert!(claim_at(&mut store, &settings(), &[], at(T2)).is_none());
+    }
+
+    #[test]
+    fn routed_type_is_claimed_only_by_its_provider() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let mut settings = settings();
+        settings
+            .routes
+            .insert("extraction".to_string(), "claude".to_string());
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        assert!(
+            claim_at(
+                &mut store,
+                &settings,
+                &offers(&[("deepseek", 150_000)]),
+                at(T2)
+            )
+            .is_none()
+        );
+        let step = claim_at(
+            &mut store,
+            &settings,
+            &offers(&[("claude", 150_000)]),
+            at(T2),
+        )
+        .unwrap();
+        assert_eq!(step.provider, "claude");
+    }
+
+    #[test]
+    fn unrouted_type_uses_the_first_offer_by_name() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(
+            &mut store,
+            &settings,
+            &offers(&[("zeta", 100_000), ("alpha", 100_000)]),
+            at(T2),
+        )
+        .unwrap();
+
+        assert_eq!(step.provider, "alpha");
+    }
+
+    #[test]
+    fn one_part_job_without_candidates_applies_at_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some("github.com/acme/widgets"),
+            &[
+                user("ck server listens on port 7878"),
+                assistant("ok"),
+                user("billing runs nightly"),
+            ],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "Summary one",
+            json!([
+                finding_json(
+                    "decision",
+                    "Server port",
+                    "ck server port is 7878",
+                    json!([quote_json(0, "ck server listens on port 7878", true)])
+                ),
+                finding_json(
+                    "fact",
+                    "Billing",
+                    "billing runs nightly",
+                    json!([quote_json(2, "billing runs nightly", true)])
+                ),
+            ]),
+        );
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(store.counts().unwrap().total, 2);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.summary, "Summary one");
+        assert_eq!(extracted_turns(&store, "s1"), 3);
+        assert!(store.list_sessions(true, 10).unwrap().is_empty());
+        for id in &summary.record_ids {
+            let record = store.get_record(id).unwrap().unwrap();
+            assert!(record.state.sources.iter().any(|source| matches!(
+                source,
+                Source::Session { harness, session, .. } if harness == "claude" && session == "s1"
+            )));
+        }
+    }
+
+    #[test]
+    fn zero_findings_still_writes_the_summary() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("Nothing durable here.", json!([])),
+            &settings,
+            at(T2),
+        );
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(store.counts().unwrap().total, 0);
+        assert_eq!(
+            store
+                .session_summary(Harness::Claude, "s1")
+                .unwrap()
+                .unwrap()
+                .summary,
+            "Nothing durable here."
+        );
+    }
+
+    #[test]
+    fn fabricated_quote_is_counted_and_the_rest_applied() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("We decided: the ck server listens on port 7878.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([
+                finding_json(
+                    "decision",
+                    "Server port",
+                    "The ck server listens on port 7878.",
+                    json!([quote_json(0, "the ck server listens on port 7878", true)])
+                ),
+                finding_json(
+                    "fact",
+                    "Fabricated",
+                    "Something else.",
+                    json!([quote_json(0, "the server listens on port 9999", true)])
+                ),
+            ]),
+        );
+
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(store.counts().unwrap().total, 1);
+        assert_eq!(
+            store
+                .jobs_status(&settings, at(T2))
+                .unwrap()
+                .findings
+                .rejected,
+            1
+        );
+    }
+
+    #[test]
+    fn candidates_send_the_job_to_a_judge_step() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            "The ck server listens on port 7878.",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[user("We decided the ck server listens on port 8000.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "ck server port",
+                "The ck server listens on port 8000.",
+                json!([quote_json(0, "the ck server listens on port 8000", true)])
+            )]),
+        );
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "judge");
+
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(judge.step, "judge");
+        let prompt: Value = serde_json::from_str(&judge.prompt).unwrap();
+        assert_eq!(prompt["task"], "judge");
+        assert_eq!(prompt["findings"][0]["candidates"][0]["record"], "R1");
+        assert_eq!(
+            prompt["findings"][0]["candidates"][0]["title"],
+            "ck server port"
+        );
+
+        let answer = judge_json(json!([decision_json(0, "changed", Some("R1"))]));
+        let outcome = submit_at(&mut store, &judge, &answer, &settings, at(T2));
+        assert_eq!(outcome.state, JobState::Done);
+        let old = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(old.state.status, Status::Outdated);
+        assert_eq!(old.state.content.valid_until, Some(at(T1)));
+    }
+
+    #[test]
+    fn exact_title_and_body_match_skips_the_judge() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "Server port",
+            "The ck server listens on port 7878.",
+            scope,
+            Status::Unverified,
+            T0,
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[user("We decided the ck server listens on port 7878.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "Server port",
+                "The ck server listens on port 7878.",
+                json!([quote_json(0, "the ck server listens on port 7878", true)])
+            )]),
+        );
+
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(store.counts().unwrap().total, 1);
+        let updated = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(updated.state.status, Status::Confirmed);
+        assert!(updated.state.sources.len() >= 2);
+    }
+
+    #[test]
+    fn same_wording_with_another_validity_window_goes_to_the_judge() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "Server port",
+            "The ck server listens on port 7878.",
+            scope,
+            Status::Unverified,
+            T0,
+        );
+        let mut windowed = record.state.clone();
+        windowed.content.valid_until = Some(at("2026-11-30T00:00:00Z"));
+        store
+            .write_version(
+                &record.id,
+                1,
+                windowed,
+                &Change {
+                    action: Action::Edit,
+                    device: Some("dev".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[user("We decided the ck server listens on port 7878.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let mut item = finding_json(
+            "fact",
+            "Server port",
+            "The ck server listens on port 7878.",
+            json!([quote_json(0, "the ck server listens on port 7878", true)]),
+        );
+        item["valid_until"] = json!("2026-12-31");
+        let output = extract_json("s", json!([item]));
+
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Pending);
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let prompt: Value = serde_json::from_str(&judge.prompt).unwrap();
+        assert!(prompt["findings"][0]["valid_until"].is_string());
+        assert!(prompt["findings"][0]["candidates"][0]["valid_until"].is_string());
+    }
+
+    #[test]
+    fn oversized_output_fails_the_step() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = "a".repeat(MAX_STEP_OUTPUT + 1);
+
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(
+            row.last_error.as_deref(),
+            Some("model output is larger than 1 MiB")
+        );
+        assert!(row.retry_at.is_some());
+        assert_eq!(store.counts().unwrap().total, 0);
+    }
+
+    #[test]
+    fn expired_lease_returns_the_job_to_pending() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let report = store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(121))
+            .unwrap();
+
+        assert_eq!(report.released, 1);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.state, JobState::Pending);
+        assert_eq!(row.lease, None);
+    }
+
+    #[test]
+    fn stale_lease_result_is_refused() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let first = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(121))
+            .unwrap();
+        let second =
+            claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_ne!(first.lease, second.lease);
+
+        let stale = store.submit_step(
+            first.job,
+            &first.lease,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T2),
+        );
+        assert!(matches!(stale, Err(StoreError::LeaseLost(_))), "{stale:?}");
+        assert_eq!(store.counts().unwrap().total, 0);
+
+        let outcome = submit_at(
+            &mut store,
+            &second,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+    }
+
+    #[test]
+    fn invalid_output_fails_the_job_and_writes_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                user("We decided the ck server listens on port 7878."),
+                user("We decided the store is Postgres 17."),
+            ],
+        );
+        let settings = JobSettings {
+            step_timeout_secs: 60,
+            ..settings()
+        };
+        store.job_tick(&settings, at(T2)).unwrap();
+        // One turn per part, so part 1 succeeds and part 2 fails.
+        let max = EXTRACT_SYSTEM.chars().count() + 300;
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", max)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s1",
+            json!([finding_json(
+                "decision",
+                "Server port",
+                "The ck server listens on port 7878.",
+                json!([quote_json(0, "the ck server listens on port 7878", true)])
+            )]),
+        );
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+        assert_eq!(outcome.state, JobState::Pending);
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", max)]), at(T2)).unwrap();
+        let outcome = submit_at(&mut store, &step, "not json", &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, step.job);
+        assert!(row.last_error.unwrap().starts_with("invalid model output"));
+        assert_eq!(store.counts().unwrap().total, 0);
+        assert_eq!(extracted_turns(&store, "s1"), 0);
+        assert!(
+            store
+                .session_summary(Harness::Claude, "s1")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn provider_failure_backs_off_and_auto_retries() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let outcome = store
+            .fail_step(
+                step.job,
+                &step.lease,
+                "provider fake: HTTP 503",
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 1);
+        assert_eq!(row.retry_at.as_deref(), Some("2026-12-02T00:01:00Z"));
+
+        store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(59))
+            .unwrap();
+        assert_eq!(job_row_of(&store, step.job).state, JobState::Failed);
+        store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(60))
+            .unwrap();
+        assert_eq!(job_row_of(&store, step.job).state, JobState::Pending);
+
+        // The fifth failure waits 256 minutes; the sixth leaves no retry.
+        let mut now = at(T2);
+        for _ in 0..4 {
+            now += SignedDuration::from_secs(60 * 60 * 5);
+            store.job_tick(&settings, now).unwrap();
+            let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), now).unwrap();
+            store
+                .fail_step(step.job, &step.lease, "provider down", &settings, now)
+                .unwrap();
+        }
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 5);
+        assert_eq!(
+            row.retry_at.as_deref(),
+            Some(
+                (now + SignedDuration::from_secs(256 * 60))
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        now += SignedDuration::from_secs(256 * 60);
+        store.job_tick(&settings, now).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), now).unwrap();
+        store
+            .fail_step(step.job, &step.lease, "provider down", &settings, now)
+            .unwrap();
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 6);
+        assert_eq!(row.retry_at, None);
+    }
+
+    #[test]
+    fn retry_requeues_a_failed_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .fail_step(step.job, &step.lease, "provider down", &settings, at(T2))
+            .unwrap();
+
+        let view = store.retry_job(step.job, at(T2)).unwrap();
+
+        assert_eq!(view.state, JobState::Pending);
+        assert_eq!(view.failures, 0);
+        assert_eq!(view.retry_at, None);
+    }
+
+    #[test]
+    fn retry_of_a_pending_job_is_invalid() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        store.job_tick(&settings(), at(T2)).unwrap();
+
+        let error = store.retry_job(1, at(T2)).unwrap_err();
+
+        assert!(matches!(error, StoreError::Invalid(_)), "{error:?}");
+    }
+
+    #[test]
+    fn retry_of_an_unknown_job_is_not_found() {
+        let mut store = Store::open_in_memory().unwrap();
+
+        let error = store.retry_job(99, at(T2)).unwrap_err();
+
+        assert!(matches!(error, StoreError::NotFound(_)), "{error:?}");
+    }
+
+    #[test]
+    fn release_worker_leases_frees_only_that_worker() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "a", None, &[user("one")]);
+        seed_session(&mut store, Harness::Claude, "b", None, &[user("two")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let first = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let freed = store.release_worker_leases("someone-else", at(T2)).unwrap();
+        assert_eq!(freed, 0);
+        let freed = store.release_worker_leases("worker-1", at(T2)).unwrap();
+        assert_eq!(freed, 1);
+        assert_eq!(job_row_of(&store, first.job).state, JobState::Pending);
+    }
+
+    #[test]
+    fn jobs_status_lists_pending_running_failed_and_waiting() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        seed_session(&mut store, Harness::Claude, "s2", None, &[user("two")]);
+        seed_session(&mut store, Harness::Claude, "s3", None, &[user("three")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let running =
+            claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let pending_before = store.jobs_status(&settings, at(T2)).unwrap();
+        assert_eq!(pending_before.counts.running, 1);
+        assert_eq!(pending_before.counts.pending, 2);
+        assert_eq!(pending_before.waiting_sessions, 0);
+        assert_eq!(pending_before.running.len(), 1);
+
+        // Append a turn to the running session's sibling so it waits for settlement.
+        append_session(&mut store, Harness::Claude, "s2", 1, &[user("extra")]);
+        store
+            .fail_step(
+                running.job,
+                &running.lease,
+                "provider down",
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+        assert_eq!(status.counts.failed, 1);
+        assert_eq!(
+            status.failed[0].last_error.as_deref(),
+            Some("provider down")
+        );
+        assert_eq!(status.pending.len(), 2);
+    }
+
+    #[test]
+    fn long_session_runs_in_ordered_parts_with_one_summary() {
+        let mut store = Store::open_in_memory().unwrap();
+        let turns: Vec<(Author, Option<&str>, String)> = (0..6)
+            .map(|index| {
+                (
+                    Author::User,
+                    Some(T1),
+                    format!("turn{index} {}", "a".repeat(1_490)),
+                )
+            })
+            .collect();
+        let turns: Vec<(Author, Option<&str>, &str)> = turns
+            .iter()
+            .map(|(author, time, text)| (*author, *time, text.as_str()))
+            .collect();
+        seed_session(&mut store, Harness::Claude, "s1", None, &turns);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let max = EXTRACT_SYSTEM.chars().count() + 3_600;
+        let offers = offers(&[("fake", max)]);
+        let summaries = ["s1", "s2", "s3"];
+        let titles = ["Alpha", "Beta", "Gamma"];
+        let mut prompts = Vec::new();
+
+        for part in 0..3 {
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.step, "extract");
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let turn_numbers: Vec<i64> = prompt["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|turn| turn["turn"].as_i64().unwrap())
+                .collect();
+            prompts.push(prompt.clone());
+            let finding = finding_json(
+                "fact",
+                titles[part],
+                &format!("word{part}"),
+                json!([quote_json(
+                    turn_numbers[0],
+                    &format!("turn{}", turn_numbers[0]),
+                    false
+                )]),
+            );
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &extract_json(summaries[part], json!([finding])),
+                &settings,
+                at(T2),
+            );
+            if part < 2 {
+                assert_eq!(outcome.state, JobState::Pending);
+            }
+        }
+
+        let first: Vec<i64> = prompts[0]["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["turn"].as_i64().unwrap())
+            .collect();
+        assert_eq!(first, vec![0, 1]);
+        assert_eq!(prompts[1]["previous_summary"], "s1");
+        assert_eq!(prompts[1]["already_extracted"][0], "Alpha");
+        assert_eq!(prompts[2]["previous_summary"], "s2");
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.summary, "s3");
+        assert_eq!(count_rows(&store, "session_summaries"), 1);
+        assert_eq!(store.counts().unwrap().total, 3);
+        assert_eq!(extracted_turns(&store, "s1"), 6);
+    }
+
+    #[test]
+    fn boundary_spanning_user_decision_is_confirmed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let sentence = "We decided the ck server listens on port 7878.";
+        let filler = "z".repeat(60_000);
+        let session_prompt = crate::extract::prompt::PromptSession {
+            harness: Harness::Claude,
+            repo: None,
+            started_at: at(T1),
+        };
+        let base = crate::extract::prompt::extract_prompt(&session_prompt, None, &[], &[], None);
+        let budget =
+            32_000 - EXTRACT_SYSTEM.chars().count() - crate::extract::prompt::json_chars(&base);
+        let probe = PartTurn {
+            turn: 0,
+            author: Author::User,
+            at: Some(at(T1)),
+            text: filler.clone(),
+        };
+        let first = plan_part(&[probe], 0, budget);
+        let boundary = first.chars.unwrap().1;
+        let start = boundary - 20;
+        let text = format!(
+            "{}{sentence}{}",
+            "z".repeat(start),
+            "z".repeat(60_000 - start - sentence.chars().count())
+        );
+        let text: &'static str = text.leak();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user(text)]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let offers = offers(&[("fake", 32_000)]);
+
+        let mut found = false;
+        loop {
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.step, "extract");
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let shows_sentence = prompt["turns"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(sentence);
+            let finding = if shows_sentence {
+                found = true;
+                finding_json(
+                    "decision",
+                    "Server port",
+                    "The ck server listens on port 7878.",
+                    json!([quote_json(0, sentence, true)]),
+                )
+            } else {
+                Value::Null
+            };
+            let findings = if shows_sentence {
+                json!([finding])
+            } else {
+                json!([])
+            };
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &extract_json("s", findings),
+                &settings,
+                at(T2),
+            );
+            if outcome.state == JobState::Done {
+                break;
+            }
+        }
+
+        assert!(found);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        let record = store.get_record(&summary.record_ids[0]).unwrap().unwrap();
+        assert_eq!(record.state.status, Status::Confirmed);
+        assert_eq!(
+            record.state.sources[0].clone(),
+            record.state.sources[0].clone()
+        );
+    }
+
+    #[test]
+    fn oversized_turn_is_extracted_in_pieces() {
+        let mut store = Store::open_in_memory().unwrap();
+        let text = "\"".repeat(70_000);
+        let text: &'static str = text.leak();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user(text)]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let offers = offers(&[("fake", 32_000)]);
+
+        let mut claims = 0;
+        loop {
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.step, "extract");
+            let total = step.system.chars().count() + step.prompt.chars().count();
+            assert!(total <= 32_000, "{total}");
+            claims += 1;
+            let part = progress_at(&store, step.job).part.unwrap();
+            let (_, end) = part.chars.expect("a piece");
+            let findings = if end == 70_000 {
+                json!([finding_json(
+                    "fact",
+                    "Last quote",
+                    "The turn ends with quotes.",
+                    json!([quote_json(0, &"\"".repeat(40), false)])
+                )])
+            } else {
+                json!([])
+            };
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &extract_json("s", findings),
+                &settings,
+                at(T2),
+            );
+            if outcome.state == JobState::Done {
+                break;
+            }
+        }
+
+        assert!(claims >= 3);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        let record = store.get_record(&summary.record_ids[0]).unwrap().unwrap();
+        let quotes = match &record.state.sources[0] {
+            Source::Session { quotes, .. } => quotes.clone(),
+            other => panic!("unexpected source {other:?}"),
+        };
+        assert_eq!(quotes[0].author, Author::User);
+        assert_eq!(quotes[0].at, Some(at(T1)));
+    }
+
+    #[test]
+    fn judge_runs_in_batches_sized_to_the_provider() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let turns: Vec<(Author, Option<&str>, String)> = (0..12)
+            .map(|index| (Author::User, Some(T1), format!("quote{index:02} words")))
+            .collect();
+        let turns: Vec<(Author, Option<&str>, &str)> = turns
+            .iter()
+            .map(|(author, time, text)| (*author, *time, text.as_str()))
+            .collect();
+        seed_session(&mut store, Harness::Claude, "s1", Some(scope), &turns);
+        for index in 0..12 {
+            seed_record(
+                &mut store,
+                &format!("Record{index:02}"),
+                &format!("unique{index:02} {}", "-".repeat(190)),
+                scope,
+                Status::Unverified,
+                T0,
+            );
+        }
+        let finding_content = RecordContent {
+            kind: "fact".to_string(),
+            title: "Finding00".to_string(),
+            body: format!("unique00 {}", ".".repeat(190)),
+            aliases: Vec::new(),
+            scope: scope.to_string(),
+            valid_from: None,
+            valid_until: None,
+        };
+        let candidate_content = RecordContent {
+            kind: "fact".to_string(),
+            title: "Record00".to_string(),
+            body: format!("unique00 {}", "-".repeat(190)),
+            aliases: Vec::new(),
+            scope: scope.to_string(),
+            valid_from: None,
+            valid_until: None,
+        };
+        let item = JudgeItem {
+            finding: 0,
+            content: &finding_content,
+            candidates: vec![(
+                "R1".to_string(),
+                &candidate_content,
+                Some(Status::Unverified),
+            )],
+        };
+        let cost = judge_item_cost(&item);
+        let budget = cost * 5 + cost / 2;
+        let max = JUDGE_SYSTEM.chars().count() + 40 + budget;
+
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let offers = offers(&[("fake", max)]);
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let mut findings = Vec::new();
+        for index in 0..12 {
+            findings.push(finding_json(
+                "fact",
+                &format!("Finding{index:02}"),
+                &format!("unique{index:02} {}", ".".repeat(190)),
+                json!([quote_json(index, &format!("quote{index:02} words"), false)]),
+            ));
+        }
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("s", json!(findings)),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.step, "judge");
+
+        let mut batches = Vec::new();
+        loop {
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.step, "judge");
+            let batch = progress_at(&store, step.job).batch;
+            batches.push(batch.len());
+            let decisions: Vec<Value> = batch
+                .iter()
+                .map(|listed| decision_json(listed.finding, "new", None))
+                .collect();
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!(decisions)),
+                &settings,
+                at(T2),
+            );
+            if outcome.state == JobState::Done {
+                break;
+            }
+        }
+
+        assert_eq!(batches, vec![5, 5, 2]);
+    }
+
+    #[test]
+    fn oversized_matching_record_fails_visibly_not_new() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            &"x".repeat(100_000),
+            scope,
+            Status::Unverified,
+            T0,
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[user("the ck server port is 8000")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 32_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "ck server port",
+                "the ck server port is 8000",
+                json!([quote_json(0, "the ck server port is 8000", false)])
+            )]),
+        );
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+        assert_eq!(outcome.step, "judge");
+
+        let refused = claim_at(&mut store, &settings, &offers(&[("fake", 32_000)]), at(T2));
+        assert!(refused.is_none());
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.state, JobState::Failed);
+        assert!(row.last_error.unwrap().contains("needs"));
+        assert_eq!(store.counts().unwrap().total, 1);
+
+        store.retry_job(step.job, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 400_000)]), at(T2)).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "new", None)])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(store.counts().unwrap().total, 2);
+        assert!(store.get_record(&record.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn appended_turns_update_the_summary_without_duplicates() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[
+                user("the ck server listens on port 7878"),
+                user("the cache is redis"),
+                user("nothing special"),
+            ],
+        );
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let finding = finding_json(
+            "decision",
+            "Server port",
+            "the ck server listens on port 7878",
+            json!([quote_json(0, "the ck server listens on port 7878", true)]),
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("v1", json!([finding])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        let first_record = summary.record_ids[0].clone();
+
+        append_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            3,
+            &[
+                (Author::User, Some(T2), "the ck server listens on port 7878"),
+                (Author::User, Some(T2), "the batch is nightly"),
+            ],
+        );
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        assert_eq!(prompt["previous_summary"], "v1");
+        assert_eq!(prompt["already_extracted"][0], "Server port");
+
+        let repeated = finding_json(
+            "decision",
+            "Server port",
+            "the ck server listens on port 7878",
+            json!([quote_json(3, "the ck server listens on port 7878", true)]),
+        );
+        let fresh = finding_json(
+            "fact",
+            "Batch",
+            "batch nightly",
+            json!([quote_json(4, "the batch is nightly", false)]),
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("v2", json!([repeated, fresh])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.summary, "v2");
+        assert_eq!(count_rows(&store, "session_summaries"), 1);
+        assert_eq!(store.counts().unwrap().total, 2);
+        let record = store.get_record(&first_record).unwrap().unwrap();
+        let quotes = match &record.state.sources[0] {
+            Source::Session { quotes, .. } => quotes.clone(),
+            other => panic!("unexpected source {other:?}"),
+        };
+        assert_eq!(quotes.len(), 2);
+    }
+
+    fn part_offers() -> Vec<ProviderOffer> {
+        offers(&[("fake", EXTRACT_SYSTEM.chars().count() + 900)])
+    }
+
+    fn long_turn(prefix: &str) -> String {
+        format!("{prefix} {}", "a".repeat(380))
+    }
+
+    fn judge_case(store: &mut Store) -> (StoredRecord, i64) {
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            store,
+            "ck server port",
+            "port 7878",
+            scope,
+            Status::Unverified,
+            T0,
+        );
+        seed_session(
+            store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[user("the ck server port is 8000")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "ck server port",
+                "the ck server port is 8000",
+                json!([quote_json(0, "the ck server port is 8000", true)])
+            )]),
+        );
+        let outcome = submit_at(store, &step, &output, &settings, at(T2));
+        assert_eq!(outcome.step, "judge");
+
+        (record, step.job)
+    }
+
+    fn bump(store: &mut Store, record: &StoredRecord) {
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        let mut state = head.state.clone();
+        state.content.body.push('!');
+        store
+            .write_version(
+                &record.id,
+                head.version,
+                state,
+                &Change {
+                    action: Action::Edit,
+                    device: Some("dev".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn record_handle(prompt: &Value, finding: i64) -> String {
+        let item = prompt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["finding"].as_i64() == Some(finding))
+            .unwrap_or_else(|| panic!("finding {finding} is not listed: {prompt}"));
+        item["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["record"].as_str().unwrap().starts_with('R'))
+            .unwrap_or_else(|| panic!("finding {finding} has no record candidate: {item}"))["record"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn extract_until_judge(
+        store: &mut Store,
+        settings: &JobSettings,
+        part_offers: &[ProviderOffer],
+        judge_offers: &[ProviderOffer],
+        now: Timestamp,
+        outputs: &[String],
+    ) -> ClaimedStep {
+        let mut index = 0;
+        loop {
+            let step = claim_at(store, settings, part_offers, now).unwrap();
+            assert_eq!(step.step, "extract");
+            let output = outputs
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| extract_json("s", json!([])));
+            let outcome = submit_at(store, &step, &output, settings, now);
+            index += 1;
+            if outcome.step == "judge" {
+                break;
+            }
+        }
+
+        claim_at(store, settings, judge_offers, now).unwrap()
+    }
+
+    #[test]
+    fn changes_across_parts_leave_one_current_record() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            "port 7878",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        let first = long_turn("port8000");
+        let second = long_turn("port9000");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T2), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        let offers = part_offers();
+        let judge_offers = crate::store::jobs::tests::offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let outputs = vec![
+            extract_json(
+                "s1",
+                json!([finding_json(
+                    "fact",
+                    "ck server port",
+                    "the ck server port is 8000",
+                    json!([quote_json(0, "port8000", true)])
+                )]),
+            ),
+            extract_json(
+                "s2",
+                json!([finding_json(
+                    "fact",
+                    "ck server port",
+                    "the ck server port is 9000",
+                    json!([quote_json(1, "port9000", true)])
+                )]),
+            ),
+        ];
+
+        let step = extract_until_judge(
+            &mut store,
+            &settings,
+            &offers,
+            &judge_offers,
+            at(T3),
+            &outputs,
+        );
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let listed: Vec<i64> = prompt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["finding"].as_i64().unwrap())
+            .collect();
+        assert_eq!(listed, vec![0, 1]);
+        let changed = judge_json(json!([
+            decision_json(0, "changed", Some(&record_handle(&prompt, 0))),
+            decision_json(1, "changed", Some(&record_handle(&prompt, 1))),
+        ]));
+        let outcome = submit_at(&mut store, &step, &changed, &settings, at(T3));
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "judge");
+
+        let step = claim_at(&mut store, &settings, &judge_offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        assert_eq!(prompt["findings"].as_array().unwrap().len(), 1);
+        let candidates = prompt["findings"][0]["candidates"].as_array().unwrap();
+        let handles: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate["record"].as_str().unwrap())
+            .collect();
+        assert!(handles.contains(&"F0"), "{handles:?}");
+        assert!(
+            !handles.iter().any(|handle| handle.starts_with('R')),
+            "{handles:?}"
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(1, "changed", Some("F0"))])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+
+        let old = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(old.state.status, Status::Outdated);
+        let records = all_records(&store);
+        assert_eq!(records.len(), 3);
+        let current: Vec<&StoredRecord> = records
+            .iter()
+            .filter(|record| {
+                record.state.status == Status::Confirmed
+                    && record.state.content.body == "the ck server port is 9000"
+            })
+            .collect();
+        assert_eq!(current.len(), 1);
+    }
+
+    fn all_records(store: &Store) -> Vec<StoredRecord> {
+        let mut statement = store
+            .conn
+            .prepare("SELECT id FROM records ORDER BY id")
+            .unwrap();
+        let ids: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        drop(statement);
+
+        ids.iter()
+            .map(|id| store.get_record(id).unwrap().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn restated_value_after_a_change_is_judged_against_the_replacement() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            "port 7878",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        let first = long_turn("port8000");
+        let second = long_turn("port7878");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T2), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        let offers = part_offers();
+        store.job_tick(&settings, at(T3)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json(
+                "s1",
+                json!([finding_json(
+                    "fact",
+                    "ck server port",
+                    "the ck server port is 8000",
+                    json!([quote_json(0, "port8000", true)])
+                )]),
+            ),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let repeated = finding_json(
+            "fact",
+            "ck server port",
+            "port 7878",
+            json!([quote_json(1, "port7878", true)]),
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("s2", json!([repeated])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.step, "judge");
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let listed: Vec<i64> = prompt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["finding"].as_i64().unwrap())
+            .collect();
+        assert_eq!(listed, vec![0]);
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let candidates = prompt["findings"][0]["candidates"].as_array().unwrap();
+        let handles: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate["record"].as_str().unwrap())
+            .collect();
+        assert!(handles.contains(&"F0"), "{handles:?}");
+        assert!(!handles.contains(&"R1"), "{handles:?}");
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(1, "changed", Some("F0"))])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+
+        let old = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(old.state.status, Status::Outdated);
+        assert!(
+            !old.state
+                .sources
+                .iter()
+                .any(|source| matches!(source, Source::Session { .. }))
+        );
+        let records = all_records(&store);
+        let restated: Vec<&StoredRecord> = records
+            .iter()
+            .filter(|candidate| {
+                candidate.state.content.body == "port 7878" && candidate.id != record.id
+            })
+            .collect();
+        assert_eq!(restated.len(), 1);
+        assert_eq!(restated[0].state.status, Status::Confirmed);
+    }
+
+    #[test]
+    fn three_change_chain_ends_after_two_redo_rounds() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            "port 7878",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        let turns: Vec<String> = ["port8000", "port9000", "port10000"]
+            .iter()
+            .map(|prefix| long_turn(prefix))
+            .collect();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[
+                (Author::User, Some(T1), turns[0].as_str()),
+                (Author::User, Some(T2), turns[1].as_str()),
+                (Author::User, Some(T3), turns[2].as_str()),
+            ],
+        );
+        let settings = settings();
+        let offers = part_offers();
+        let judge_offers = crate::store::jobs::tests::offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T4)).unwrap();
+        let outputs: Vec<String> = ["8000", "9000", "10000"]
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let body = format!("the ck server port is {value}");
+                let quote = format!("port{value}");
+                extract_json(
+                    "s",
+                    json!([finding_json(
+                        "fact",
+                        "ck server port",
+                        &body,
+                        json!([quote_json(index as i64, &quote, true)])
+                    )]),
+                )
+            })
+            .collect();
+
+        let step = extract_until_judge(
+            &mut store,
+            &settings,
+            &offers,
+            &judge_offers,
+            at(T4),
+            &outputs,
+        );
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(0, "changed", Some(&record_handle(&prompt, 0))),
+                decision_json(1, "changed", Some(&record_handle(&prompt, 1))),
+                decision_json(2, "changed", Some(&record_handle(&prompt, 2))),
+            ])),
+            &settings,
+            at(T4),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+
+        let step = claim_at(&mut store, &settings, &judge_offers, at(T4)).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(1, "changed", Some("F0")),
+                decision_json(2, "changed", Some("F0")),
+            ])),
+            &settings,
+            at(T4),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+
+        let step = claim_at(&mut store, &settings, &judge_offers, at(T4)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let listed: Vec<i64> = prompt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["finding"].as_i64().unwrap())
+            .collect();
+        assert_eq!(listed, vec![2]);
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(2, "changed", Some("F1"))])),
+            &settings,
+            at(T4),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+
+        let old = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(old.state.status, Status::Outdated);
+        let records = all_records(&store);
+        let current: Vec<&StoredRecord> = records
+            .iter()
+            .filter(|record| record.state.status == Status::Confirmed)
+            .collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].state.content.body, "the ck server port is 10000");
+        let chain: Vec<&StoredRecord> = records
+            .iter()
+            .filter(|record| {
+                record
+                    .state
+                    .links
+                    .iter()
+                    .any(|link| link.link_type == "supersedes")
+            })
+            .collect();
+        assert_eq!(chain.len(), 3);
+    }
+
+    #[test]
+    fn long_redo_chain_ends_in_evidence_for_a_restatement() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            "port 7878",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        let prefixes = [
+            "port8000",
+            "port9000",
+            "port10000",
+            "port7878a",
+            "port7878b",
+        ];
+        let times = [T1, T2, T3, T4, "2026-12-05T00:00:00Z"];
+        let turns: Vec<String> = prefixes.iter().map(|prefix| long_turn(prefix)).collect();
+        let turn_refs: Vec<(Author, Option<&str>, &str)> = turns
+            .iter()
+            .enumerate()
+            .map(|(index, turn)| (Author::User, Some(times[index]), turn.as_str()))
+            .collect();
+        seed_session(&mut store, Harness::Claude, "s1", Some(scope), &turn_refs);
+        let settings = settings();
+        let offers = part_offers();
+        let judge_offers = crate::store::jobs::tests::offers(&[("fake", 150_000)]);
+        store
+            .job_tick(&settings, at("2026-12-06T00:00:00Z"))
+            .unwrap();
+        let bodies = [
+            "the ck server port is 8000",
+            "the ck server port is 9000",
+            "the ck server port is 10000",
+            "the port is 7878 again",
+            "the port is still 7878",
+        ];
+        let outputs: Vec<String> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(index, prefix)| {
+                extract_json(
+                    "s",
+                    json!([finding_json(
+                        "fact",
+                        "ck server port",
+                        bodies[index],
+                        json!([quote_json(index as i64, prefix, true)])
+                    )]),
+                )
+            })
+            .collect();
+
+        let mut step = extract_until_judge(
+            &mut store,
+            &settings,
+            &offers,
+            &judge_offers,
+            at(T4),
+            &outputs,
+        );
+        let mut rounds = 0;
+        loop {
+            assert_eq!(step.step, "judge");
+            let batch = progress_at(&store, step.job).batch;
+            let listed: Vec<usize> = batch.iter().map(|listed| listed.finding).collect();
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let decisions: Vec<Value> = match listed.as_slice() {
+                [0, 1, 2, 3, 4] => (0..5)
+                    .map(|finding| {
+                        decision_json(
+                            finding,
+                            "changed",
+                            Some(&record_handle(&prompt, finding as i64)),
+                        )
+                    })
+                    .collect(),
+                [1, 2, 3, 4] => vec![
+                    decision_json(1, "changed", Some("F0")),
+                    decision_json(2, "changed", Some("F0")),
+                    decision_json(3, "changed", Some("F0")),
+                    decision_json(4, "same", Some("F0")),
+                ],
+                [2, 3, 4] => vec![
+                    decision_json(2, "changed", Some("F1")),
+                    decision_json(3, "changed", Some("F1")),
+                    decision_json(4, "same", Some("F1")),
+                ],
+                [3, 4] => vec![
+                    decision_json(3, "changed", Some("F2")),
+                    decision_json(4, "same", Some("F2")),
+                ],
+                [4] => vec![decision_json(4, "same", Some("F3"))],
+                other => panic!("unexpected judge batch {other:?}"),
+            };
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!(decisions)),
+                &settings,
+                at(T4),
+            );
+            rounds += 1;
+            if outcome.state == JobState::Done {
+                break;
+            }
+            assert_eq!(outcome.state, JobState::Pending);
+            step = claim_at(&mut store, &settings, &judge_offers, at(T4)).unwrap();
+        }
+
+        assert!(rounds > 3, "rounds: {rounds}");
+        let old = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(old.state.status, Status::Outdated);
+        let records = all_records(&store);
+        assert_eq!(records.len(), 5);
+        let current: Vec<&StoredRecord> = records
+            .iter()
+            .filter(|record| record.state.status == Status::Confirmed)
+            .collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].state.content.body, "the port is 7878 again");
+        let quotes = match &current[0].state.sources[0] {
+            Source::Session { quotes, .. } => quotes.clone(),
+            other => panic!("unexpected source {other:?}"),
+        };
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[1].text, "port7878b");
+    }
+
+    #[test]
+    fn record_changed_after_the_judge_claim_is_judged_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+
+        let judge = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        assert_eq!(judge.job, job);
+        bump(&mut store, &record);
+        let outcome = submit_at(
+            &mut store,
+            &judge,
+            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(
+            store.get_record(&record.id).unwrap().unwrap().state.status,
+            Status::Unverified
+        );
+
+        let judge = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let batch = progress_at(&store, judge.job).batch;
+        assert_eq!(batch[0].set[0].1, 2);
+        let outcome = submit_at(
+            &mut store,
+            &judge,
+            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(
+            store.get_record(&record.id).unwrap().unwrap().state.status,
+            Status::Outdated
+        );
+    }
+
+    #[test]
+    fn new_similar_record_after_the_judge_claim_is_judged_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+
+        let judge = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        assert_eq!(judge.job, job);
+        seed_record(
+            &mut store,
+            "ck server port",
+            "port 9999",
+            "github.com/acme/widgets",
+            Status::Unverified,
+            T2,
+        );
+        let outcome = submit_at(
+            &mut store,
+            &judge,
+            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+
+        let judge = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let batch = progress_at(&store, judge.job).batch;
+        assert_eq!(batch[0].set.len(), 2);
+        let outcome = submit_at(
+            &mut store,
+            &judge,
+            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(
+            store.get_record(&record.id).unwrap().unwrap().state.status,
+            Status::Outdated
+        );
+    }
+
+    #[test]
+    fn decided_finding_whose_candidates_changed_before_apply_is_judged_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let turns: Vec<(Author, Option<&str>, String)> = (0..12)
+            .map(|index| (Author::User, Some(T1), format!("quote{index:02} words")))
+            .collect();
+        let turn_refs: Vec<(Author, Option<&str>, &str)> = turns
+            .iter()
+            .map(|(author, time, text)| (*author, *time, text.as_str()))
+            .collect();
+        seed_session(&mut store, Harness::Claude, "s1", Some(scope), &turn_refs);
+        let mut records = Vec::new();
+        for index in 0..12 {
+            records.push(seed_record(
+                &mut store,
+                &format!("Record{index:02}"),
+                &format!("unique{index:02} {}", "-".repeat(190)),
+                scope,
+                Status::Unverified,
+                T0,
+            ));
+        }
+        let settings = settings();
+        let max = EXTRACT_SYSTEM.chars().count() + 3_000;
+        let offers = offers(&[("fake", max)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let findings: Vec<Value> = (0..12)
+            .map(|index| {
+                finding_json(
+                    "fact",
+                    &format!("Finding{index:02}"),
+                    &format!("unique{index:02} {}", ".".repeat(190)),
+                    json!([quote_json(index, &format!("quote{index:02} words"), false)]),
+                )
+            })
+            .collect();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("s", json!(findings)),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.step, "judge");
+
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let batch = progress_at(&store, step.job).batch;
+        let decisions: Vec<Value> = batch
+            .iter()
+            .map(|listed| decision_json(listed.finding, "new", None))
+            .collect();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!(decisions)),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+
+        bump(&mut store, &records[0]);
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let batch = progress_at(&store, step.job).batch;
+        let decisions: Vec<Value> = batch
+            .iter()
+            .map(|listed| decision_json(listed.finding, "new", None))
+            .collect();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!(decisions)),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "judge");
+
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let batch = progress_at(&store, step.job).batch;
+        assert!(batch.iter().any(|listed| listed.finding == 0), "{batch:?}");
+    }
+
+    #[test]
+    fn rejudge_limit_fails_the_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+
+        for round in 0..4 {
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.job, job);
+            bump(&mut store, &record);
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+                &settings,
+                at(T2),
+            );
+            if round < 3 {
+                assert_eq!(outcome.state, JobState::Pending, "round {round}");
+            } else {
+                assert_eq!(outcome.state, JobState::Failed, "round {round}");
+            }
+        }
+        let row = job_row_of(&store, job);
+        assert!(
+            row.last_error
+                .unwrap()
+                .contains("candidate records kept changing")
+        );
+    }
+
+    fn exhaust_rejudges(store: &mut Store, record: &StoredRecord, now: Timestamp) {
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+        for _ in 0..4 {
+            let step = claim_at(store, &settings, &offers, now).unwrap();
+            bump(store, record);
+            submit_at(
+                store,
+                &step,
+                &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+                &settings,
+                now,
+            );
+        }
+    }
+
+    #[test]
+    fn rejudge_exhaustion_then_retry_succeeds() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        exhaust_rejudges(&mut store, &record, at(T2));
+        assert_eq!(job_row_of(&store, job).state, JobState::Failed);
+
+        store.retry_job(job, at(T3)).unwrap();
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+
+        // The same through the automatic retry.
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        exhaust_rejudges(&mut store, &record, at(T2));
+        let failed = job_row_of(&store, job);
+        assert_eq!(failed.state, JobState::Failed);
+        let retry_at: Timestamp = failed.retry_at.unwrap().parse().unwrap();
+        store.job_tick(&settings, retry_at).unwrap();
+        assert_eq!(job_row_of(&store, job).state, JobState::Pending);
+        let step = claim_at(&mut store, &settings, &offers, retry_at).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &settings,
+            retry_at,
+        );
+        assert_eq!(outcome.state, JobState::Done);
+    }
+
+    #[test]
+    fn repeated_rejudge_exhaustion_backs_off() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        exhaust_rejudges(&mut store, &record, at(T2));
+        let failed = job_row_of(&store, job);
+        assert_eq!(failed.failures, 1);
+        let retry_at: Timestamp = failed.retry_at.unwrap().parse().unwrap();
+        store.job_tick(&settings(), retry_at).unwrap();
+
+        exhaust_rejudges(&mut store, &record, at(T3));
+
+        let row = job_row_of(&store, job);
+        assert_eq!(row.state, JobState::Failed);
+        assert_eq!(row.failures, 2);
+        assert_eq!(
+            row.retry_at.as_deref(),
+            Some(
+                (at(T3) + SignedDuration::from_secs(4 * 60))
+                    .to_string()
+                    .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn seeded_store_merge_outcomes() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        let alpha = seed_record(
+            &mut store,
+            "Alpha",
+            "alpha old value",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        let beta = seed_record(
+            &mut store,
+            "Beta",
+            "beta old value",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        let gamma = seed_record(
+            &mut store,
+            "Gamma",
+            "gamma confirmed value",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        let delta = seed_record(
+            &mut store,
+            "Delta",
+            "delta old value",
+            scope,
+            Status::Confirmed,
+            T2,
+        );
+        let turn_texts = [
+            "alpha mention",
+            "beta mention",
+            "gamma mention",
+            "delta mention",
+        ];
+        let turns: Vec<(Author, Option<&str>, &str)> = turn_texts
+            .iter()
+            .map(|text| (Author::User, Some(T1), *text))
+            .collect();
+        seed_session(&mut store, Harness::Claude, "s1", Some(scope), &turns);
+        let settings = settings();
+        store.job_tick(&settings, at(T3)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T3)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([
+                finding_json(
+                    "fact",
+                    "Alpha",
+                    "alpha old value",
+                    json!([quote_json(0, "alpha mention", true)])
+                ),
+                finding_json(
+                    "fact",
+                    "Beta",
+                    "beta new value",
+                    json!([quote_json(1, "beta mention", true)])
+                ),
+                finding_json(
+                    "fact",
+                    "Gamma",
+                    "gamma other value",
+                    json!([quote_json(2, "gamma mention", false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Delta",
+                    "delta newer value",
+                    json!([quote_json(3, "delta mention", true)])
+                ),
+            ]),
+        );
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T3));
+        assert_eq!(outcome.step, "judge");
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T3)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let mut decisions = Vec::new();
+        for item in prompt["findings"].as_array().unwrap() {
+            let finding = item["finding"].as_i64().unwrap() as usize;
+            let candidates = item["candidates"].as_array().unwrap();
+            let title = match finding {
+                1 => "Beta",
+                2 => "Gamma",
+                3 => "Delta",
+                other => panic!("unexpected finding {other}"),
+            };
+            let handle = candidates
+                .iter()
+                .find(|candidate| candidate["title"] == title)
+                .unwrap_or_else(|| panic!("no candidate titled {title}: {candidates:?}"))["record"]
+                .as_str()
+                .unwrap();
+            decisions.push(decision_json(finding, "changed", Some(handle)));
+        }
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!(decisions)),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+
+        // Evidence: the record keeps its identity and gains a source.
+        let alpha = store.get_record(&alpha.id).unwrap().unwrap();
+        assert_eq!(alpha.state.status, Status::Confirmed);
+        assert!(alpha.state.sources.len() >= 2);
+
+        // Supersede: a closed window on the old record and a supersedes link.
+        let beta = store.get_record(&beta.id).unwrap().unwrap();
+        assert_eq!(beta.state.status, Status::Outdated);
+        assert_eq!(beta.state.content.valid_until, Some(at(T1)));
+        let records = all_records(&store);
+        let beta_new = records
+            .iter()
+            .find(|record| record.state.content.body == "beta new value")
+            .expect("the superseding record");
+        assert_eq!(beta_new.state.status, Status::Confirmed);
+        assert!(
+            beta_new
+                .state
+                .links
+                .iter()
+                .any(|link| link.link_type == "supersedes" && link.target == beta.id)
+        );
+
+        // Conflict: both sides linked, neither outdated.
+        let gamma = store.record_view(&gamma.id, None).unwrap().unwrap();
+        assert_eq!(gamma.status, Status::Conflict);
+        assert_eq!(gamma.conflict_with.len(), 1);
+        let gamma_new = &records
+            .iter()
+            .find(|record| record.state.content.body == "gamma other value")
+            .expect("the conflicting record");
+        assert_eq!(gamma_new.state.status, Status::Conflict);
+        assert!(
+            gamma_new
+                .state
+                .links
+                .iter()
+                .any(|link| link.link_type == "conflicts_with" && link.target == gamma.id)
+        );
+
+        // An older session never supersedes.
+        let delta = store.get_record(&delta.id).unwrap().unwrap();
+        assert_eq!(delta.state.status, Status::Conflict);
+        assert_ne!(delta.state.status, Status::Outdated);
+        assert_eq!(records.len(), 7);
+    }
+
+    #[test]
+    fn turns_are_purged_30_days_after_their_extraction() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                user("turn zero"),
+                user("turn one"),
+                user("turn two"),
+                user("turn three"),
+            ],
+        );
+        let now = at("2026-12-08T00:00:00Z");
+        let record = seed_record(
+            &mut store,
+            "Old fact",
+            "turn zero",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        // Job 1 [0,2) done 31 days ago; job 2 [2,4) done yesterday.
+        store
+            .conn
+            .execute(
+                "INSERT INTO jobs (job_type, state, session_seq, from_turn, to_turn, order_at, step,
+                                   progress, attempts, failures, stats, created_at, updated_at, finished_at)
+                 VALUES ('extraction', 'done', 1, 0, 2, ?1, 'extract', '{}', 1, 0, '{}', ?1, ?2, ?2)",
+                params![T0, (now - SignedDuration::from_secs(31 * 24 * 3600)).to_string()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO jobs (job_type, state, session_seq, from_turn, to_turn, order_at, step,
+                                   progress, attempts, failures, stats, created_at, updated_at, finished_at)
+                 VALUES ('extraction', 'done', 1, 2, 4, ?1, 'extract', '{}', 1, 0, '{}', ?1, ?2, ?2)",
+                params![T0, (now - SignedDuration::from_secs(24 * 3600)).to_string()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO session_summaries (session_seq, summary, through_turn, record_ids, job_id, updated_at)
+                 VALUES (1, 'kept summary', 4, ?1, 2, ?2)",
+                params![serde_json::to_string(&vec![record.id.clone()]).unwrap(), T0],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET extracted_turns = 4", [])
+            .unwrap();
+
+        let report = store.job_tick(&settings(), now).unwrap();
+
+        assert_eq!(report.purged_turns, 2);
+        let turns = store
+            .session_turns(Harness::Claude, "s1", 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            turns.iter().map(|turn| turn.seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        let kept = store.get_record(&record.id).unwrap().unwrap();
+        assert!(matches!(&kept.state.sources[0], Source::Owner { .. }));
+        assert_eq!(
+            store
+                .session_summary(Harness::Claude, "s1")
+                .unwrap()
+                .unwrap()
+                .summary,
+            "kept summary"
+        );
+        let purged: Option<String> = store
+            .conn
+            .query_row("SELECT turns_purged_at FROM jobs WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(purged.is_some());
+        let second: Option<String> = store
+            .conn
+            .query_row("SELECT turns_purged_at FROM jobs WHERE id = 2", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(second.is_none());
+    }
+
+    #[test]
+    fn purge_keeps_turn_numbering() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                user("turn zero"),
+                user("turn one"),
+                user("turn two"),
+                user("turn three"),
+            ],
+        );
+        let now = at("2026-12-08T00:00:00Z");
+        store
+            .conn
+            .execute(
+                "INSERT INTO jobs (job_type, state, session_seq, from_turn, to_turn, order_at, step,
+                                   progress, attempts, failures, stats, created_at, updated_at, finished_at)
+                 VALUES ('extraction', 'done', 1, 0, 2, ?1, 'extract', '{}', 1, 0, '{}', ?1, ?2, ?2)",
+                params![T0, (now - SignedDuration::from_secs(31 * 24 * 3600)).to_string()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET extracted_turns = 4", [])
+            .unwrap();
+
+        store.job_tick(&settings(), now).unwrap();
+
+        let response = store
+            .append_turns(
+                "laptop",
+                &SessionMeta {
+                    harness: Harness::Claude,
+                    native_id: "s1".to_string(),
+                    parent: None,
+                    cwd: "/work/s1".to_string(),
+                    repo: None,
+                    started_at: at(T0),
+                },
+                4,
+                &[Turn {
+                    author: Author::User,
+                    at: Some(at(T1)),
+                    text: "five".to_string(),
+                }],
+                at(T1),
+            )
+            .unwrap();
+        assert_eq!(response.turn_count, 5);
+        assert_eq!(response.accepted, 1);
     }
 }

@@ -882,3 +882,22 @@ mod client_tests {
         assert_eq!(config.server, "http://host:7878");
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobSettings {
+    pub routes: std::collections::BTreeMap<String, String>,
+    pub settle_minutes: i64,
+    pub poll_secs: u64,
+    pub step_timeout_secs: u64,
+}
+
+impl Default for JobSettings {
+    fn default() -> JobSettings {
+        JobSettings {
+            routes: std::collections::BTreeMap::new(),
+            settle_minutes: 30,
+            poll_secs: 10,
+            step_timeout_secs: 900,
+        }
+    }
+}

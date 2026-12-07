@@ -14,6 +14,7 @@ pub const MAX_STEP_OUTPUT: usize = 1_048_576;
 
 /// The job row's progress between steps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Progress {
     pub next_turn: i64,
     /// > 0 while the next part continues a turn that was split.
