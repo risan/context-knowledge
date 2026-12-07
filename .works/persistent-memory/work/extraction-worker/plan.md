@@ -788,6 +788,8 @@ Fixes made at check:
 - D11/C7 Apply 9: `done` resets `failures` to 0. C7 failure path: a Final-check failure (re-judge limit) and the claim-time capacity failure keep the step's `progress`.
 - C4 retry route: the response's `route` is the configured route.
 - D16/C9: the CLI child's environment drops every `CK_`-prefixed variable, not only `CK_TOKEN`, `CK_SERVER`, `CK_CONFIG`.
+- D14/C9: the key check also reads the answer as decoded JSON (`json_object_of`, re-serialized), so a `\u`-escaped key is refused too.
+- C9 Supervision: the stdin writer reports when it is done. When the child has exited and both readers are done but the writer is still blocked (a descendant holds stdin), the group is killed (pid > 1) and the writer gets at most 2 s more; the answer still counts.
 - Tests: the S11 retention test asserts the kept session quote (author, `at`, text); `new_similar_record_after_the_judge_claim_is_judged_again` picks the judge handle by record id.
 
 ## Review round 1 — 2026-12-08
