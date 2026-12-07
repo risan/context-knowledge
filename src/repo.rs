@@ -16,25 +16,24 @@ pub fn canonical_identity(host_path: &str) -> Option<String> {
     }
 
     let host = host_part.to_ascii_lowercase();
-    let mut path = path_part
+    let path = path_part
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>()
         .join("/");
-    // Strip every trailing ".git": the client, the route and the store each
-    // canonicalize a scope, so the result must not change when applied again.
+    let mut path = if matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
+        path.to_lowercase()
+    } else {
+        path
+    };
+    // Strip every trailing ".git", after case folding: the client, the route and
+    // the store each canonicalize a scope, so a second pass must change nothing.
     while let Some(stripped) = path.strip_suffix(".git") {
         path = stripped.trim_end_matches('/').to_string();
     }
     if path.is_empty() {
         return None;
     }
-
-    let path = if matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
-        path.to_lowercase()
-    } else {
-        path
-    };
 
     Some(format!("{host}/{path}"))
 }
@@ -188,6 +187,9 @@ mod tests {
     fn canonical_identity_is_idempotent() {
         for input in [
             "github.com/Acme/X.git.git",
+            "github.com/acme/X.GIT",
+            "gitlab.com/Acme/X.Git.GIT",
+            "git.example.com/Team/Repo.GIT",
             "git.example.com/Team/Repo.git.git.git",
             "git.example.com/Team/Repo.git/.git",
             "github.com/acme/widgets",
@@ -207,6 +209,10 @@ mod tests {
         );
         assert_eq!(
             normalize_remote("git@github.com:acme/x.git.git.git").as_deref(),
+            Some("github.com/acme/x")
+        );
+        assert_eq!(
+            canonical_identity("github.com/acme/X.GIT").as_deref(),
             Some("github.com/acme/x")
         );
         assert_eq!(canonical_identity("github.com/.git"), None);

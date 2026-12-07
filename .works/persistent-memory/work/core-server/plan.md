@@ -577,7 +577,7 @@ Exit codes and messages (R9, D15, D22):
 - check: `server::serve` itself refuses an empty listen list and unspecified addresses before opening the database (S6 "validate listen", D14).
 - check: empty sections print `sources: none` and `conflict with: no linked record` on one line (C7).
 - check: S3 `write_replaces_head_aliases_links_and_fts` also replaces a link and checks both directions; S7 `get_older_version` gives v1 and v2 different bodies.
-- check: `canonical_identity` strips every trailing `.git` (S1 said one), so it is idempotent — the client, the route and the store each canonicalize a scope, and strip-one made a `x.git.git.git` remote's records unfindable from that same clone (R4, AC3, D11); S1 `canonical_identity_is_idempotent`, S4 `repeated_git_suffix_scope_is_found_from_the_same_remote`.
+- check: `canonical_identity` strips every trailing `.git` (S1 said one), so it is idempotent — the client, the route and the store each canonicalize a scope, and strip-one made a `x.git.git.git` remote's records unfindable from that same clone (R4, AC3, D11); S1 `canonical_identity_is_idempotent`, S4 `repeated_git_suffix_scope_is_found_from_the_same_remote`. The known-host path lowercasing now runs before the suffix stripping, so `github.com/acme/X.GIT` canonicalizes to `github.com/acme/x` in one pass (Codex r3).
 - check: `run_tty` starts its deadline at spawn and caps each prompt and echo wait by it; on a missed prompt or the deadline it kills the pty child's group and reaps it; the final drain is capped at 2 s (Tests deadlines, S11).
 
 ## Review round 1 — 2026-12-07

@@ -401,6 +401,24 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, record.id);
         assert_eq!(hits[0].scope, searched);
+
+        // A raw scope is canonicalized twice on a write (route, store) and once on
+        // a search; both must agree, whatever the suffix case.
+        let raw = "github.com/acme/Y.GIT";
+        let mut content = content("Case notes", "zeppelin");
+        content.scope = raw.to_string();
+        let content = content.normalize().unwrap();
+        let stored = store
+            .create_record(
+                RecordState::new_from_client(content, "dev", crate::model::now()),
+                &change(Action::Add),
+            )
+            .unwrap();
+        let searched = crate::repo::canonical_identity(raw).unwrap();
+        let hits = store.search(&params("zeppelin", Some(&searched))).unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, stored.id);
     }
 
     #[test]
