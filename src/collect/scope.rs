@@ -1,0 +1,981 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use jiff::Timestamp;
+
+use super::SessionHeader;
+use crate::config::{CollectConfig, LocalPaths};
+use crate::model::Harness;
+
+pub const MAX_WALK_DIRS: usize = 200_000;
+
+pub fn is_under(path: &Path, root: &Path) -> bool {
+    path.starts_with(root)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathForms {
+    pub written: PathBuf,
+    pub resolved: PathBuf,
+}
+
+impl PathForms {
+    pub fn of(path: &Path) -> PathForms {
+        PathForms {
+            written: path.to_path_buf(),
+            resolved: resolve_existing_ancestor(path),
+        }
+    }
+}
+
+fn resolve_existing_ancestor(path: &Path) -> PathBuf {
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for part in remainder.iter().rev() {
+                resolved.push(part);
+            }
+
+            return resolved;
+        }
+        let Some(name) = current.file_name().map(|name| name.to_os_string()) else {
+            return path.to_path_buf();
+        };
+        remainder.push(name);
+        if !current.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
+pub fn forms_under(path: &PathForms, root: &PathForms) -> bool {
+    is_under(&path.written, &root.written)
+        || is_under(&path.written, &root.resolved)
+        || is_under(&path.resolved, &root.written)
+        || is_under(&path.resolved, &root.resolved)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkipReason {
+    OwnJob,
+    Excluded,
+    OutsideInclude,
+    BeforeSetup,
+    UnresolvedParent,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScopeRules {
+    pub job_dir: PathForms,
+    pub exclude_paths: Vec<PathForms>,
+    pub exclude_repos: Vec<String>,
+    pub include: Vec<PathForms>,
+}
+
+impl ScopeRules {
+    pub fn new(paths: &LocalPaths, config: &CollectConfig) -> ScopeRules {
+        let mut exclude_paths = vec![
+            PathForms::of(&paths.home.join(".cache")),
+            PathForms::of(Path::new("/tmp")),
+        ];
+        exclude_paths.extend(config.exclude_paths.iter().map(|path| PathForms::of(path)));
+
+        ScopeRules {
+            job_dir: PathForms::of(&paths.job_dir),
+            exclude_paths,
+            exclude_repos: config.exclude_repos.clone(),
+            include: config
+                .include
+                .iter()
+                .map(|path| PathForms::of(path))
+                .collect(),
+        }
+    }
+
+    // The collection run passes each decision input explicitly (C7); bundling
+    // them would only rename the same arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(
+        &self,
+        session: &SessionHeader,
+        chain: &[&SessionHeader],
+        identity_of: &dyn Fn(&SessionHeader) -> Option<String>,
+        repos_under_includes: &BTreeSet<String>,
+        tracked: bool,
+        history: bool,
+        setup_at: Option<Timestamp>,
+    ) -> Result<(), SkipReason> {
+        let all: Vec<&SessionHeader> = std::iter::once(session)
+            .chain(chain.iter().copied())
+            .collect();
+
+        for header in &all {
+            if forms_under(&PathForms::of(Path::new(&header.cwd)), &self.job_dir) {
+                return Err(SkipReason::OwnJob);
+            }
+        }
+
+        for header in &all {
+            let cwd = PathForms::of(Path::new(&header.cwd));
+            if self
+                .exclude_paths
+                .iter()
+                .any(|root| forms_under(&cwd, root))
+            {
+                return Err(SkipReason::Excluded);
+            }
+            if let Some(identity) = identity_of(header)
+                && self.exclude_repos.contains(&identity)
+            {
+                return Err(SkipReason::Excluded);
+            }
+        }
+
+        let root = chain.last().copied().unwrap_or(session);
+        if !self.include.is_empty() {
+            let cwd = PathForms::of(Path::new(&root.cwd));
+            let under = self
+                .include
+                .iter()
+                .any(|include| forms_under(&cwd, include));
+            let known_repo =
+                identity_of(root).is_some_and(|identity| repos_under_includes.contains(&identity));
+            if !under && !known_repo {
+                return Err(SkipReason::OutsideInclude);
+            }
+        }
+
+        if !history
+            && !tracked
+            && let Some(setup_at) = setup_at
+            && root.started_at < setup_at
+        {
+            return Err(SkipReason::BeforeSetup);
+        }
+
+        Ok(())
+    }
+}
+
+pub fn ancestors<'a>(
+    session: &'a SessionHeader,
+    map: &HashMap<(Harness, String), &'a SessionHeader>,
+) -> Result<Vec<&'a SessionHeader>, SkipReason> {
+    let mut chain = Vec::new();
+    let mut visited: HashSet<(Harness, String)> = HashSet::new();
+    let mut current = session;
+    loop {
+        if current.child && current.parent.is_none() {
+            return Err(SkipReason::UnresolvedParent);
+        }
+        let Some(parent) = current.parent.as_deref() else {
+            break;
+        };
+        let key = (current.harness, parent.to_string());
+        let Some(parent_header) = map.get(&key).copied() else {
+            return Err(SkipReason::UnresolvedParent);
+        };
+        if !visited.insert(key) {
+            return Err(SkipReason::UnresolvedParent);
+        }
+        chain.push(parent_header);
+        current = parent_header;
+    }
+
+    Ok(chain)
+}
+
+#[derive(Debug, Default)]
+pub struct Identities {
+    cache: HashMap<String, Option<String>>,
+}
+
+impl Identities {
+    pub fn new() -> Identities {
+        Identities::default()
+    }
+
+    pub fn identity(&mut self, header: &SessionHeader, include: &[PathForms]) -> Option<String> {
+        if let Some(cached) = self.cache.get(&header.cwd) {
+            return cached.clone();
+        }
+        let identity = self.compute(header, include);
+        self.cache.insert(header.cwd.clone(), identity.clone());
+
+        identity
+    }
+
+    fn compute(&self, header: &SessionHeader, include: &[PathForms]) -> Option<String> {
+        let cwd = Path::new(&header.cwd);
+        if cwd.is_dir() {
+            return crate::repo::detect(cwd)
+                .identity
+                .or_else(|| header.repo_hint.clone());
+        }
+        let Some(ancestor) = nearest_existing_ancestor(cwd) else {
+            return header.repo_hint.clone();
+        };
+        let ancestor_forms = PathForms::of(&ancestor);
+        let Some(root) = include.iter().find(|root| {
+            forms_under(&ancestor_forms, root) && !is_under(&root.written, &ancestor_forms.written)
+        }) else {
+            return header.repo_hint.clone();
+        };
+        let Some(toplevel) = git_toplevel(&ancestor) else {
+            return header.repo_hint.clone();
+        };
+        let toplevel_forms = PathForms::of(&toplevel);
+        if !forms_under(&toplevel_forms, root) {
+            return header.repo_hint.clone();
+        }
+
+        crate::repo::detect(&ancestor)
+            .identity
+            .or_else(|| header.repo_hint.clone())
+    }
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut current = path;
+    loop {
+        if current.is_dir() {
+            return Some(current.to_path_buf());
+        }
+        current = current.parent()?;
+    }
+}
+
+fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    Some(PathBuf::from(trimmed))
+}
+
+pub fn repos_under(roots: &[PathBuf], max_dirs: usize) -> (BTreeSet<String>, Option<String>) {
+    let mut repos = BTreeSet::new();
+    let mut error = None;
+    let mut stack: Vec<PathBuf> = roots.iter().rev().cloned().collect();
+    let mut visited = 0;
+
+    while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited > max_dirs {
+            error = Some(format!(
+                "include-root walk stopped after {max_dirs} directories"
+            ));
+
+            break;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        if std::fs::symlink_metadata(dir.join(".git")).is_ok()
+            && let Some(identity) = crate::repo::detect(&dir).identity
+        {
+            repos.insert(identity);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if matches!(
+                name.to_string_lossy().as_ref(),
+                ".git" | "node_modules" | "vendor" | "target"
+            ) {
+                continue;
+            }
+            stack.push(path);
+        }
+    }
+
+    (repos, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::*;
+    use crate::model::Harness;
+
+    fn ts(text: &str) -> jiff::Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn header(native_id: &str, cwd: &str) -> SessionHeader {
+        SessionHeader {
+            harness: Harness::Claude,
+            native_id: native_id.to_string(),
+            parent: None,
+            cwd: cwd.to_string(),
+            started_at: ts("2026-12-01T12:00:00Z"),
+            version: None,
+            repo_hint: None,
+            child: false,
+        }
+    }
+
+    fn child(native_id: &str, parent: &str, cwd: &str) -> SessionHeader {
+        let mut header = header(native_id, cwd);
+        header.parent = Some(parent.to_string());
+        header.child = true;
+
+        header
+    }
+
+    fn forms(path: &str) -> PathForms {
+        PathForms::of(Path::new(path))
+    }
+
+    fn rules(job_dir: &str) -> ScopeRules {
+        ScopeRules {
+            job_dir: forms(job_dir),
+            exclude_paths: vec![
+                forms("/home/u/.cache"),
+                forms("/tmp"),
+                forms("/srv/scratch"),
+            ],
+            exclude_repos: vec!["github.com/acme/secret".to_string()],
+            include: Vec::new(),
+        }
+    }
+
+    fn identities(pairs: &[(&str, &str)]) -> HashMap<String, Option<String>> {
+        pairs
+            .iter()
+            .map(|(cwd, identity)| (cwd.to_string(), Some(identity.to_string())))
+            .collect()
+    }
+
+    fn identity_of<'a>(
+        map: &'a HashMap<String, Option<String>>,
+    ) -> impl Fn(&SessionHeader) -> Option<String> + 'a {
+        move |session| map.get(&session.cwd).cloned().flatten()
+    }
+
+    fn no_walk() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    #[test]
+    fn is_under_matches_whole_components() {
+        assert!(is_under(Path::new("/tmp/x"), Path::new("/tmp")));
+        assert!(!is_under(Path::new("/tmpfoo"), Path::new("/tmp")));
+        assert!(!is_under(
+            Path::new("/home/u/code2"),
+            Path::new("/home/u/code")
+        ));
+        assert!(is_under(
+            Path::new("/home/u/code"),
+            Path::new("/home/u/code")
+        ));
+        assert!(is_under(
+            Path::new("/home/u/code/x"),
+            Path::new("/home/u/code/")
+        ));
+    }
+
+    #[test]
+    fn symlinked_roots_match_both_forms() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let job_dir = home.join("data/ck/jobs");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let link = home.join("jobs-link");
+        std::os::unix::fs::symlink(&job_dir, &link).unwrap();
+        let excluded_real = home.join("scratch");
+        std::fs::create_dir_all(&excluded_real).unwrap();
+        let excluded_link = home.join("scratch-link");
+        std::os::unix::fs::symlink(&excluded_real, &excluded_link).unwrap();
+
+        let specs = ScopeRules {
+            job_dir: PathForms::of(&job_dir),
+            exclude_paths: vec![PathForms::of(&excluded_real)],
+            exclude_repos: Vec::new(),
+            include: Vec::new(),
+        };
+        let map = HashMap::new();
+
+        for cwd in [link.join("run1"), job_dir.join("run2"), link.join("run9")] {
+            let session = header("s1", cwd.to_str().unwrap());
+            assert_eq!(
+                specs.decide(
+                    &session,
+                    &[],
+                    &identity_of(&map),
+                    &no_walk(),
+                    false,
+                    true,
+                    None
+                ),
+                Err(SkipReason::OwnJob),
+                "{cwd:?}"
+            );
+        }
+        for cwd in [excluded_link.join("a"), excluded_real.join("b")] {
+            let session = header("s1", cwd.to_str().unwrap());
+            assert_eq!(
+                specs.decide(
+                    &session,
+                    &[],
+                    &identity_of(&map),
+                    &no_walk(),
+                    false,
+                    true,
+                    None
+                ),
+                Err(SkipReason::Excluded),
+                "{cwd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decision_table() {
+        let setup = Some(ts("2026-12-01T12:00:00Z"));
+        let job_root = header("job", "/work/jobs/run1");
+        let ordinary = header("s1", "/work/widgets");
+
+        // Job directory and a child of a job-directory session.
+        assert_eq!(
+            rules("/work/jobs").decide(
+                &header("s1", "/work/jobs/run1"),
+                &[],
+                &identity_of(&HashMap::new()),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::OwnJob)
+        );
+        assert_eq!(
+            rules("/work/jobs").decide(
+                &header("s1", "/work/elsewhere"),
+                &[&job_root],
+                &identity_of(&HashMap::new()),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::OwnJob)
+        );
+
+        // Excluded paths.
+        for cwd in ["/home/u/.cache/x", "/tmp/x", "/srv/scratch/y"] {
+            assert_eq!(
+                rules("/work/jobs").decide(
+                    &header("s1", cwd),
+                    &[],
+                    &identity_of(&HashMap::new()),
+                    &no_walk(),
+                    false,
+                    true,
+                    setup
+                ),
+                Err(SkipReason::Excluded),
+                "{cwd}"
+            );
+        }
+
+        // Excluded repo identities, own and an ancestor's.
+        let map = identities(&[("/work/widgets", "github.com/acme/secret")]);
+        assert_eq!(
+            rules("/work/jobs").decide(
+                &ordinary,
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::Excluded)
+        );
+        let excluded_root = header("root", "/work/secret-repo");
+        let map = identities(&[("/work/secret-repo", "github.com/acme/secret")]);
+        assert_eq!(
+            rules("/work/jobs").decide(
+                &child("s1", "root", "/work/widgets"),
+                &[&excluded_root],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::Excluded)
+        );
+
+        // Include roots.
+        let include = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: vec![forms("/tmp")],
+            exclude_repos: Vec::new(),
+            include: vec![forms("/home/u/code")],
+        };
+        let map = HashMap::new();
+        assert_eq!(
+            include.decide(
+                &header("s1", "/home/u/code/widgets"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Ok(())
+        );
+        let mut found = BTreeSet::new();
+        found.insert("github.com/acme/widgets".to_string());
+        let map = identities(&[("/elsewhere/widgets-wt", "github.com/acme/widgets")]);
+        assert_eq!(
+            include.decide(
+                &header("s1", "/elsewhere/widgets-wt"),
+                &[],
+                &identity_of(&map),
+                &found,
+                false,
+                true,
+                setup
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            include.decide(
+                &header("s1", "/elsewhere/other"),
+                &[],
+                &identity_of(&HashMap::new()),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+
+        // Time scope.
+        let mut older = header("s1", "/work/widgets");
+        older.started_at = ts("2026-12-01T11:59:59Z");
+        let mut equal = header("s2", "/work/widgets");
+        equal.started_at = ts("2026-12-01T12:00:00Z");
+        let history_rules = rules("/work/jobs");
+        let map = HashMap::new();
+        assert_eq!(
+            history_rules.decide(
+                &older,
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                false,
+                setup
+            ),
+            Err(SkipReason::BeforeSetup)
+        );
+        assert_eq!(
+            history_rules.decide(
+                &older,
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                true,
+                false,
+                setup
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            history_rules.decide(
+                &older,
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            history_rules.decide(
+                &equal,
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                false,
+                setup
+            ),
+            Ok(())
+        );
+        let mut late_child = child("s3", "root", "/work/widgets");
+        late_child.started_at = ts("2026-12-02T12:00:00Z");
+        assert_eq!(
+            history_rules.decide(
+                &late_child,
+                &[&older],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                false,
+                setup
+            ),
+            Err(SkipReason::BeforeSetup)
+        );
+    }
+
+    // ---- git-backed tests ----
+
+    fn git(dir: &Path, home: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_text(dir: &Path, home: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn repo(parent: &Path, name: &str, remote: &str) -> PathBuf {
+        let path = parent.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        git(&path, parent, &["init", "-q"]);
+        git(&path, parent, &["remote", "add", "origin", remote]);
+        std::fs::write(path.join("file.txt"), "x").unwrap();
+        git(&path, parent, &["add", "."]);
+        git(
+            &path,
+            parent,
+            &[
+                "-c",
+                "user.name=ck",
+                "-c",
+                "user.email=ck@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+
+        path
+    }
+
+    #[test]
+    fn repos_under_finds_every_repo_and_skips_dependency_trees() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let root = home.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let shallow = repo(&root, "shallow", "git@github.com:acme/shallow.git");
+        let deep_dir = root.join("a/b/c/d/e");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        repo(&deep_dir, "deep", "git@github.com:acme/deep.git");
+        repo(
+            &root.join(".hidden"),
+            "hidden",
+            "git@github.com:acme/hidden.git",
+        );
+        let outer = repo(&root, "outer", "git@github.com:acme/outer.git");
+        repo(
+            &outer.join("nested"),
+            "nested",
+            "git@github.com:acme/nested.git",
+        );
+        for tree in ["node_modules", "vendor", "target"] {
+            repo(
+                &root.join(tree),
+                "dep",
+                &format!("git@github.com:acme/{tree}-dep.git"),
+            );
+        }
+        let outside = tempfile::tempdir().unwrap();
+        repo(outside.path(), "linked", "git@github.com:acme/linked.git");
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+
+        let (repos, error) = repos_under(std::slice::from_ref(&root), MAX_WALK_DIRS);
+
+        assert_eq!(error, None);
+        let expected: BTreeSet<String> = [
+            "github.com/acme/shallow",
+            "github.com/acme/deep",
+            "github.com/acme/hidden",
+            "github.com/acme/outer",
+            "github.com/acme/nested",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(repos, expected, "shallow at {shallow:?}");
+    }
+
+    #[test]
+    fn walk_stops_at_the_limit_with_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::create_dir_all(root.join("c")).unwrap();
+
+        let (_, error) = repos_under(std::slice::from_ref(&root), 3);
+
+        assert!(
+            error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("3 directories"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn ancestry_has_no_depth_limit() {
+        let mut headers = Vec::new();
+        let mut root = header("h0", "/work/jobs/run1");
+        root.child = false;
+        headers.push(root);
+        for index in 1..=12 {
+            let parent = headers
+                .last()
+                .map(|header: &SessionHeader| header.native_id.clone())
+                .unwrap();
+            headers.push(child(&format!("h{index}"), &parent, "/work/elsewhere"));
+        }
+        let map: HashMap<(Harness, String), &SessionHeader> = headers
+            .iter()
+            .map(|header| ((header.harness, header.native_id.clone()), header))
+            .collect();
+        let leaf = headers.last().unwrap();
+
+        let chain = ancestors(leaf, &map).unwrap();
+
+        assert_eq!(chain.len(), 12);
+        assert_eq!(chain.last().unwrap().native_id, "h0");
+        assert_eq!(
+            rules("/work/jobs").decide(
+                leaf,
+                &chain,
+                &identity_of(&HashMap::new()),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OwnJob)
+        );
+    }
+
+    #[test]
+    fn unknown_format_parent_still_excludes_its_child() {
+        let mut parent = header("root", "/srv/scratch/repo");
+        parent.child = false;
+        let session = child("s1", "root", "/work/widgets");
+        let map = HashMap::from([((parent.harness, parent.native_id.clone()), &parent)]);
+
+        let chain = ancestors(&session, &map).unwrap();
+        let result = rules("/work/jobs").decide(
+            &session,
+            &chain,
+            &identity_of(&HashMap::new()),
+            &no_walk(),
+            false,
+            true,
+            None,
+        );
+
+        assert_eq!(result, Err(SkipReason::Excluded));
+    }
+
+    #[test]
+    fn missing_parent_or_cycle_is_unresolved() {
+        let orphan = child("s1", "missing", "/work/widgets");
+        assert_eq!(
+            ancestors(&orphan, &HashMap::new()),
+            Err(SkipReason::UnresolvedParent)
+        );
+
+        let mut a = child("a", "b", "/work/a");
+        a.child = true;
+        let mut b = child("b", "a", "/work/b");
+        b.child = true;
+        let map = HashMap::from([
+            ((a.harness, "a".to_string()), &a),
+            ((b.harness, "b".to_string()), &b),
+        ]);
+        assert_eq!(ancestors(&a, &map), Err(SkipReason::UnresolvedParent));
+
+        let mut parentless = child("s1", "ignored", "/work/widgets");
+        parentless.parent = None;
+        assert_eq!(
+            ancestors(&parentless, &HashMap::new()),
+            Err(SkipReason::UnresolvedParent)
+        );
+
+        let grandchild = child("g", "middle", "/work/widgets");
+        let mut middle = child("middle", "gone", "/work/widgets");
+        middle.parent = None;
+        let map = HashMap::from([((middle.harness, "middle".to_string()), &middle)]);
+        assert_eq!(
+            ancestors(&grandchild, &map),
+            Err(SkipReason::UnresolvedParent)
+        );
+    }
+
+    fn include(root: &Path) -> Vec<PathForms> {
+        vec![PathForms::of(root)]
+    }
+
+    #[test]
+    fn worktree_outside_include_root_has_the_repo_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let code = home.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        let repo = repo(&code, "widgets", "git@github.com:acme/widgets.git");
+        let worktree = home.join("elsewhere/widgets-wt");
+        std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+        git(
+            &repo,
+            home,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+        let session = header("s1", worktree.to_str().unwrap());
+
+        let mut identities = Identities::new();
+        let identity = identities.identity(&session, &include(&code));
+
+        assert_eq!(identity.as_deref(), Some("github.com/acme/widgets"));
+    }
+
+    #[test]
+    fn deleted_worktree_uses_existing_ancestor_under_include_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let code = home.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        let repo = repo(&code, "widgets", "git@github.com:acme/widgets.git");
+        let worktree = code.join("widgets-wt");
+        git(
+            &repo,
+            home,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+        let cwd = worktree.join("src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::remove_dir_all(&cwd).unwrap();
+        let session = header("s1", cwd.to_str().unwrap());
+
+        let mut identities = Identities::new();
+        let identity = identities.identity(&session, &include(&code));
+
+        assert_eq!(identity.as_deref(), Some("github.com/acme/widgets"));
+    }
+
+    #[test]
+    fn deleted_dir_outside_include_roots_gets_no_identity_even_inside_a_home_repo() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        repo(home, ".", "git@github.com:acme/home.git");
+        let code = home.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        let other = home.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let session = header("s1", other.join("missing").to_str().unwrap());
+
+        let mut identities = Identities::new();
+        let identity = identities.identity(&session, &include(&code));
+
+        assert_eq!(identity, None);
+    }
+
+    #[test]
+    fn deleted_dir_under_an_include_root_ignores_a_repo_above_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        repo(home, ".", "git@github.com:acme/home.git");
+        let code = home.join("code");
+        let group = code.join("group");
+        std::fs::create_dir_all(&group).unwrap();
+        let session = header("s1", group.join("removed-repo/src").to_str().unwrap());
+
+        let mut identities = Identities::new();
+        let identity = identities.identity(&session, &include(&code));
+
+        assert_eq!(identity, None);
+    }
+
+    #[test]
+    fn identity_falls_back_to_repo_hint() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = temp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut session = header("s1", plain.to_str().unwrap());
+        session.repo_hint = Some("github.com/acme/hinted".to_string());
+
+        let mut identities = Identities::new();
+        let identity = identities.identity(&session, &[]);
+
+        assert_eq!(identity.as_deref(), Some("github.com/acme/hinted"));
+    }
+
+    #[test]
+    fn rev_parse_toplevel_works_in_the_test_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let repo = repo(home, "widgets", "git@github.com:acme/widgets.git");
+
+        assert_eq!(
+            git_text(&repo, home, &["rev-parse", "--show-toplevel"]),
+            repo.to_str().unwrap()
+        );
+    }
+}

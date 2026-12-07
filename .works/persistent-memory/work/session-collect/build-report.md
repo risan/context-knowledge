@@ -12,6 +12,7 @@ Tests: `cargo test -j 2 -- --test-threads=2` → pending
 - S3 — 02bfb22 — Privacy filter (private blocks, private keys, secret redaction, lossless split)
 - S4 — e696a84 — Local paths, collect config and local SQLite state
 - S5 — d31fd8c — JSONL reader and the Claude Code, Codex and OMP readers
-- S6 — pending — OpenCode reader (read-only, WAL-safe, part ordering)
+- S6 — f131144 — OpenCode reader (read-only, WAL-safe, part ordering)
+- S7 — pending — Scope rules (paths in both forms, include roots, ancestry, repo walk)
 
 ## Deviations
