@@ -623,7 +623,11 @@ fn apply_outcome(
     }
 }
 
-fn decide(conn: &Connection, progress: &mut Progress, scope: &str) -> Result<(), StoreError> {
+pub(crate) fn decide(
+    conn: &Connection,
+    progress: &mut Progress,
+    scope: &str,
+) -> Result<(), StoreError> {
     fill_job_findings(conn, &progress.findings)?;
     let records = candidate_records(conn, &progress.findings, scope)?;
     for index in 0..progress.findings.len() {

@@ -1,0 +1,43 @@
+# Scout: context-knowledge — markdown-export-import facts
+
+Checked 2026-12-08 on the development machine (WSL2 x86_64) against `main` @ `8fe0d0e` (core-server merged).
+Extends `.works/persistent-memory/scout-context-knowledge.md` and `work/core-server/scout-context-knowledge.md`.
+
+## Code facts (read on `main`)
+- `Store { conn: Connection }` (`src/store/mod.rs:17`); `conn` is private to `store`, so a child module `store::<name>` can use it (as `store::records` does). `Store::setup` sets `TransactionBehavior::Immediate`, so `conn.unchecked_transaction()` is `BEGIN IMMEDIATE`; `foreign_keys = ON`; busy timeout 2 s (`BUSY_TIMEOUT`).
+- Schema (`src/store/schema.rs`, `MIGRATIONS = &[MIGRATION_1]`): `records` (head: `seq INTEGER PRIMARY KEY`, `id UNIQUE`, `version`, `kind`, `title`, `title_norm`, `scope`, `status`, `valid_from`, `valid_until`, `created_at`, `updated_at`), `record_versions` (full snapshot per version: content columns, `sources`/`links`/`aliases` as JSON, `created_at`, `device`, `action`, `restored_from`; FK to `records(id)`), `record_aliases` and `links` (derived from the head, FKs to `records(id)`), `devices`, `owner`, `records_fts` (regular FTS5, rowid = `records.seq`).
+- `src/store/records.rs`: private helpers `Snapshot { state, change, created_at }`, `insert_head` (sets `created_at = updated_at = snapshot.created_at`), `insert_version`, `replace_derived` (aliases + links of one state), `insert_fts`, `load_record`, `validate_links`; public `Store::{create_record, get_record, get_version, write_version, view_of, record_view, related, counts}`. `create_record` makes the ID and `write_version` stamps `model::now()`, so neither can replay history.
+- `create_record` and `write_version` stamp the head `created_at`/`updated_at` and the version `created_at` with the same `now`; `RecordView.created_at` comes from the head row, `updated_at` from the version row (`stored_record`).
+- `RecordContent::normalize` (`src/model.rs`) trims, dedupes aliases, canonicalizes scope (idempotent since core-server check fix 0e377e9/ef5b9d5), rounds times to seconds; every store write goes through it, so it is idempotent on stored content.
+- `Status`, `Action`, `Source` (internally tagged `type`), `Quote`, `Link` (`type`/`target`) all derive `Serialize`/`Deserialize` with snake_case names.
+- Admin commands open the database directly: `cli::server_commands::{db_path, open_store}` (private) resolve `--db`/`--config` through `config::resolve_db_path`; README "Devices" says these run on the server host.
+- `cli::run` prints a `Failure` as one line `ck: <message>` (D22); `Failure::error` is exit 2, `Failure::not_found` exit 1.
+- `cli::edit::{render_document, parse_document}`: TOML front matter between `+++` lines; the parser closes the header at the first `+++` line; body = lines after it joined with `\n`, one trailing `\n` stripped.
+- Search ties order by `updated_at DESC` (`src/store/search.rs:131,172`).
+- Test harness `tests/common/mod.rs`: `base_command(root, program)` (`env_clear`, `PATH`, `HOME`/`XDG_*`/`TMPDIR` = temp, `GIT_CONFIG_NOSYSTEM=1`), `ck_command`, `run_with_timeout` (new session, `kill_group` via `libc::killpg`, group ≤ 1 refused), `TestServer::{start, url, token, db_path, root, store, ck, ck_db, ck_at}`, `seed_record`, `git_repo`, `ck_bin`.
+- session-collect (approved plan) adds migration 2 (`sessions`, `session_turns`, `collect_runs`; no FK to `records`), `Command::Collect`/`Command::Setup`, three `/api/v1` routes, and edits `src/store/mod.rs` (extracts `run_migrations`), `src/lib.rs`, `tests/common/mod.rs`. extraction-worker has no plan yet.
+
+## Probes (scratch projects, discarded)
+- toml 1.2.3 (`toml::to_string`) writes a string containing a newline as a multi-line `"""` string (and a string with `"` as a `'''` literal), so a quoted line `+++` appears raw inside the front matter. Splitting at the first `+++` line therefore cuts the header. Taking the first `+++` line whose preceding text parses as a `toml::Table` finds the real end; a later `+++` in the body stays in the body.
+- The same serializer: `Vec<Source>` (internally tagged) and nested `Vec<Quote>` round-trip as `[[sources]]` / `[[sources.quotes]]`; `None` fields are omitted; empty vectors are `x = []`; scalars come before tables; two serializations are byte-identical. `\r`, tabs, backslashes, `"""` and `'''` round-trip. There is no serializer option to turn multi-line strings off (`ser::style` only has `multiline_array`).
+- serde ignores an unknown key inside a `Source` (no `deny_unknown_fields` on model types). Comparing the raw `toml::Table` with `toml::Table::try_from(&typed)` key by key finds it (`sources[0].bogus`). An unknown enum value fails with `unknown variant ..., expected one of ...`. `toml::de::Error` has `message()` and `span()`.
+- rusqlite 0.43: `Transaction::new_unchecked(&conn, TransactionBehavior::Deferred)` exists (`BEGIN DEFERRED`). Inside an IMMEDIATE transaction with `PRAGMA defer_foreign_keys = ON`, deleting every row of `records`/`links`/FTS5 and inserting links before their target heads works; a remaining FK violation fails `COMMIT` with "FOREIGN KEY constraint failed" and dropping the `Transaction` rolls back (old rows and old FTS terms intact, `defer_foreign_keys` back to 0). A concurrent reader keeps its snapshot during the import.
+- `unshare --user --map-root-user --net -- <cmd>` works (only `lo`, down), also nested inside `unshare -Urpf --mount-proc` (the suite command). A process in that namespace opens and commits to a WAL SQLite file another process holds open. util-linux 2.39.3.
+- git 2.43.0 with `HOME` = temp and `GIT_CONFIG_NOSYSTEM=1`: `git clone` of an empty bare repo exits 0 (warning on stderr) with an unborn HEAD (`rev-parse --verify -q HEAD` exits 1); `git diff --cached --quiet` on the unborn branch exits 1 when files are staged; `--name-status --no-renames -z` prints `A\0path\0`; `git commit` without `user.name`/`user.email` exits 128 "Author identity unknown"; `git -c user.name=ck -c user.email=ck@localhost commit` works; `git push origin HEAD` creates the branch on the bare remote; a push with nothing new exits 0; a push to a missing remote path exits 128 and a later push after `remote set-url` delivers the earlier commit; `git remote get-url <missing>` exits 2.
+
+## Probe 2 — staging only the export (2026-12-08, git 2.43.0, temp HOME/XDG)
+- `git add -A -- ck-export.toml records history` exits 1 and stages only the marker when `.gitignore` has `*.md`, `.git/info/exclude` has `records/` and `$XDG_CONFIG_HOME/git/ignore` has `history/`. `git add -A --force -- <same>` stages every file. Untracked `ck.db`/`notes.txt` at the root stay unstaged.
+- A pathspec that matches nothing on disk or in the index makes `git add` exit 128 ("did not match any files"). After the work tree's `history/` is deleted, `git ls-files -z -- history` still lists it, and `git add -A --force -- history` stages the deletions.
+- `git diff --cached --name-only -z` lists staged paths, including a forced add of an unrelated file.
+
+## Probe 3 — byte-preserving Git (2026-12-08)
+- A root `.gitattributes` `* text eol=crlf` plus `records/.gitattributes` `* -text -filter -ident -working-tree-encoding`: after `git add --force`, each file's index blob (`ls-files -s`) equals `git hash-object --no-filters <file>` (a CRLF body and an LF-only file). A fresh `git clone` checks out byte-identical files.
+- `.git/info/attributes` `* text eol=lf` outranks the subdirectory file: a CRLF file's index blob then differs from `hash-object --no-filters`, so comparing the two detects it.
+
+## Probe 4 — directory lock (2026-12-08, Rust 1.100.1)
+- `std::fs::File::open(<dir>)` and then `try_lock()` succeeds. A second process gets `TryLockError::WouldBlock` for `try_lock()` and for `try_lock_shared()` while the first holds it; after release, `try_lock_shared()` succeeds.
+
+## Probe 5 — a filter can erase a change before the byte check (review round 3)
+- Repo with `records/.gitattributes` (`* -text -filter -ident -working-tree-encoding`), `records/x.md` = `a\nb\n` committed. Then `.git/info/attributes` = `* text eol=lf`, `records/x.md` rewritten as `a\r\nb\n`, `git add -A --force -- records`.
+- `git diff --cached --quiet` exits 0: the staged blob equals HEAD's, so the CRLF change is silently lost.
+- `git ls-files -s -z -- records` gives `422c2b7…` for `records/x.md`; `printf 'records/.gitattributes\nrecords/x.md\n' | git hash-object --no-filters --stdin-paths` gives `4565b4d…` for it (and the same blob for `.gitattributes`). So comparing every index entry with `hash-object --no-filters --stdin-paths` before the no-change test catches it, and the two options work together.

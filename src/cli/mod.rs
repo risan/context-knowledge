@@ -2,6 +2,7 @@ pub mod collect_commands;
 pub mod edit;
 pub mod output;
 pub mod password;
+pub mod portable_commands;
 pub mod read_commands;
 pub mod server_commands;
 pub mod worker_commands;
@@ -119,6 +120,24 @@ pub enum Command {
     Jobs {
         #[command(subcommand)]
         command: JobsCommand,
+    },
+    Export {
+        dir: PathBuf,
+        #[arg(long)]
+        push: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    Import {
+        dir: PathBuf,
+        #[arg(long)]
+        replace: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
 }
 
@@ -304,6 +323,18 @@ pub fn run() -> ExitCode {
         Command::Jobs { command } => match command {
             JobsCommand::Retry { id } => worker_commands::jobs_retry(id),
         },
+        Command::Export {
+            dir,
+            push,
+            config,
+            db,
+        } => portable_commands::export(&dir, push, config, db),
+        Command::Import {
+            dir,
+            replace,
+            config,
+            db,
+        } => portable_commands::import(&dir, replace, config, db),
     };
 
     match result {

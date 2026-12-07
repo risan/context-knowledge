@@ -1,6 +1,7 @@
 pub mod devices;
 pub mod jobs;
 pub mod owner;
+pub mod portable;
 pub mod records;
 pub mod schema;
 pub mod search;

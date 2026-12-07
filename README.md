@@ -111,6 +111,41 @@ older version is rejected as a version conflict and the edited file is kept.
 
 `--valid-from` and `--valid-until` take RFC 3339 or `YYYY-MM-DD`.
 
+## Export and import
+
+Like the device commands, these open the server's database directly, so run them
+on the server host (or wherever the database file is); neither reads the client
+config, `CK_SERVER` or `CK_TOKEN`, and neither asks for the owner password:
+
+```sh
+ck export ~/ck-export             # one Markdown file per record, grouped by scope
+ck export ~/ck-export --push      # commit and push the export repository
+ck import ~/ck-export             # into an empty store
+ck import ~/ck-export --replace   # replace every record in a non-empty store
+```
+
+The export is a directory of readable front matter plus a Markdown body: current
+versions under `records/`, earlier versions under `history/`, archived records
+included and marked. Its format and layout are in [docs/export.md](docs/export.md).
+Exporting an unchanged store writes nothing, so a Git diff shows only real
+changes.
+
+With `--push`, `<dir>` must already be a clone of the export repository; ck
+stages only its own files, commits them with a summary of what changed, and
+pushes to that repository's `origin`. If there is no change it makes no commit;
+if the push fails it keeps the local commit, exits `2` with Git's error, and the
+next `ck export --push` pushes it. ck is the repository's only writer.
+
+Import validates the whole directory before it writes anything: a broken file,
+a broken link target or two files with one record ID lists every problem and
+leaves the target store untouched. A non-empty store is refused unless
+`--replace`, which still validates first and swaps every record inside one
+transaction; devices, the owner password, sessions and jobs are kept. Search
+indexes are rebuilt from the imported records, not exported. An import into a
+running server holds the write lock while it commits, so writes from that server
+can wait and then fail with `store_busy`; reads keep the old snapshot until the
+import commits.
+
 ## Collect sessions
 
 `ck setup` registers the server and this device, records the setup time, adds a
