@@ -71,7 +71,7 @@ pub fn candidates(
                 OR EXISTS (SELECT 1 FROM record_aliases a
                            WHERE a.record_id = r.id
                              AND a.alias_norm IN (SELECT value FROM json_each(?2))))
-         ORDER BY r.updated_at DESC, r.id
+         ORDER BY r.updated_at DESC, r.seq
          LIMIT 64"
     ))?;
     let rows = statement.query_map(params![scope, keys], |row| row.get::<_, String>(0))?;

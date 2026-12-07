@@ -3929,10 +3929,17 @@ mod tests {
         let judge = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
         let batch = progress_at(&store, judge.job).batch;
         assert_eq!(batch[0].set.len(), 2);
+        // Both records share the title, so their order follows the clock.
+        let handle = batch[0]
+            .handles
+            .iter()
+            .find(|(_, target)| *target == Target::Record(record.id.clone()))
+            .map(|(handle, _)| handle.clone())
+            .unwrap();
         let outcome = submit_at(
             &mut store,
             &judge,
-            &judge_json(json!([decision_json(0, "changed", Some("R1"))])),
+            &judge_json(json!([decision_json(0, "changed", Some(&handle))])),
             &settings,
             at(T2),
         );
