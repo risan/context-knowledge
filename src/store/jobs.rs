@@ -574,9 +574,11 @@ fn set_done(
 ) -> Result<StepOutcome, StoreError> {
     let stats = serde_json::to_string(stats)
         .map_err(|error| StoreError::Data(format!("cannot serialize job stats: {error}")))?;
+    row.failures = 0;
     conn.execute(
-        "UPDATE jobs SET state = 'done', progress = '{}', stats = ?2, lease = NULL,
-         lease_expires_at = NULL, finished_at = ?3, updated_at = ?3 WHERE id = ?1",
+        "UPDATE jobs SET state = 'done', progress = '{}', stats = ?2, failures = 0,
+         lease = NULL, lease_expires_at = NULL, finished_at = ?3, updated_at = ?3
+         WHERE id = ?1",
         params![row.id, stats, now.to_string()],
     )?;
     row.updated_at = now.to_string();
@@ -598,7 +600,12 @@ fn apply_outcome(
     now: Timestamp,
 ) -> Result<StepOutcome, StoreError> {
     match outcome {
-        CheckOutcome::Failed { error } => set_failed(conn, row, &error, now),
+        CheckOutcome::Failed { error } => {
+            // Keep this step's work (decisions, a cleared batch, counters), so
+            // a retry resumes from it (C7 failure path).
+            write_progress(conn, row.id, progress)?;
+            set_failed(conn, row, &error, now)
+        }
         CheckOutcome::Pending { step, message } => {
             set_pending(conn, row, progress, &step, now)?;
             row.state = JobState::Pending;
@@ -4064,6 +4071,9 @@ mod tests {
                 .unwrap()
                 .contains("candidate records kept changing")
         );
+        let progress = progress_at(&store, job);
+        assert!(progress.batch.is_empty(), "{:?}", progress.batch);
+        assert_eq!(progress.rejudges, MAX_REJUDGES + 1);
     }
 
     fn exhaust_rejudges(store: &mut Store, record: &StoredRecord, now: Timestamp) {
@@ -4120,6 +4130,7 @@ mod tests {
             retry_at,
         );
         assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(job_row_of(&store, job).failures, 0);
     }
 
     #[test]
