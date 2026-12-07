@@ -16,11 +16,12 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "signal", "sync", "macros"] }
 toml = "1.2.3"
-ureq = { version = "3.6.0", default-features = false, features = ["json"] }
+ureq = { version = "3.6.0", default-features = false, features = ["json", "rustls"] }
 argon2 = "0.6.0"
 rpassword = "7.5.5"
 toml_edit = "0.25.21"
 regex = "1.13.2"
+libc = "0.2.191"
 
 [profile.dev.package.argon2]
 opt-level = 3

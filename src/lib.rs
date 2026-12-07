@@ -7,6 +7,7 @@ pub mod extract;
 pub mod ids;
 pub mod model;
 pub mod owner;
+pub mod providers;
 pub mod repo;
 pub mod server;
 pub mod setup;
