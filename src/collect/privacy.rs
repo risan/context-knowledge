@@ -10,7 +10,8 @@ pub const MAX_TURN_BYTES: usize = 65_536;
 const PRIVATE_KEY_MARKER: &str = "[redacted private-key]";
 
 static SCAN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i:</?private>)|-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
+    // `( BLOCK)?` also takes armored PGP private keys.
+    Regex::new(r"(?i:</?private>)|-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
         .expect("the private-block pattern compiles")
 });
 
@@ -338,6 +339,55 @@ mod tests {
             redact_secrets(&format!("token {ck_token} done")),
             "token [redacted ck-token] done"
         );
+    }
+
+    #[test]
+    fn token_rows_are_redacted() {
+        let table = [
+            (
+                "use ghp_abcdefghijklmnopqrstuvwxyz0123456789 now",
+                "use [redacted github-token] now",
+            ),
+            (
+                "pat github_pat_11ABCDEFG0123456789_abcdefghij end",
+                "pat [redacted github-token] end",
+            ),
+            (
+                "slack xoxb-1234567890-abcdefghij end",
+                "slack [redacted slack-token] end",
+            ),
+            (
+                "maps AIzaSyA0123456789abcdefghijklmnopqrstuv end",
+                "maps [redacted google-api-key] end",
+            ),
+            (
+                "stripe sk_live_abcdefghijklmnop1234 end",
+                "stripe [redacted stripe-key] end",
+            ),
+            (
+                "jwt eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.abcdefghijkl end",
+                "jwt [redacted jwt] end",
+            ),
+        ];
+
+        for (input, expected) in table {
+            let once = redact_secrets(input);
+            assert_eq!(once, expected, "input {input:?}");
+            assert_eq!(redact_secrets(&once), once, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn pgp_private_key_block_is_redacted() {
+        let mut scan = fresh();
+
+        assert_eq!(
+            scan.strip(
+                "a -----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBGX\n-----END PGP PRIVATE KEY BLOCK----- b"
+            ),
+            "a [redacted private-key] b"
+        );
+        assert!(!scan.in_key);
     }
 
     #[test]
