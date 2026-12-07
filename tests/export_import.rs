@@ -80,7 +80,6 @@ fn edit_body(store: &mut Store, record: &StoredRecord, body: &str) -> StoredReco
     edit(store, record, state, Action::Edit, None)
 }
 
-#[allow(dead_code)]
 struct Seeded {
     deploy: String,
     kafka: String,
@@ -524,6 +523,31 @@ fn export_never_follows_a_symlinked_tree_root() {
             .file_type()
             .is_symlink()
     );
+}
+
+#[test]
+fn import_refuses_a_busy_directory() {
+    let source = TestServer::start();
+    {
+        let mut store = source.store();
+        create(&mut store, "Busy", "body", "global");
+    }
+    let dir = source.root().join("export");
+    export_dir(&source, &dir);
+    let target = TestServer::start();
+
+    let locked = File::open(&dir).unwrap();
+    locked.try_lock().unwrap();
+    let output = target.ck_db(&["import", dir.to_str().unwrap()]);
+    drop(locked);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("another ck export or import is using"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(target.store().counts().unwrap().total, 0);
 }
 
 #[test]
