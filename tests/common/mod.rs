@@ -531,6 +531,21 @@ fn echo_is_off(master: &dyn portable_pty::MasterPty) -> bool {
     termios.c_lflag & libc::ECHO == 0
 }
 
+// The pty child leads its own session and process group, so killing the group
+// also stops anything it started; then reap it.
+fn stop_tty_child(
+    child: &mut (dyn portable_pty::Child + Send + Sync),
+) -> Option<portable_pty::ExitStatus> {
+    match child.process_id() {
+        Some(pid) => kill_group(pid),
+        None => {
+            let _ = child.kill();
+        }
+    }
+
+    child.wait().ok()
+}
+
 pub fn run_tty(
     program: &str,
     args: &[&str],
@@ -581,24 +596,25 @@ pub fn run_tty(
         }
     });
 
+    let deadline = Instant::now() + Duration::from_secs(secs);
     let mut output = String::new();
     for answer in typed {
         let seen = output.matches("password: ").count();
-        let prompt_deadline = Instant::now() + Duration::from_secs(10);
+        let prompt_deadline = (Instant::now() + Duration::from_secs(10)).min(deadline);
         while output.matches("password: ").count() == seen {
-            assert!(
-                Instant::now() < prompt_deadline,
-                "no password prompt appeared; output so far: {output}"
-            );
+            if Instant::now() >= prompt_deadline {
+                stop_tty_child(child.as_mut());
+                panic!("no password prompt appeared; output so far: {output}");
+            }
             drain_output(&receiver, &mut output, Duration::from_millis(20));
         }
 
-        let echo_deadline = Instant::now() + Duration::from_secs(10);
+        let echo_deadline = (Instant::now() + Duration::from_secs(10)).min(deadline);
         while !echo_is_off(master.as_ref()) {
-            assert!(
-                Instant::now() < echo_deadline,
-                "the pty kept echoing; output so far: {output}"
-            );
+            if Instant::now() >= echo_deadline {
+                stop_tty_child(child.as_mut());
+                panic!("the pty kept echoing; output so far: {output}");
+            }
             drain_output(&receiver, &mut output, Duration::from_millis(10));
         }
 
@@ -607,7 +623,6 @@ pub fn run_tty(
         let _ = writer.flush();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(secs);
     let mut timed_out = false;
     let status = loop {
         if let Some(status) = child.try_wait().expect("cannot poll the tty child") {
@@ -615,14 +630,20 @@ pub fn run_tty(
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            break child.wait().ok();
+            break stop_tty_child(child.as_mut());
         }
         drain_output(&receiver, &mut output, Duration::from_millis(10));
     };
 
+    // The reader thread holds a clone of the master, so it may never see EOF while
+    // a descendant keeps the pty open; bound the drain instead of waiting for it.
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match receiver.recv_timeout(Duration::from_millis(100)) {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(chunk) => output.push_str(&String::from_utf8_lossy(&chunk)),
             Err(mpsc::RecvTimeoutError::Timeout) => break,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
