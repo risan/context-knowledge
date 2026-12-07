@@ -1009,7 +1009,7 @@ struct RawProvider {
     home: Option<String>,
 }
 
-fn valid_provider_name(name: &str) -> bool {
+pub(crate) fn valid_provider_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;

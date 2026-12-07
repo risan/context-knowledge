@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod provider;
 pub mod sessions;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -206,8 +207,21 @@ impl TestServer {
         TestServer::start_with_owner(false)
     }
 
+    pub fn start_with_config(server_toml: &str) -> TestServer {
+        TestServer::build(true, Some(server_toml))
+    }
+
     fn start_with_owner(with_owner: bool) -> TestServer {
+        TestServer::build(with_owner, None)
+    }
+
+    fn build(with_owner: bool, server_toml: Option<&str>) -> TestServer {
         let temp = tempfile::tempdir().expect("cannot create the test directory");
+        if let Some(text) = server_toml {
+            let path = temp.path().join("config").join("ck").join("server.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).expect("cannot create the config dir");
+            std::fs::write(&path, text).expect("cannot write the server config");
+        }
         let db = temp.path().join("ck.db");
         let token = raw_device_add(temp.path(), &db, TEST_DEVICE);
         if with_owner {
@@ -710,6 +724,20 @@ pub fn git_repo(parent: &Path, name: &str, remote: Option<&str>) -> PathBuf {
     }
 
     path
+}
+
+/// Polls every 100 ms until `check` passes, or panics with `what` on timeout.
+pub fn wait_until(secs: u64, what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if check() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for {what}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn free_port_url() -> String {

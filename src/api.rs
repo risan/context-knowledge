@@ -157,6 +157,8 @@ pub struct StatusResponse {
     pub records: RecordCounts,
     #[serde(default)]
     pub collection: CollectionStatus,
+    #[serde(default)]
+    pub jobs: JobsStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
