@@ -6,6 +6,8 @@ pub mod wordpiece;
 
 pub use index::VectorIndex;
 
+use std::sync::Arc;
+
 pub const MAX_EMBED_CHARS: usize = 20_000;
 pub const VECTOR_MIN_COSINE: f32 = 0.10;
 
@@ -83,6 +85,28 @@ pub fn record_text(title: &str, aliases: &str, body: &str) -> String {
 }
 
 #[cfg(test)]
+pub(crate) struct PanickingEmbedder;
+
+#[cfg(test)]
+impl Embedder for PanickingEmbedder {
+    fn model_id(&self) -> &str {
+        "panicking"
+    }
+
+    fn dims(&self) -> usize {
+        8
+    }
+
+    fn embed(&self, text: &str) -> Option<Embedding> {
+        if text.contains("boom") {
+            panic!("boom text");
+        }
+
+        Embedding::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -142,6 +166,65 @@ mod tests {
     }
 
     #[test]
+    fn query_reasons_per_state() {
+        let model = "static-similarity-mrl-multilingual-v1";
+        let cases = [
+            (
+                EngineState::Disabled,
+                "embeddings are turned off (embedding model \"none\")".to_string(),
+            ),
+            (
+                EngineState::Missing,
+                format!(
+                    "embedding model {model} is not installed; run ck model install on the server host"
+                ),
+            ),
+            (
+                EngineState::Loading,
+                format!("embedding model {model} is loading"),
+            ),
+            (
+                EngineState::Indexing,
+                "the embedding index is being built".to_string(),
+            ),
+            (
+                EngineState::Failed("bad file".to_string()),
+                "embedding model failed: bad file".to_string(),
+            ),
+            (EngineState::Ready, String::new()),
+        ];
+        for (state, expected) in cases {
+            let semantic = Semantic::new(model, state);
+
+            assert_eq!(semantic.reason(), expected);
+        }
+    }
+
+    #[test]
+    fn query_without_tokens_is_no_tokens() {
+        let semantic =
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[])));
+
+        assert_eq!(semantic.query("!!!"), QueryVector::NoTokens);
+    }
+
+    #[test]
+    fn panicking_embedder_fails_the_engine() {
+        let semantic = Semantic::with_embedder(Arc::new(PanickingEmbedder));
+
+        match semantic.query("boom text") {
+            QueryVector::NotReady(reason) => {
+                assert_eq!(
+                    reason,
+                    "embedding model failed: embedding panicked: boom text"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(semantic.state(), EngineState::Failed(_)));
+    }
+
+    #[test]
     fn record_text_joins_and_cuts() {
         assert_eq!(
             record_text("Title", "one\ntwo", "Body"),
@@ -154,4 +237,182 @@ mod tests {
         assert_eq!(cut.chars().count(), MAX_EMBED_CHARS);
         assert!(cut.starts_with('é'));
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineState {
+    Disabled,
+    Missing,
+    Loading,
+    Indexing,
+    Ready,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueryVector {
+    Vector(Embedding),
+    NoTokens,
+    NotReady(String),
+}
+
+pub struct Semantic {
+    model: String,
+    state: std::sync::Mutex<EngineState>,
+    engine: std::sync::RwLock<Option<Engine>>,
+}
+
+struct Engine {
+    embedder: Arc<dyn Embedder>,
+    index: VectorIndex,
+}
+
+impl std::fmt::Debug for Semantic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Semantic")
+            .field("model", &self.model)
+            .field("state", &self.state())
+            .finish()
+    }
+}
+
+impl Semantic {
+    pub fn new(model: &str, state: EngineState) -> Arc<Semantic> {
+        Arc::new(Semantic {
+            model: model.to_string(),
+            state: std::sync::Mutex::new(state),
+            engine: std::sync::RwLock::new(None),
+        })
+    }
+
+    pub fn with_embedder(embedder: Arc<dyn Embedder>) -> Arc<Semantic> {
+        let dims = embedder.dims();
+        let semantic = Semantic {
+            model: embedder.model_id().to_string(),
+            state: std::sync::Mutex::new(EngineState::Ready),
+            engine: std::sync::RwLock::new(Some(Engine {
+                embedder,
+                index: VectorIndex::new(dims),
+            })),
+        };
+
+        Arc::new(semantic)
+    }
+
+    pub fn install(&self, embedder: Arc<dyn Embedder>, index: VectorIndex) {
+        let mut engine = self
+            .engine
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *engine = Some(Engine { embedder, index });
+    }
+
+    pub fn set_state(&self, state: EngineState) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    pub fn state(&self) -> EngineState {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn embedder(&self) -> Option<Arc<dyn Embedder>> {
+        self.engine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|engine| Arc::clone(&engine.embedder))
+    }
+
+    pub fn indexed(&self) -> i64 {
+        self.engine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|engine| engine.index.len() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn query(&self, text: &str) -> QueryVector {
+        let state = self.state();
+        if state != EngineState::Ready {
+            return QueryVector::NotReady(self.reason());
+        }
+        let Some(embedder) = self.embedder() else {
+            return QueryVector::NotReady(self.reason());
+        };
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| embedder.embed(text)));
+        match result {
+            Ok(Some(embedding)) => QueryVector::Vector(embedding),
+            Ok(None) => QueryVector::NoTokens,
+            Err(payload) => {
+                let message = panic_message(payload.as_ref());
+                self.set_state(EngineState::Failed(format!(
+                    "embedding panicked: {message}"
+                )));
+
+                QueryVector::NotReady(self.reason())
+            }
+        }
+    }
+
+    pub fn nearest(
+        &self,
+        query: &Embedding,
+        k: usize,
+        accept: &dyn Fn(&str, crate::model::Status, Option<jiff::Timestamp>) -> bool,
+    ) -> Vec<(String, f32)> {
+        let engine = self
+            .engine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match engine.as_ref() {
+            Some(engine) => engine.index.nearest(query, k, VECTOR_MIN_COSINE, accept),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn apply(&self, changes: &[index::IndexChange]) {
+        if let Some(engine) = self
+            .engine
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            engine.index.apply(changes);
+        }
+    }
+
+    pub fn reason(&self) -> String {
+        match self.state() {
+            EngineState::Disabled => {
+                "embeddings are turned off (embedding model \"none\")".to_string()
+            }
+            EngineState::Missing => format!(
+                "embedding model {} is not installed; run ck model install on the server host",
+                self.model
+            ),
+            EngineState::Loading => format!("embedding model {} is loading", self.model),
+            EngineState::Indexing => "the embedding index is being built".to_string(),
+            EngineState::Failed(error) => format!("embedding model failed: {error}"),
+            EngineState::Ready => String::new(),
+        }
+    }
+}
+
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return text.to_string();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+
+    "unknown panic".to_string()
 }

@@ -7,13 +7,16 @@ pub mod schema;
 pub mod search;
 pub mod sessions;
 pub mod similar;
+pub mod vectors;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
+use crate::embedding::Semantic;
 use crate::model::{Change, RecordState};
 
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -21,6 +24,7 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    semantic: Option<Arc<Semantic>>,
 }
 
 #[derive(Debug)]
@@ -122,14 +126,28 @@ impl Store {
         let conn = open_file(path)?;
         run_migrations(&conn, schema::MIGRATIONS)?;
 
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            semantic: None,
+        })
     }
 
     pub fn open_in_memory() -> Result<Store, StoreError> {
         let conn = open_memory()?;
         run_migrations(&conn, schema::MIGRATIONS)?;
 
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            semantic: None,
+        })
+    }
+
+    pub fn set_semantic(&mut self, semantic: Arc<Semantic>) {
+        self.semantic = Some(semantic);
+    }
+
+    pub fn semantic(&self) -> Option<&Arc<Semantic>> {
+        self.semantic.as_ref()
     }
 }
 

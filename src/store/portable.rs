@@ -13,6 +13,8 @@ pub const RECORD_TABLES: &[&str] = &[
     "records_fts",
     "record_versions",
     "records",
+    "record_vectors",
+    "record_usage",
 ];
 
 pub struct ReadSnapshot<'a> {
@@ -131,6 +133,12 @@ impl Store {
                     .execute(&format!("DELETE FROM {table}"), [])
                     .map_err(StoreError::from)?;
             }
+            transaction
+                .execute(
+                    "UPDATE usage_state SET generation = generation + 1 WHERE id = 1",
+                    [],
+                )
+                .map_err(StoreError::from)?;
         }
 
         let mut counts = ImportCounts {
@@ -1126,11 +1134,15 @@ mod tests {
         let kept = [
             "collect_runs",
             "devices",
+            "embed_queue",
+            "job_failure_events",
             "jobs",
             "owner",
             "session_summaries",
             "session_turns",
             "sessions",
+            "usage_state",
+            "zero_result_queries",
         ];
 
         for table in &tables {
