@@ -61,23 +61,24 @@ pub fn candidates(
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
 
-    let keys = query_keys(query);
-    for key in &keys {
-        let mut statement = conn.prepare(&format!(
-            "SELECT r.id FROM records r
-             WHERE r.scope = ?1 AND {CANDIDATE_STATUS}
-               AND (r.title_norm = ?2
-                    OR EXISTS (SELECT 1 FROM record_aliases a
-                               WHERE a.record_id = r.id AND a.alias_norm = ?2))
-             ORDER BY r.updated_at DESC
-             LIMIT 64"
-        ))?;
-        let rows = statement.query_map(params![scope, key], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let id = row?;
-            if seen.insert(id.clone()) {
-                ids.push(id);
-            }
+    // One exact group, newest first across every key (C6), before the limit.
+    let keys = serde_json::to_string(&query_keys(query))
+        .map_err(|error| StoreError::Data(format!("cannot serialize candidate keys: {error}")))?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT r.id FROM records r
+         WHERE r.scope = ?1 AND {CANDIDATE_STATUS}
+           AND (r.title_norm IN (SELECT value FROM json_each(?2))
+                OR EXISTS (SELECT 1 FROM record_aliases a
+                           WHERE a.record_id = r.id
+                             AND a.alias_norm IN (SELECT value FROM json_each(?2))))
+         ORDER BY r.updated_at DESC, r.id
+         LIMIT 64"
+    ))?;
+    let rows = statement.query_map(params![scope, keys], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let id = row?;
+        if seen.insert(id.clone()) {
+            ids.push(id);
         }
     }
 
@@ -359,6 +360,29 @@ mod tests {
         alias_query.aliases = vec!["deploy policy".to_string()];
         let found = candidates(&store.conn, "global", &alias_query, 5).unwrap();
         assert_eq!(found[0].id, aliased.id);
+    }
+
+    #[test]
+    fn exact_group_is_ranked_newest_first_across_keys() {
+        let mut store = Store::open_in_memory().unwrap();
+        let base: jiff::Timestamp = "2026-11-01T00:00:00Z".parse().unwrap();
+        let create_at = |store: &mut Store, title: &str, minutes: i64| {
+            let now = base + jiff::SignedDuration::from_mins(minutes);
+            let state = RecordState::new_from_client(content(title, "body"), "dev", now);
+            crate::store::records::create_record_tx(&store.conn, state, &change(Action::Add), now)
+                .unwrap()
+        };
+        for minute in 0..5 {
+            create_at(&mut store, "aaa key", minute);
+        }
+        let newest = create_at(&mut store, "Zeta port", 60);
+        let mut exact = query("Zeta port", "nothing");
+        exact.aliases = vec!["aaa key".to_string()];
+
+        let found = candidates(&store.conn, "global", &exact, 5).unwrap();
+
+        assert_eq!(found.len(), 5);
+        assert_eq!(found[0].id, newest);
     }
 
     #[test]
