@@ -492,7 +492,10 @@ mod tests {
                 &alpha.id,
                 1,
                 RecordState {
-                    content: content("Alpha notes", "zephyrous changed", "global"),
+                    content: RecordContent {
+                        aliases: vec!["quokka window".to_string()],
+                        ..content("Alpha notes", "zephyrous changed", "global")
+                    },
                     ..alpha.state.clone()
                 },
                 &edit_change(Action::Edit, None),
@@ -538,10 +541,18 @@ mod tests {
         assert_eq!(target.counts().unwrap(), source.counts().unwrap());
 
         assert_eq!(search(&target, "zephyrous", false), vec![alpha.id.clone()]);
-        assert_eq!(
-            search(&target, "alpha alias", false),
-            vec![alpha.id.clone()]
-        );
+        let alias_hits = target
+            .search(&SearchParams {
+                query: "quokka window".to_string(),
+                repo: None,
+                all_repos: true,
+                history: false,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(alias_hits.len(), 1);
+        assert_eq!(alias_hits[0].id, alpha.id);
+        assert_eq!(alias_hits[0].match_kind, crate::api::MatchKind::Alias);
         assert!(search(&target, "archivedword", false).is_empty());
         assert_eq!(
             search(&target, "archivedword", true),
