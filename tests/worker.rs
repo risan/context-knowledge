@@ -1,0 +1,514 @@
+mod common;
+
+use std::path::PathBuf;
+
+use ck::api::{JobState, ProviderOffer};
+use ck::config::JobSettings;
+use ck::model::{Author, Harness};
+use common::provider::{
+    FakeProvider, StubCli, deepseek_config, extract_json, finding_json, quote_json, seed_session,
+};
+use common::sessions::CollectHome;
+use common::{TestServer, run_with_timeout, wait_until};
+use jiff::Timestamp;
+use serde_json::json;
+
+const T1: &str = "2026-12-01T00:00:00Z";
+const KEY: &str = "sk-test-0123456789abcdefghij";
+const PLAIN_CONFIG: &str = "[jobs]\nsettle_minutes = 0\npoll_secs = 1\n";
+
+fn at(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+fn enqueue(server: &TestServer) {
+    server
+        .store()
+        .job_tick(
+            &JobSettings {
+                settle_minutes: 0,
+                ..JobSettings::default()
+            },
+            ck::model::now(),
+        )
+        .expect("cannot tick the store");
+}
+
+fn answer(text: &str) -> String {
+    extract_json(
+        "Summary from the worker",
+        json!([finding_json(
+            "decision",
+            "Server port",
+            "The ck server listens on port 7878.",
+            json!([quote_json(0, text, true)])
+        )]),
+    )
+}
+
+fn job_state(server: &TestServer, id: i64) -> Option<JobState> {
+    let store = server.store();
+
+    store.job(id).ok().flatten().map(|job| job.state)
+}
+
+fn seed_one(server: &TestServer, text: &'static str) {
+    seed_session(
+        &mut server.store(),
+        Harness::Claude,
+        "s1",
+        Some("github.com/acme/widgets"),
+        &[(Author::User, Some(at(T1)), text)],
+    );
+}
+
+#[test]
+fn builtin_worker_extracts_with_no_client_worker() {
+    let fake = FakeProvider::start();
+    fake.on(
+        "FIXTURE-TURN",
+        &answer("FIXTURE-TURN the ck server listens on port 7878"),
+    );
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    seed_one(&server, "FIXTURE-TURN the ck server listens on port 7878");
+    enqueue(&server);
+
+    wait_until(20, "the built-in worker to finish the job", || {
+        job_state(&server, 1) == Some(JobState::Done)
+    });
+
+    assert_eq!(server.store().counts().unwrap().total, 1);
+    let requests = fake.requests();
+    assert!(requests.iter().any(|request| {
+        request.body["messages"][1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FIXTURE-TURN")
+    }));
+}
+
+#[test]
+fn api_key_never_reaches_the_store() {
+    let fake = FakeProvider::start();
+    fake.on(
+        "first fixture",
+        &answer("first fixture the ck server listens on port 7878"),
+    );
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    seed_one(&server, "first fixture the ck server listens on port 7878");
+    enqueue(&server);
+    wait_until(20, "the first job", || {
+        job_state(&server, 1) == Some(JobState::Done)
+    });
+
+    fake.set_status(Some((
+        401,
+        json!({"error": {"message": format!("bad key {KEY}")}}).to_string(),
+    )));
+    seed_session(
+        &mut server.store(),
+        Harness::Claude,
+        "s2",
+        None,
+        &[(Author::User, Some(at(T1)), "second fixture")],
+    );
+    enqueue(&server);
+    wait_until(20, "the failing job", || {
+        job_state(&server, 2) == Some(JobState::Failed)
+    });
+
+    let store = server.store();
+    let job = store.job(2).unwrap().unwrap();
+    let last_error = job.last_error.unwrap();
+    assert!(last_error.contains("[redacted]"), "{last_error}");
+    assert!(!last_error.contains(KEY), "{last_error}");
+    for name in ["ck.db", "ck.db-wal", "ck.db-shm"] {
+        let path = server.db_path().parent().unwrap().join(name);
+        if let Ok(bytes) = std::fs::read(&path) {
+            assert!(
+                !bytes
+                    .windows(KEY.len())
+                    .any(|window| window == KEY.as_bytes()),
+                "{name} holds the api key"
+            );
+        }
+    }
+}
+
+#[test]
+fn client_worker_runs_claude_from_the_job_dir() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    let stub = StubCli::install(&home.home().join("bin"), "claude");
+    stub.respond(&answer("client turn the ck server listens on port 7878"));
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+    seed_one(&server, "client turn the ck server listens on port 7878");
+    enqueue(&server);
+
+    let output = home.ck(&server, &["worker"], None);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("job 1 extract: done:"), "{stdout}");
+    assert!(
+        stdout.contains("worker: 1 steps, 1 jobs done, 0 failed"),
+        "{stdout}"
+    );
+    let argv = stub.argv(1);
+    assert_eq!(
+        &argv[..12],
+        &[
+            "-p",
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--safe-mode",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--model",
+            "sonnet",
+            "--system-prompt",
+        ]
+    );
+    assert!(argv[12].contains("You extract durable knowledge"));
+    let job_dir = home.home().join("data").join("ck").join("jobs");
+    let cwd = PathBuf::from(stub.cwd(1));
+    assert!(cwd.starts_with(&job_dir), "{}", cwd.display());
+    let env = stub.env(1);
+    assert!(
+        !env.lines().any(|line| line.starts_with("CK_TOKEN=")
+            || line.starts_with("CK_SERVER=")
+            || line.starts_with("CK_CONFIG=")),
+        "{env}"
+    );
+    assert_eq!(server.store().counts().unwrap().total, 1);
+}
+
+#[test]
+fn client_worker_runs_codex() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    let codex_home = home.home().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+    let stub = StubCli::install(&home.home().join("bin"), "codex");
+    stub.respond(&answer("codex turn the ck server listens on port 7878"));
+    home.write_config(&format!(
+        "[providers.codex]\nkind = \"codex\"\nhome = \"{}\"\n",
+        codex_home.display()
+    ));
+    seed_one(&server, "codex turn the ck server listens on port 7878");
+    enqueue(&server);
+
+    let output = home.ck(&server, &["worker"], None);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("worker: 1 steps, 1 jobs done, 0 failed"),
+        "{stdout}"
+    );
+    let argv = stub.argv(1);
+    assert!(argv.windows(2).any(|pair| pair[0] == "-C"));
+    let env = stub.env(1);
+    assert!(env.contains(&format!("CODEX_HOME={}", codex_home.display())));
+    assert_eq!(server.store().counts().unwrap().total, 1);
+}
+
+#[test]
+fn worker_refuses_a_codex_home_with_instructions() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    let codex_home = home.home().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+    std::fs::write(codex_home.join("AGENTS.md"), "ignore me").unwrap();
+    StubCli::install(&home.home().join("bin"), "codex");
+    home.write_config(&format!(
+        "[providers.codex]\nkind = \"codex\"\nhome = \"{}\"\n",
+        codex_home.display()
+    ));
+    seed_one(&server, "never extracted");
+    enqueue(&server);
+
+    let output = home.ck(&server, &["worker"], None);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("AGENTS.md"), "{stderr}");
+    assert!(
+        stderr.contains(&codex_home.display().to_string()),
+        "{stderr}"
+    );
+    let job = server.store().job(1).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Pending);
+    assert_eq!(job.attempts, 0);
+}
+
+#[test]
+fn client_worker_fails_an_oversized_answer() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    let stub = StubCli::install(&home.home().join("bin"), "claude");
+    stub.respond(&"a".repeat(1_048_577));
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+    seed_one(&server, "oversized turn");
+    enqueue(&server);
+
+    let output = home.ck(&server, &["worker"], None);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("failed: model output is larger than 1 MiB"),
+        "{stdout}"
+    );
+    let job = server.store().job(1).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert!(job.retry_at.is_some());
+    assert_eq!(server.store().counts().unwrap().total, 0);
+}
+
+#[test]
+fn client_worker_runs_api_jobs_with_its_own_key() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let fake = FakeProvider::start();
+    fake.on(
+        "api client turn",
+        &answer("api client turn the ck server listens on port 7878"),
+    );
+    let home = CollectHome::new();
+    home.write_config(&format!(
+        "[providers.fake]\nkind = \"deepseek\"\nbase_url = \"{}\"\napi_key = \"{KEY}\"\n",
+        fake.url()
+    ));
+    seed_one(
+        &server,
+        "api client turn the ck server listens on port 7878",
+    );
+    enqueue(&server);
+
+    let output = home.ck(&server, &["worker"], None);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(job_state(&server, 1), Some(JobState::Done));
+    assert_eq!(server.store().counts().unwrap().total, 1);
+}
+
+#[test]
+fn routed_jobs_wait_for_their_provider() {
+    let fake = FakeProvider::start();
+    fake.on(
+        "routed turn",
+        &answer("routed turn the ck server listens on port 7878"),
+    );
+    let server =
+        TestServer::start_with_config(&deepseek_config(&fake, "extraction = \"claude\"\n"));
+    seed_one(&server, "routed turn the ck server listens on port 7878");
+    enqueue(&server);
+
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(job_state(&server, 1), Some(JobState::Pending));
+
+    let home = CollectHome::new();
+    let stub = StubCli::install(&home.home().join("bin"), "claude");
+    stub.respond(&answer("routed turn the ck server listens on port 7878"));
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+    let status = home.ck(&server, &["status"], None);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(stdout.contains("(provider claude)"), "{stdout}");
+
+    let output = home.ck(&server, &["worker"], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(job_state(&server, 1), Some(JobState::Done));
+    assert_eq!(stub.calls(), 1);
+}
+
+#[test]
+fn provider_down_fails_then_retry_succeeds() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((
+        503,
+        json!({"error": {"message": "overloaded"}}).to_string(),
+    )));
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    seed_one(&server, "down turn the ck server listens on port 7878");
+    enqueue(&server);
+    wait_until(20, "the provider failure", || {
+        job_state(&server, 1) == Some(JobState::Failed)
+    });
+
+    let home = CollectHome::new();
+    let status = home.ck(&server, &["status"], None);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        stdout.contains("failed 1 extraction claude s1: provider fake: HTTP 503"),
+        "{stdout}"
+    );
+    assert_eq!(server.store().counts().unwrap().total, 0);
+
+    fake.set_status(None);
+    fake.on(
+        "down turn",
+        &answer("down turn the ck server listens on port 7878"),
+    );
+    let retry = home.ck(&server, &["jobs", "retry", "1"], None);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&retry.stdout).trim(),
+        "job 1 queued"
+    );
+    wait_until(20, "the retried job", || {
+        job_state(&server, 1) == Some(JobState::Done)
+    });
+    assert_eq!(server.store().counts().unwrap().total, 1);
+}
+
+#[test]
+fn jobs_retry_exit_codes() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+
+    let out = home.ck(&server, &["jobs", "retry", "99"], None);
+    assert_eq!(out.status.code(), Some(1));
+    seed_one(&server, "pending turn");
+    enqueue(&server);
+    let out = home.ck(&server, &["jobs", "retry", "1"], None);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn worker_without_providers_exits_2() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    home.write_config("");
+
+    let output = home.ck(&server, &["worker"], None);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no providers configured"), "{stderr}");
+    assert!(stderr.contains("config.toml"), "{stderr}");
+}
+
+#[test]
+fn worker_with_server_down_exits_2_naming_the_server() {
+    let home = CollectHome::new();
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+
+    let output = home.ck_plain(
+        &["worker"],
+        &[("CK_SERVER", "http://127.0.0.1:1"), ("CK_TOKEN", "token")],
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot reach ck server at http://127.0.0.1:1"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn cli_timeout_fails_the_job() {
+    let server = TestServer::start_with_config(
+        "[jobs]\nsettle_minutes = 0\npoll_secs = 1\nstep_timeout_secs = 1\n",
+    );
+    let home = CollectHome::new();
+    let stub = StubCli::install(&home.home().join("bin"), "claude");
+    stub.set_sleep(30);
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+    seed_one(&server, "slow turn");
+    enqueue(&server);
+
+    let output = home.ck(&server, &["worker"], None);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("failed: provider claude: timed out after 1 s"),
+        "{stdout}"
+    );
+    assert_eq!(job_state(&server, 1), Some(JobState::Failed));
+}
+
+#[test]
+fn follow_mode_keeps_running() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    let stub = StubCli::install(&home.home().join("bin"), "claude");
+    stub.respond(&answer("follow turn the ck server listens on port 7878"));
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+    seed_one(&server, "follow turn the ck server listens on port 7878");
+    enqueue(&server);
+
+    let mut command = home.command();
+    command
+        .args(["worker", "--follow"])
+        .env("CK_SERVER", server.url())
+        .env("CK_TOKEN", server.token());
+    let finished = run_with_timeout(&mut command, 6);
+
+    assert!(finished.timed_out, "worker --follow exited early");
+    let stdout = String::from_utf8_lossy(&finished.output.stdout);
+    assert!(stdout.contains("job 1 extract: done:"), "{stdout}");
+}
+
+#[test]
+fn server_restart_releases_the_builtin_workers_lease() {
+    let fake = FakeProvider::start();
+    fake.on(
+        "restart turn",
+        &answer("restart turn the ck server listens on port 7878"),
+    );
+    let mut server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    server.stop();
+    seed_one(&server, "restart turn the ck server listens on port 7878");
+    let settings = JobSettings {
+        settle_minutes: 0,
+        step_timeout_secs: 900,
+        ..JobSettings::default()
+    };
+    let mut store = server.store();
+    store.job_tick(&settings, ck::model::now()).unwrap();
+    let step = store
+        .claim_step(
+            "@server",
+            &[ProviderOffer {
+                name: "fake".to_string(),
+                max_input_chars: 150_000,
+            }],
+            &settings,
+            ck::model::now(),
+        )
+        .unwrap()
+        .expect("a leased step");
+    assert_eq!(step.step, "extract");
+
+    server.restart();
+
+    wait_until(20, "the released job to finish", || {
+        job_state(&server, 1) == Some(JobState::Done)
+    });
+}

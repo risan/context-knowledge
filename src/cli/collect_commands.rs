@@ -10,7 +10,7 @@ use crate::config::{self, LocalPaths, LocalPathsInput};
 use crate::model::{self, Harness};
 use crate::setup;
 
-fn local_paths() -> Result<LocalPaths, Failure> {
+pub(crate) fn local_paths() -> Result<LocalPaths, Failure> {
     let home = std::env::var("HOME").ok();
     let xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
     let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();

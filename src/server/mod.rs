@@ -249,6 +249,18 @@ async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
     let tick_settings = Arc::clone(&settings);
     let poll_secs = config.jobs.poll_secs.max(1);
     let poll = Duration::from_secs(poll_secs);
+    let mut worker_stop: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+    if !config.providers.is_empty() {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host = Arc::new(jobs::ServerHost {
+            store: Arc::clone(&state.store),
+            settings: Arc::clone(&settings),
+        });
+        let _worker =
+            jobs::spawn_builtin_worker(host, config.providers.clone(), poll, Arc::clone(&stop));
+        worker_stop = Some(stop);
+    }
+
     let _ticker = tokio::spawn(async move {
         loop {
             let settings = Arc::clone(&tick_settings);
@@ -283,6 +295,9 @@ async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
         _ = terminate_signal() => {},
     }
 
+    if let Some(stop) = &worker_stop {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     let _ = shutdown_tx.send(true);
     for task in tasks {
         match task.await {
