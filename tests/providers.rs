@@ -161,6 +161,21 @@ fn http_errors_are_reported_with_the_key_redacted() {
 }
 
 #[test]
+fn answer_echoing_the_key_is_an_error() {
+    let fake = FakeProvider::start();
+    fake.on(
+        "system text",
+        &format!("{{\"summary\": \"the key is {KEY}\"}}"),
+    );
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let error = run_step(&provider, &step(), None).unwrap_err();
+
+    assert!(error.contains("contains the provider's API key"), "{error}");
+    assert!(!error.contains(KEY), "{error}");
+}
+
+#[test]
 fn http_timeout_is_an_error() {
     let fake = FakeProvider::start();
     fake.on("system text", "late");
