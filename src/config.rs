@@ -100,6 +100,190 @@ pub fn client_config_path(
     Err("no home directory to find the client config; set CK_CONFIG".to_string())
 }
 
+pub struct LocalPathsInput<'a> {
+    pub home: Option<&'a str>,
+    pub xdg_config_home: Option<&'a str>,
+    pub xdg_data_home: Option<&'a str>,
+    pub xdg_state_home: Option<&'a str>,
+    pub ck_config: Option<&'a str>,
+    pub cwd: &'a Path,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPaths {
+    pub home: PathBuf,
+    pub config_home: PathBuf,
+    pub data_home: PathBuf,
+    pub state_home: PathBuf,
+    pub client_config: PathBuf,
+    pub state_dir: PathBuf,
+    pub job_dir: PathBuf,
+    pub claude_projects: PathBuf,
+    pub claude_instructions: PathBuf,
+    pub codex_sessions: PathBuf,
+    pub codex_instructions: PathBuf,
+    pub omp_sessions: PathBuf,
+    pub omp_instructions: PathBuf,
+    pub opencode_db: PathBuf,
+    pub opencode_instructions: PathBuf,
+    pub unit_dir: PathBuf,
+}
+
+fn absolute_dir(value: Option<&str>, name: &str) -> Result<Option<PathBuf>, String> {
+    match value {
+        Some(text) => {
+            if text.is_empty() || !Path::new(text).is_absolute() {
+                return Err(format!("{name} must be an absolute path (got {text:?})"));
+            }
+
+            Ok(Some(PathBuf::from(text)))
+        }
+        None => Ok(None),
+    }
+}
+
+impl LocalPaths {
+    pub fn resolve(input: LocalPathsInput<'_>) -> Result<LocalPaths, String> {
+        let home = input
+            .home
+            .ok_or_else(|| "no home directory; set HOME".to_string())?;
+        if home.is_empty() || !Path::new(home).is_absolute() {
+            return Err(format!("HOME must be an absolute path (got {home:?})"));
+        }
+        let home = PathBuf::from(home);
+
+        let config_home = absolute_dir(input.xdg_config_home, "XDG_CONFIG_HOME")?
+            .unwrap_or_else(|| home.join(".config"));
+        let data_home = absolute_dir(input.xdg_data_home, "XDG_DATA_HOME")?
+            .unwrap_or_else(|| home.join(".local").join("share"));
+        let state_home = absolute_dir(input.xdg_state_home, "XDG_STATE_HOME")?
+            .unwrap_or_else(|| home.join(".local").join("state"));
+
+        let client_config = match input.ck_config {
+            Some(text) => {
+                let path = PathBuf::from(text);
+                if path.is_absolute() {
+                    path
+                } else {
+                    input.cwd.join(path)
+                }
+            }
+            None => config_home.join("ck").join("config.toml"),
+        };
+
+        Ok(LocalPaths {
+            client_config,
+            state_dir: state_home.join("ck"),
+            job_dir: data_home.join("ck").join("jobs"),
+            claude_projects: home.join(".claude").join("projects"),
+            claude_instructions: home.join(".claude").join("CLAUDE.md"),
+            codex_sessions: home.join(".codex").join("sessions"),
+            codex_instructions: home.join(".codex").join("AGENTS.md"),
+            omp_sessions: home.join(".omp").join("agent").join("sessions"),
+            omp_instructions: home.join(".omp").join("agent").join("AGENTS.md"),
+            opencode_db: data_home.join("opencode").join("opencode.db"),
+            opencode_instructions: config_home.join("opencode").join("AGENTS.md"),
+            unit_dir: config_home.join("systemd").join("user"),
+            home,
+            config_home,
+            data_home,
+            state_home,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectConfig {
+    pub include: Vec<PathBuf>,
+    pub exclude_paths: Vec<PathBuf>,
+    pub exclude_repos: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct CollectFileConfig {
+    #[serde(default)]
+    collect: Option<CollectSection>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectSection {
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+pub fn load_collect_config(path: &Path, home: &Path) -> Result<CollectConfig, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CollectConfig::default());
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot read client config {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let file = toml::from_str::<CollectFileConfig>(&text)
+        .map_err(|error| format!("invalid collect config {}: {error}", path.display()))?;
+    let section = file.collect.unwrap_or_default();
+
+    let mut config = CollectConfig::default();
+    for entry in section.include {
+        config.include.push(expand_entry(&entry, home, path)?);
+    }
+    for entry in section.exclude {
+        if entry == "~" || entry.starts_with("~/") || entry.starts_with('/') {
+            config.exclude_paths.push(expand_entry(&entry, home, path)?);
+        } else {
+            let identity = crate::repo::canonical_identity(&entry).ok_or_else(|| {
+                format!(
+                    "collect exclude entry {entry:?} in {} is not a path or repo identity",
+                    path.display()
+                )
+            })?;
+            config.exclude_repos.push(identity);
+        }
+    }
+
+    Ok(config)
+}
+
+fn expand_entry(entry: &str, home: &Path, config: &Path) -> Result<PathBuf, String> {
+    let expanded = if entry == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = entry.strip_prefix("~/") {
+        home.join(rest)
+    } else if entry.starts_with('/') {
+        PathBuf::from(entry)
+    } else {
+        return Err(format!(
+            "collect entry {entry:?} in {} must be an absolute path",
+            config.display()
+        ));
+    };
+
+    let mut text = expanded.to_string_lossy().to_string();
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    let path = PathBuf::from(&text);
+    if text
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(format!(
+            "collect entry {entry:?} in {} must not contain '.' or '..' components",
+            config.display()
+        ));
+    }
+
+    Ok(path)
+}
+
 #[derive(Default, Deserialize)]
 struct FileConfig {
     #[serde(default)]
@@ -384,6 +568,236 @@ mod tests {
             default_db_path(None, Some("/home")).unwrap(),
             PathBuf::from("/home/.local/share/ck/ck.db")
         );
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    fn input<'a>(
+        home: Option<&'a str>,
+        config: Option<&'a str>,
+        data: Option<&'a str>,
+        state: Option<&'a str>,
+        ck_config: Option<&'a str>,
+        cwd: &'a Path,
+    ) -> LocalPathsInput<'a> {
+        LocalPathsInput {
+            home,
+            xdg_config_home: config,
+            xdg_data_home: data,
+            xdg_state_home: state,
+            ck_config,
+            cwd,
+        }
+    }
+
+    #[test]
+    fn local_paths_follow_xdg_then_home() {
+        let cwd = Path::new("/w");
+
+        let paths = LocalPaths::resolve(input(
+            Some("/home/u"),
+            Some("/x/config"),
+            Some("/x/data"),
+            Some("/x/state"),
+            None,
+            cwd,
+        ))
+        .unwrap();
+        assert_eq!(paths.home, PathBuf::from("/home/u"));
+        assert_eq!(paths.config_home, PathBuf::from("/x/config"));
+        assert_eq!(paths.data_home, PathBuf::from("/x/data"));
+        assert_eq!(paths.state_home, PathBuf::from("/x/state"));
+        assert_eq!(
+            paths.client_config,
+            PathBuf::from("/x/config/ck/config.toml")
+        );
+        assert_eq!(paths.state_dir, PathBuf::from("/x/state/ck"));
+        assert_eq!(paths.job_dir, PathBuf::from("/x/data/ck/jobs"));
+        assert_eq!(
+            paths.claude_projects,
+            PathBuf::from("/home/u/.claude/projects")
+        );
+        assert_eq!(
+            paths.claude_instructions,
+            PathBuf::from("/home/u/.claude/CLAUDE.md")
+        );
+        assert_eq!(
+            paths.codex_sessions,
+            PathBuf::from("/home/u/.codex/sessions")
+        );
+        assert_eq!(
+            paths.codex_instructions,
+            PathBuf::from("/home/u/.codex/AGENTS.md")
+        );
+        assert_eq!(
+            paths.omp_sessions,
+            PathBuf::from("/home/u/.omp/agent/sessions")
+        );
+        assert_eq!(
+            paths.omp_instructions,
+            PathBuf::from("/home/u/.omp/agent/AGENTS.md")
+        );
+        assert_eq!(
+            paths.opencode_db,
+            PathBuf::from("/x/data/opencode/opencode.db")
+        );
+        assert_eq!(
+            paths.opencode_instructions,
+            PathBuf::from("/x/config/opencode/AGENTS.md")
+        );
+        assert_eq!(paths.unit_dir, PathBuf::from("/x/config/systemd/user"));
+
+        let paths =
+            LocalPaths::resolve(input(Some("/home/u"), None, None, None, None, cwd)).unwrap();
+        assert_eq!(
+            paths.client_config,
+            PathBuf::from("/home/u/.config/ck/config.toml")
+        );
+        assert_eq!(paths.config_home, PathBuf::from("/home/u/.config"));
+        assert_eq!(paths.data_home, PathBuf::from("/home/u/.local/share"));
+        assert_eq!(paths.state_home, PathBuf::from("/home/u/.local/state"));
+        assert_eq!(paths.state_dir, PathBuf::from("/home/u/.local/state/ck"));
+        assert_eq!(paths.job_dir, PathBuf::from("/home/u/.local/share/ck/jobs"));
+        assert_eq!(
+            paths.opencode_db,
+            PathBuf::from("/home/u/.local/share/opencode/opencode.db")
+        );
+        assert_eq!(
+            paths.opencode_instructions,
+            PathBuf::from("/home/u/.config/opencode/AGENTS.md")
+        );
+        assert_eq!(
+            paths.unit_dir,
+            PathBuf::from("/home/u/.config/systemd/user")
+        );
+    }
+
+    #[test]
+    fn local_paths_need_home() {
+        let error =
+            LocalPaths::resolve(input(None, None, None, None, None, Path::new("/w"))).unwrap_err();
+
+        assert!(error.contains("HOME"), "{error}");
+    }
+
+    #[test]
+    fn local_paths_make_ck_config_absolute() {
+        let paths = LocalPaths::resolve(input(
+            Some("/home/u"),
+            None,
+            None,
+            None,
+            Some("custom/ck.toml"),
+            Path::new("/w"),
+        ))
+        .unwrap();
+
+        assert_eq!(paths.client_config, PathBuf::from("/w/custom/ck.toml"));
+    }
+
+    #[test]
+    fn local_paths_refuse_relative_xdg_or_home() {
+        let error =
+            LocalPaths::resolve(input(Some("home"), None, None, None, None, Path::new("/w")))
+                .unwrap_err();
+        assert!(error.contains("HOME"), "{error}");
+
+        let cases = [
+            (Some("rel"), None, None, "XDG_CONFIG_HOME"),
+            (None, Some("rel"), None, "XDG_DATA_HOME"),
+            (None, None, Some("rel"), "XDG_STATE_HOME"),
+        ];
+        for (config, data, state, name) in cases {
+            let error = LocalPaths::resolve(input(
+                Some("/home/u"),
+                config,
+                data,
+                state,
+                None,
+                Path::new("/w"),
+            ))
+            .unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn collect_config_parses_include_and_exclude() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let path = temp.path().join("config.toml");
+        write(
+            &path,
+            "server = \"http://x\"\n[collect]\ninclude = [\"~/code\"]\n\
+             exclude = [\"~/scratch\", \"github.com/Acme/Secret.git\", \"/srv/x/\"]\n\
+             [other]\nkey = 1\n",
+        );
+
+        let config = load_collect_config(&path, &home).unwrap();
+
+        assert_eq!(config.include, vec![home.join("code")]);
+        assert_eq!(
+            config.exclude_paths,
+            vec![home.join("scratch"), PathBuf::from("/srv/x")]
+        );
+        assert_eq!(config.exclude_repos, vec!["github.com/acme/secret"]);
+    }
+
+    #[test]
+    fn collect_config_defaults_when_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+
+        let config = load_collect_config(&temp.path().join("missing.toml"), &home).unwrap();
+        assert!(config.include.is_empty());
+        assert!(config.exclude_paths.is_empty());
+        assert!(config.exclude_repos.is_empty());
+
+        let path = temp.path().join("config.toml");
+        write(&path, "server = \"http://x\"\n");
+        let config = load_collect_config(&path, &home).unwrap();
+        assert!(config.include.is_empty());
+    }
+
+    #[test]
+    fn collect_config_rejects_bad_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+
+        let cases = [
+            ("include = [\"relative/path\"]\n", "relative/path"),
+            ("include = [\"~/code/../secret\"]\n", "~/code/../secret"),
+            ("include = [\"/srv/./x\"]\n", "/srv/./x"),
+            (
+                "include = [\"github.com/acme/widgets\"]\n",
+                "github.com/acme/widgets",
+            ),
+            ("exclude = [\"https://x/y\"]\n", "https://x/y"),
+            ("exlude = []\n", "exlude"),
+        ];
+
+        for (index, (line, expected)) in cases.into_iter().enumerate() {
+            let path = temp.path().join(format!("bad-{index}.toml"));
+            write(&path, &format!("[collect]\n{line}"));
+
+            let error = load_collect_config(&path, &home).unwrap_err();
+
+            assert!(error.contains(expected), "{line}: {error}");
+            assert!(
+                error.contains(&path.display().to_string()),
+                "{line}: {error}"
+            );
+        }
     }
 }
 

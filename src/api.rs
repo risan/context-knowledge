@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{RecordContent, Source, Status};
+use crate::model::{Harness, RecordContent, Source, Status, Turn};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatedBy {
@@ -155,6 +155,8 @@ pub struct StatusResponse {
     pub server_version: String,
     pub device: String,
     pub records: RecordCounts,
+    #[serde(default)]
+    pub collection: CollectionStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -181,4 +183,129 @@ pub struct SearchResponse {
 pub struct RelatedResponse {
     pub id: String,
     pub related: Vec<RelatedItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadResponse {
+    pub turn_count: i64,
+    pub accepted: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub harness: Harness,
+    pub session: String,
+    pub parent: Option<String>,
+    pub device: String,
+    pub cwd: String,
+    pub repo: Option<String>,
+    pub started_at: Timestamp,
+    pub turn_count: i64,
+    pub extracted_turns: i64,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunResult {
+    Ok,
+    Partial,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessRunReport {
+    pub harness: Harness,
+    pub installed: bool,
+    pub sessions: i64,
+    pub turns: i64,
+    pub malformed: i64,
+    pub unknown_format: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkipCounts {
+    pub own_job: i64,
+    pub excluded: i64,
+    pub outside_include: i64,
+    pub before_setup: i64,
+    pub unresolved_parent: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownFormatSession {
+    pub harness: Harness,
+    pub session: String,
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectRunReport {
+    pub started_at: Timestamp,
+    pub finished_at: Timestamp,
+    pub history: bool,
+    pub result: RunResult,
+    pub harnesses: Vec<HarnessRunReport>,
+    pub skipped: SkipCounts,
+    pub unknown_format_sessions: Vec<UnknownFormatSession>,
+    pub errors: Vec<String>,
+    pub next_run_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectRunView {
+    pub device: String,
+    pub received_at: Timestamp,
+    #[serde(flatten)]
+    pub report: CollectRunReport,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCounts {
+    pub total: i64,
+    pub claude: i64,
+    pub codex: i64,
+    pub omp: i64,
+    pub opencode: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionStatus {
+    pub sessions: SessionCounts,
+    pub runs: Vec<CollectRunView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUpload {
+    pub harness: Harness,
+    pub session: String,
+    pub parent: Option<String>,
+    pub cwd: String,
+    pub repo: Option<String>,
+    pub started_at: Timestamp,
+    pub first_turn: i64,
+    pub turns: Vec<Turn>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListQuery {
+    #[serde(default)]
+    pub pending: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionSummary>,
+}
+
+impl RunResult {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RunResult::Ok => "ok",
+            RunResult::Partial => "partial",
+            RunResult::Failed => "failed",
+        }
+    }
 }

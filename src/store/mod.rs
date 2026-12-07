@@ -3,6 +3,7 @@ pub mod owner;
 pub mod records;
 pub mod schema;
 pub mod search;
+pub mod sessions;
 
 use std::path::Path;
 use std::time::Duration;
@@ -113,65 +114,72 @@ fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                StoreError::Data(format!(
-                    "cannot create database directory {}: {error}",
-                    parent.display()
-                ))
-            })?;
-        }
+        let conn = open_file(path)?;
+        run_migrations(&conn, schema::MIGRATIONS)?;
 
-        let conn = Connection::open(path)?;
-
-        Self::setup(conn, true)
+        Ok(Store { conn })
     }
 
     pub fn open_in_memory() -> Result<Store, StoreError> {
-        let conn = Connection::open_in_memory()?;
+        let conn = open_memory()?;
+        run_migrations(&conn, schema::MIGRATIONS)?;
 
-        Self::setup(conn, false)
-    }
-
-    fn setup(mut conn: Connection, wal: bool) -> Result<Store, StoreError> {
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        if wal {
-            enable_wal(&conn)?;
-        }
-        conn.pragma_update(None, "foreign_keys", true)?;
-        conn.set_transaction_behavior(TransactionBehavior::Immediate);
-
-        let store = Store { conn };
-        store.migrate()?;
-
-        Ok(store)
-    }
-
-    fn migrate(&self) -> Result<(), StoreError> {
-        loop {
-            let transaction = self.conn.unchecked_transaction()?;
-            let version: i64 =
-                transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            let available = MIGRATIONS_LEN as i64;
-
-            if version > available {
-                return Err(StoreError::Invalid(format!(
-                    "database schema {version} is newer than this ck ({available})"
-                )));
-            }
-            if version == available {
-                transaction.commit()?;
-                return Ok(());
-            }
-
-            transaction.execute_batch(schema::MIGRATIONS[version as usize])?;
-            transaction.pragma_update(None, "user_version", version + 1)?;
-            transaction.commit()?;
-        }
+        Ok(Store { conn })
     }
 }
 
-const MIGRATIONS_LEN: usize = schema::MIGRATIONS.len();
+pub(crate) fn open_file(path: &Path) -> Result<Connection, StoreError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            StoreError::Data(format!(
+                "cannot create database directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let conn = Connection::open(path)?;
+    configure(conn, true)
+}
+
+pub(crate) fn open_memory() -> Result<Connection, StoreError> {
+    let conn = Connection::open_in_memory()?;
+    configure(conn, false)
+}
+
+fn configure(mut conn: Connection, wal: bool) -> Result<Connection, StoreError> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    if wal {
+        enable_wal(&conn)?;
+    }
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
+
+    Ok(conn)
+}
+
+pub(crate) fn run_migrations(conn: &Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    loop {
+        let transaction = conn.unchecked_transaction()?;
+        let version: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let available = migrations.len() as i64;
+
+        if version > available {
+            return Err(StoreError::Invalid(format!(
+                "database schema {version} is newer than this ck ({available})"
+            )));
+        }
+        if version == available {
+            transaction.commit()?;
+            return Ok(());
+        }
+
+        transaction.execute_batch(migrations[version as usize])?;
+        transaction.pragma_update(None, "user_version", version + 1)?;
+        transaction.commit()?;
+    }
+}

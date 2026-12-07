@@ -19,6 +19,8 @@ toml = "1.2.3"
 ureq = { version = "3.6.0", default-features = false, features = ["json"] }
 argon2 = "0.6.0"
 rpassword = "7.5.5"
+toml_edit = "0.25.21"
+regex = "1.13.2"
 
 [profile.dev.package.argon2]
 opt-level = 3

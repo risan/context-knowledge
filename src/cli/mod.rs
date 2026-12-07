@@ -1,3 +1,4 @@
+pub mod collect_commands;
 pub mod edit;
 pub mod output;
 pub mod password;
@@ -99,6 +100,16 @@ pub enum Command {
     },
     Edit {
         id: String,
+    },
+    Collect {
+        #[arg(long)]
+        history: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    Setup {
+        #[arg(long)]
+        server: Option<String>,
     },
 }
 
@@ -221,7 +232,11 @@ pub fn run() -> ExitCode {
                 server_commands::owner_set_password(config, db)
             }
         },
-        Command::Status { json } => with_client(|client| read_commands::status(client, json)),
+        Command::Status { json } => {
+            let local_run = collect_commands::local_run();
+
+            with_client(|client| read_commands::status(client, json, local_run))
+        }
         Command::Search {
             query,
             limit,
@@ -269,6 +284,8 @@ pub fn run() -> ExitCode {
             target,
         } => with_client(|client| write_commands::link(client, &id, &link_type, &target)),
         Command::Edit { id } => with_client(|client| edit::edit(client, &id)),
+        Command::Collect { history, dry_run } => collect_commands::collect(history, dry_run),
+        Command::Setup { server } => collect_commands::setup(server),
     };
 
     match result {

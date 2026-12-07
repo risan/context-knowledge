@@ -628,6 +628,24 @@ fn status_text_and_json() {
 }
 
 #[test]
+fn status_shows_collection_section() {
+    let server = TestServer::start();
+
+    let output = server.ck(server.root(), &["status"]);
+    let text = stdout_of(&output);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert!(
+        text.contains("sessions: 0 total; claude 0, codex 0, omp 0, opencode 0"),
+        "{text}"
+    );
+    assert!(text.contains("collect: no runs yet"), "{text}");
+
+    let output = server.ck(server.root(), &["status", "--json"]);
+    let body = parsed(&output.stdout);
+    assert_eq!(body["collection"]["sessions"]["total"], 0);
+}
+
+#[test]
 fn bad_token_exits_2() {
     let server = TestServer::start();
 
