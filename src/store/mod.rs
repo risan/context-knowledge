@@ -1,5 +1,6 @@
 pub mod records;
 pub mod schema;
+pub mod search;
 
 use std::path::Path;
 use std::time::Duration;

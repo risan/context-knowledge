@@ -82,3 +82,27 @@ pub struct RecordCounts {
     pub conflict: i64,
     pub archived: i64,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchKind {
+    Id,
+    Title,
+    Alias,
+    Keyword,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub version: i64,
+    pub status: Status,
+    pub scope: String,
+    pub kind: String,
+    pub title: String,
+    pub snippet: String,
+    #[serde(rename = "match")]
+    pub match_kind: MatchKind,
+    pub valid_from: Option<Timestamp>,
+    pub valid_until: Option<Timestamp>,
+}

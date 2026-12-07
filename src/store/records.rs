@@ -42,7 +42,10 @@ fn parse_time(text: &str, field: &str) -> Result<Timestamp, StoreError> {
         .map_err(|_| StoreError::Data(format!("invalid {field} timestamp {text:?}")))
 }
 
-fn parse_optional_time(text: Option<String>, field: &str) -> Result<Option<Timestamp>, StoreError> {
+pub(super) fn parse_optional_time(
+    text: Option<String>,
+    field: &str,
+) -> Result<Option<Timestamp>, StoreError> {
     text.map(|value| parse_time(&value, field)).transpose()
 }
 
