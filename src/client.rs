@@ -80,6 +80,20 @@ impl Client {
         self.read_json(self.get("/api/v1/search", &params)?)
     }
 
+    /// `ck get`: counts the retrieval in the usage signals.
+    pub fn retrieve_record(
+        &self,
+        id: &str,
+        version: Option<i64>,
+    ) -> Result<RecordView, ClientError> {
+        let mut params = vec![("usage", "true".to_string())];
+        if let Some(version) = version {
+            params.push(("version", version.to_string()));
+        }
+
+        self.read_json(self.get(&format!("/api/v1/records/{id}"), &params)?)
+    }
+
     pub fn get_record(&self, id: &str, version: Option<i64>) -> Result<RecordView, ClientError> {
         let params = match version {
             Some(version) => vec![("version", version.to_string())],

@@ -42,6 +42,7 @@ pub fn status(
             "collection": collection,
             "jobs": status.jobs,
             "embedding": status.embedding,
+            "usage": status.usage,
             "process": status.process,
         });
         println!("{}", serde_json::to_string(&body).expect("a JSON body"));
@@ -60,6 +61,9 @@ pub fn status(
     print!("{}", output::jobs_text(&status.jobs));
     if let Some(embedding) = &status.embedding {
         println!("{}", output::embedding_text(embedding));
+    }
+    if let Some(usage) = &status.usage {
+        print!("{}", output::usage_text(usage));
     }
     if let Some(process) = &status.process {
         println!("{}", output::process_text(process));
@@ -132,7 +136,7 @@ pub fn get(client: &Client, id: &str, version: Option<i64>, json: bool) -> Resul
     }
 
     let view = client
-        .get_record(id, version)
+        .retrieve_record(id, version)
         .map_err(|error| client_failure(error, client.base_url()))?;
 
     if json {

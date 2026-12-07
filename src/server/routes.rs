@@ -23,6 +23,7 @@ pub async fn status(
     State(state): State<AppState>,
     Extension(device): Extension<Device>,
 ) -> Result<Json<StatusResponse>, ApiError> {
+    let _ = crate::server::usage::flush(&state).await;
     let settings = std::sync::Arc::clone(&state.jobs);
     let (records, jobs) = run_store(&state, move |store| {
         let records = store.counts()?;
@@ -35,6 +36,7 @@ pub async fn status(
     let runs = run_store(&state, move |store| store.collect_runs()).await?;
     let pending = run_store(&state, move |store| store.embedding_pending()).await?;
     let embedding = state.semantic.status(pending);
+    let usage = run_store(&state, move |store| store.usage_status(5)).await?;
     let process = crate::server::memory::process_memory();
 
     Ok(Json(StatusResponse {
@@ -44,6 +46,7 @@ pub async fn status(
         collection: crate::api::CollectionStatus { sessions, runs },
         jobs,
         embedding: Some(embedding),
+        usage: Some(usage),
         process,
     }))
 }
@@ -222,9 +225,30 @@ pub async fn search_response(
 
 pub async fn search(
     State(state): State<AppState>,
+    Extension(device): Extension<Device>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<SearchResponse>, ApiError> {
-    Ok(Json(search_response(&state, query).await?))
+    let generation = run_store(&state, move |store| store.usage_generation()).await?;
+    let response = search_response(&state, query).await?;
+    let now = model::now();
+    state.usage.count(
+        response.results.iter().map(|hit| hit.id.as_str()),
+        crate::server::usage::UseKind::Search,
+        now,
+        generation,
+    );
+    if response.results.is_empty() {
+        state.usage.zero_result(crate::store::usage::ZeroResult {
+            query: response.query.clone(),
+            repo: response.repo.clone(),
+            all_repos: response.all_repos,
+            history: response.history,
+            device: device.name,
+            at: now,
+        });
+    }
+
+    Ok(Json(response))
 }
 
 pub async fn add(
@@ -349,6 +373,8 @@ pub async fn link(
 #[derive(Deserialize)]
 pub struct VersionQuery {
     version: Option<i64>,
+    #[serde(default)]
+    usage: bool,
 }
 
 pub async fn get_record(
@@ -357,8 +383,21 @@ pub async fn get_record(
     Query(query): Query<VersionQuery>,
 ) -> Result<Json<RecordView>, ApiError> {
     let version = query.version;
+    let generation = if query.usage {
+        Some(run_store(&state, move |store| store.usage_generation()).await?)
+    } else {
+        None
+    };
     let wanted = id.clone();
     let view = run_store(&state, move |store| store.record_view(&wanted, version)).await?;
+    if let (Some(generation), Some(_)) = (generation, &view) {
+        state.usage.count(
+            std::iter::once(id.as_str()),
+            crate::server::usage::UseKind::Get,
+            model::now(),
+            generation,
+        );
+    }
     let Some(view) = view else {
         let message = match version {
             Some(version) => format!("record {id} has no version {version}"),
@@ -375,11 +414,18 @@ pub async fn related(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<RelatedResponse>, ApiError> {
+    let generation = run_store(&state, move |store| store.usage_generation()).await?;
     let wanted = id.clone();
     let items = run_store(&state, move |store| store.related(&wanted)).await?;
     let Some(related) = items else {
         return Err(ApiError::not_found(format!("no record {id}")));
     };
+    state.usage.count(
+        related.iter().map(|item| item.id.as_str()),
+        crate::server::usage::UseKind::Related,
+        model::now(),
+        generation,
+    );
 
     Ok(Json(RelatedResponse { id, related }))
 }

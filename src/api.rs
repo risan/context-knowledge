@@ -163,7 +163,39 @@ pub struct StatusResponse {
     #[serde(default)]
     pub embedding: Option<EmbeddingStatus>,
     #[serde(default)]
+    pub usage: Option<UsageStatus>,
+    #[serde(default)]
     pub process: Option<ProcessStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageItem {
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    pub scope: String,
+    pub search_hits: i64,
+    pub gets: i64,
+    pub related_hits: i64,
+    pub last_used_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ZeroResultQuery {
+    pub query: String,
+    pub repo: Option<String>,
+    pub all_repos: bool,
+    pub history: bool,
+    pub device: String,
+    pub at: Timestamp,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageStatus {
+    pub most_used: Vec<UsageItem>,
+    pub unused: Vec<UsageItem>,
+    pub zero_result_queries: Vec<ZeroResultQuery>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

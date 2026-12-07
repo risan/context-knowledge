@@ -256,6 +256,43 @@ impl TestServer {
         self.running = false;
     }
 
+    /// Stops the server with SIGTERM so it flushes pending usage counts.
+    pub fn terminate(&mut self) {
+        if !self.running {
+            return;
+        }
+        let Ok(pid) = libc::pid_t::try_from(self.child.id()) else {
+            self.stop();
+
+            return;
+        };
+        if pid <= 1 {
+            self.stop();
+
+            return;
+        }
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    self.running = false;
+
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.stop();
+    }
+
     pub fn restart(&mut self) {
         self.stop();
         let (child, url, port) = spawn_server(self.temp.path(), &self.db);

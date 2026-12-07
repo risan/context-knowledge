@@ -72,6 +72,15 @@ A refused HTTP request answers with:
   `indexing`, `ready` or `failed`), `error` (the failure, or `null`), `dims`
   (or `null` before an embedder is installed), `indexed` (records in the vector
   index) and `pending` (records waiting to be embedded).
+- `usage` — the retrieval signals: `most_used`, `unused` and
+  `zero_result_queries`.
+  - `most_used` — records returned by searches, gets and related lookups, most
+    used first. Each has `id`, `title`, `status`, `scope`, `search_hits`,
+    `gets`, `related_hits`, `last_used_at` and `created_at`.
+  - `unused` — current records, never used before used ones; `last_used_at` is
+    `null` for a record that was never returned.
+  - `zero_result_queries` — the newest searches that returned nothing: `query`,
+    `repo`, `all_repos`, `history`, `device` and `at`.
 - `process` — the server process's memory: `rss_bytes` resident and
   `peak_rss_bytes` since it started, or `null` when `/proc` is unavailable.
 

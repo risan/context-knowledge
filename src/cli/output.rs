@@ -3,7 +3,7 @@ use jiff::tz::TimeZone;
 
 use crate::api::{
     CollectionStatus, Direction, EmbeddingStatus, JobsStatus, ProcessStatus, RecordView,
-    RelatedItem, SearchHit, StatusResponse,
+    RelatedItem, SearchHit, StatusResponse, UsageStatus,
 };
 use crate::model::{Author, Source, Status};
 
@@ -294,6 +294,63 @@ pub fn embedding_text(status: &EmbeddingStatus) -> String {
             }
         }
         _ => {}
+    }
+
+    text
+}
+
+pub fn usage_text(status: &UsageStatus) -> String {
+    let mut text = String::new();
+    if status.most_used.is_empty() {
+        text.push_str("most used: none yet\n");
+    } else {
+        text.push_str("most used:\n");
+        for item in &status.most_used {
+            let last = item
+                .last_used_at
+                .map(|at| at.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            text.push_str(&format!(
+                "  {} {} — {} search, {} get, {} related; last {}\n",
+                item.id, item.title, item.search_hits, item.gets, item.related_hits, last
+            ));
+        }
+    }
+    if status.unused.is_empty() {
+        text.push_str("unused: none\n");
+    } else {
+        text.push_str("unused:\n");
+        for item in &status.unused {
+            match item.last_used_at {
+                Some(at) => text.push_str(&format!(
+                    "  {} {} — last used {}\n",
+                    item.id, item.title, at
+                )),
+                None => text.push_str(&format!(
+                    "  {} {} — never used, added {}\n",
+                    item.id, item.title, item.created_at
+                )),
+            }
+        }
+    }
+    if status.zero_result_queries.is_empty() {
+        text.push_str("zero-result searches: none\n");
+    } else {
+        text.push_str("zero-result searches:\n");
+        for entry in &status.zero_result_queries {
+            let mut scope = match &entry.repo {
+                Some(repo) => format!("in {repo}"),
+                None if entry.all_repos => "all repos".to_string(),
+                None => "global only".to_string(),
+            };
+            if entry.history {
+                scope.push_str(" with history");
+            }
+            text.push_str(&format!(
+                "  \"{}\" {} by {} at {}\n",
+                entry.query, scope, entry.device, entry.at
+            ));
+        }
     }
 
     text
@@ -687,6 +744,7 @@ mod tests {
             collection: CollectionStatus::default(),
             jobs: JobsStatus::default(),
             embedding: None,
+            usage: None,
             process: None,
         };
 

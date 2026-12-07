@@ -8,6 +8,7 @@ pub mod schema;
 pub mod search;
 pub mod sessions;
 pub mod similar;
+pub mod usage;
 pub mod vectors;
 
 use std::path::Path;

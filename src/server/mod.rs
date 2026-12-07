@@ -2,6 +2,7 @@ pub mod jobs;
 pub mod memory;
 pub mod owner;
 pub mod routes;
+pub mod usage;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use crate::config::{EmbeddingModel, JobSettings, ServerConfig, check_listen_addr
 use crate::embedding::{EngineState, Semantic};
 use crate::model;
 use crate::server::owner::OwnerGate;
+use crate::server::usage::UsageBuffer;
 use crate::store::jobs::BUILTIN_WORKER;
 use crate::store::{Store, StoreError};
 
@@ -28,6 +30,7 @@ pub struct AppState {
     pub owner_gate: Arc<OwnerGate>,
     pub jobs: Arc<JobSettings>,
     pub semantic: Arc<Semantic>,
+    pub usage: Arc<UsageBuffer>,
 }
 
 #[derive(Clone)]
@@ -35,6 +38,7 @@ pub struct Device {
     pub name: String,
 }
 
+#[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub body: ErrorBody,
@@ -244,6 +248,7 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
         owner_gate: Arc::new(OwnerGate::new()),
         jobs: Arc::clone(&settings),
         semantic,
+        usage: Arc::new(UsageBuffer::new()),
     };
     let app = router(state.clone());
 
@@ -260,6 +265,7 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let flusher = usage::spawn_flusher(state.clone(), usage::FLUSH_EVERY, shutdown_rx.clone());
     let mut tasks = Vec::new();
     let mut tick_shutdown = shutdown_rx.clone();
     let tick_state = state.clone();
@@ -317,12 +323,19 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
     }
     embedding_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = shutdown_tx.send(true);
+    let mut failure = None;
     for task in tasks {
         match task.await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(format!("server failed: {error}")),
-            Err(error) => return Err(format!("server task failed: {error}")),
+            Ok(Err(error)) => failure = Some(format!("server failed: {error}")),
+            Err(error) => failure = Some(format!("server task failed: {error}")),
         }
+    }
+    // Shutdown never cancels a running flush; it finishes and restores its counts.
+    let _ = flusher.await;
+    usage::final_flush(&state).await;
+    if let Some(failure) = failure {
+        return Err(failure);
     }
 
     Ok(())
@@ -334,6 +347,17 @@ async fn terminate_signal() {
             terminate.recv().await;
         }
         Err(_) => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_state(store: Store) -> AppState {
+    AppState {
+        store: Arc::new(Mutex::new(store)),
+        owner_gate: Arc::new(OwnerGate::new()),
+        jobs: Arc::new(JobSettings::default()),
+        semantic: Semantic::new("test", EngineState::Disabled),
+        usage: Arc::new(UsageBuffer::new()),
     }
 }
 
