@@ -71,7 +71,11 @@ pub fn import(
         }
         Err(ImportFailure::Invalid(problems)) => {
             for problem in &problems {
-                eprintln!("ck: {}: {}", problem.path.display(), problem.message);
+                eprintln!(
+                    "ck: {}: {}",
+                    super::one_line(&problem.path.display().to_string()),
+                    super::one_line(&problem.message)
+                );
             }
 
             Err(Failure::error(format!(

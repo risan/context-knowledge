@@ -817,6 +817,21 @@ fn every_problem_is_listed_and_replace_changes_nothing() {
     )
     .unwrap();
     std::fs::remove_file(dir.join(format::history_path(&seeded.deploy, 1))).unwrap();
+    let empty_path = std::fs::read_dir(dir.join("records/global"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.to_string_lossy()
+                .ends_with(&format!("{}.md", seeded.empty))
+        })
+        .unwrap();
+    let text = std::fs::read_to_string(&empty_path).unwrap();
+    let doubled = format!(
+        "links = [{{ type = \"\\nconsumes\\n\", target = \"{0}\" }}, {{ type = \"\\nconsumes\\n\", target = \"{0}\" }}]",
+        seeded.kafka
+    );
+    assert!(text.contains("links = []\n"));
+    std::fs::write(&empty_path, text.replacen("links = []", &doubled, 1)).unwrap();
 
     let c = TestServer::start();
     let existing = {
@@ -843,6 +858,16 @@ fn every_problem_is_listed_and_replace_changes_nothing() {
         stderr
             .lines()
             .any(|line| line.contains("missing earlier version 1")),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("duplicate link") && line.contains(&seeded.kafka)),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().all(|line| line.starts_with("ck: ")),
         "{stderr}"
     );
     assert_eq!(views(&c, std::slice::from_ref(&existing.id)), before);
