@@ -189,7 +189,9 @@ pub fn ancestors<'a>(
 
 #[derive(Debug, Default)]
 pub struct Identities {
-    cache: HashMap<String, Option<String>>,
+    // Only what the file system says about a cwd is cached. The `repo_hint`
+    // belongs to one session, so it is applied per header and never cached.
+    detected: HashMap<String, Option<String>>,
 }
 
 impl Identities {
@@ -198,43 +200,36 @@ impl Identities {
     }
 
     pub fn identity(&mut self, header: &SessionHeader, include: &[PathForms]) -> Option<String> {
-        if let Some(cached) = self.cache.get(&header.cwd) {
-            return cached.clone();
-        }
-        let identity = self.compute(header, include);
-        self.cache.insert(header.cwd.clone(), identity.clone());
+        let detected = match self.detected.get(&header.cwd) {
+            Some(cached) => cached.clone(),
+            None => {
+                let detected = detect(&header.cwd, include);
+                self.detected.insert(header.cwd.clone(), detected.clone());
 
-        identity
+                detected
+            }
+        };
+
+        detected.or_else(|| header.repo_hint.clone())
+    }
+}
+
+fn detect(cwd: &str, include: &[PathForms]) -> Option<String> {
+    let cwd = Path::new(cwd);
+    if cwd.is_dir() {
+        return crate::repo::detect(cwd).identity;
+    }
+    let ancestor = nearest_existing_ancestor(cwd)?;
+    let ancestor_forms = PathForms::of(&ancestor);
+    let root = include.iter().find(|root| {
+        forms_under(&ancestor_forms, root) && !is_under(&root.written, &ancestor_forms.written)
+    })?;
+    let toplevel = git_toplevel(&ancestor)?;
+    if !forms_under(&PathForms::of(&toplevel), root) {
+        return None;
     }
 
-    fn compute(&self, header: &SessionHeader, include: &[PathForms]) -> Option<String> {
-        let cwd = Path::new(&header.cwd);
-        if cwd.is_dir() {
-            return crate::repo::detect(cwd)
-                .identity
-                .or_else(|| header.repo_hint.clone());
-        }
-        let Some(ancestor) = nearest_existing_ancestor(cwd) else {
-            return header.repo_hint.clone();
-        };
-        let ancestor_forms = PathForms::of(&ancestor);
-        let Some(root) = include.iter().find(|root| {
-            forms_under(&ancestor_forms, root) && !is_under(&root.written, &ancestor_forms.written)
-        }) else {
-            return header.repo_hint.clone();
-        };
-        let Some(toplevel) = git_toplevel(&ancestor) else {
-            return header.repo_hint.clone();
-        };
-        let toplevel_forms = PathForms::of(&toplevel);
-        if !forms_under(&toplevel_forms, root) {
-            return header.repo_hint.clone();
-        }
-
-        crate::repo::detect(&ancestor)
-            .identity
-            .or_else(|| header.repo_hint.clone())
-    }
+    crate::repo::detect(&ancestor).identity
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
@@ -965,6 +960,36 @@ mod tests {
         let identity = identities.identity(&session, &[]);
 
         assert_eq!(identity.as_deref(), Some("github.com/acme/hinted"));
+    }
+
+    #[test]
+    fn repo_hint_is_never_shared_between_sessions_of_one_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let deleted = temp.path().join("deleted-worktree");
+        let cwd = deleted.to_str().unwrap();
+        let unhinted = header("claude-1", cwd);
+        let mut secret = header("codex-1", cwd);
+        secret.repo_hint = Some("github.com/acme/secret".to_string());
+        let mut widgets = header("codex-2", cwd);
+        widgets.repo_hint = Some("github.com/acme/widgets".to_string());
+
+        let mut identities = Identities::new();
+        assert_eq!(identities.identity(&unhinted, &[]), None);
+        assert_eq!(
+            identities.identity(&secret, &[]).as_deref(),
+            Some("github.com/acme/secret")
+        );
+        assert_eq!(
+            identities.identity(&widgets, &[]).as_deref(),
+            Some("github.com/acme/widgets")
+        );
+
+        let mut identities = Identities::new();
+        assert_eq!(
+            identities.identity(&secret, &[]).as_deref(),
+            Some("github.com/acme/secret")
+        );
+        assert_eq!(identities.identity(&unhinted, &[]), None);
     }
 
     #[test]
