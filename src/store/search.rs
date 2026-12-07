@@ -390,8 +390,11 @@ mod tests {
     #[test]
     fn repeated_git_suffix_scope_is_found_from_the_same_remote() {
         let mut store = Store::open_in_memory().unwrap();
+        // The real write path canonicalizes three times (client detection, route,
+        // store) and search twice (client detection, route); mirror both.
         let detected = crate::repo::normalize_remote("git@github.com:acme/x.git.git.git").unwrap();
-        let record = create_scoped(&mut store, "Suffix notes", "frobnicator", &detected);
+        let routed = crate::repo::canonical_identity(&detected).unwrap();
+        let record = create_scoped(&mut store, "Suffix notes", "frobnicator", &routed);
 
         let searched = crate::repo::canonical_identity(&detected).unwrap();
         let hits = store

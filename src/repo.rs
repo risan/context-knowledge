@@ -21,8 +21,11 @@ pub fn canonical_identity(host_path: &str) -> Option<String> {
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>()
         .join("/");
+    // These hosts only allow ASCII owner and repo names and match them without
+    // case. ASCII folding keeps the byte length and has no context rules (unlike
+    // Unicode lowercasing, e.g. the final sigma), so a second pass changes nothing.
     let mut path = if matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
-        path.to_lowercase()
+        path.to_ascii_lowercase()
     } else {
         path
     };
@@ -193,6 +196,8 @@ mod tests {
             "git.example.com/Team/Repo.git.git.git",
             "git.example.com/Team/Repo.git/.git",
             "github.com/acme/widgets",
+            "github.com/AΣ.git",
+            "github.com/AΣ",
         ] {
             let once = canonical_identity(input).unwrap();
 
@@ -216,6 +221,15 @@ mod tests {
             Some("github.com/acme/x")
         );
         assert_eq!(canonical_identity("github.com/.git"), None);
+        assert_eq!(
+            canonical_identity("github.com/AΣ.git"),
+            canonical_identity("github.com/AΣ")
+        );
+
+        let long_unicode = format!("github.com/{}", "İ".repeat(100));
+        let once = canonical_identity(&long_unicode).unwrap();
+        assert_eq!(once.len(), long_unicode.len());
+        assert_eq!(canonical_identity(&once), Some(once.clone()));
     }
 
     #[test]
