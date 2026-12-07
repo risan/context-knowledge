@@ -388,6 +388,22 @@ mod tests {
     }
 
     #[test]
+    fn repeated_git_suffix_scope_is_found_from_the_same_remote() {
+        let mut store = Store::open_in_memory().unwrap();
+        let detected = crate::repo::normalize_remote("git@github.com:acme/x.git.git.git").unwrap();
+        let record = create_scoped(&mut store, "Suffix notes", "frobnicator", &detected);
+
+        let searched = crate::repo::canonical_identity(&detected).unwrap();
+        let hits = store
+            .search(&params("frobnicator", Some(&searched)))
+            .unwrap();
+
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, record.id);
+        assert_eq!(hits[0].scope, searched);
+    }
+
+    #[test]
     fn other_repo_records_need_all_repos() {
         let mut store = Store::open_in_memory().unwrap();
         let current = "github.com/acme/widgets";

@@ -21,8 +21,10 @@ pub fn canonical_identity(host_path: &str) -> Option<String> {
         .filter(|segment| !segment.is_empty())
         .collect::<Vec<_>>()
         .join("/");
-    if let Some(stripped) = path.strip_suffix(".git") {
-        path = stripped.to_string();
+    // Strip every trailing ".git": the client, the route and the store each
+    // canonicalize a scope, so the result must not change when applied again.
+    while let Some(stripped) = path.strip_suffix(".git") {
+        path = stripped.trim_end_matches('/').to_string();
     }
     if path.is_empty() {
         return None;
@@ -180,6 +182,34 @@ mod tests {
 
         let long = format!("github.com/{}/x", "a".repeat(300));
         assert_eq!(canonical_identity(&long), None);
+    }
+
+    #[test]
+    fn canonical_identity_is_idempotent() {
+        for input in [
+            "github.com/Acme/X.git.git",
+            "git.example.com/Team/Repo.git.git.git",
+            "git.example.com/Team/Repo.git/.git",
+            "github.com/acme/widgets",
+        ] {
+            let once = canonical_identity(input).unwrap();
+
+            assert_eq!(
+                canonical_identity(&once).as_deref(),
+                Some(once.as_str()),
+                "{input}"
+            );
+            assert!(is_repo_identity(&once), "{input}");
+        }
+        assert_eq!(
+            canonical_identity("github.com/acme/x.git.git").as_deref(),
+            Some("github.com/acme/x")
+        );
+        assert_eq!(
+            normalize_remote("git@github.com:acme/x.git.git.git").as_deref(),
+            Some("github.com/acme/x")
+        );
+        assert_eq!(canonical_identity("github.com/.git"), None);
     }
 
     #[test]
