@@ -91,6 +91,7 @@ fn require_id(id: &str) -> Result<(), Failure> {
 
 pub fn link(client: &Client, id: &str, link_type: &str, target: &str) -> Result<(), Failure> {
     require_id(id)?;
+    require_id(target)?;
     let head = client
         .get_record(id, None)
         .map_err(|error| client_failure(error, client.base_url()))?;

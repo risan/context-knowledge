@@ -1,7 +1,9 @@
 mod common;
 
 use ck::model::{Action, Change, RecordContent, Source, Status, now};
-use common::{OWNER_PASSWORD, TEST_DEVICE, TestServer, git_repo};
+use common::{
+    OWNER_PASSWORD, TEST_DEVICE, TestServer, ck_command, free_port_url, git_repo, run_with_timeout,
+};
 use serde_json::Value;
 
 fn parsed(text: &[u8]) -> Value {
@@ -290,6 +292,24 @@ fn link_to_unknown_target_exits_1_naming_it() {
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
     assert!(stderr_of(&output).contains("0000000000"));
+}
+
+#[test]
+fn link_to_malformed_target_exits_1_before_any_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut command = ck_command(temp.path());
+    command
+        .current_dir(temp.path())
+        .args(["link", "0000000000", "consumes", "BAD"])
+        .env("CK_SERVER", free_port_url())
+        .env("CK_TOKEN", "ck_token");
+
+    let finished = run_with_timeout(&mut command, 20);
+
+    assert!(!finished.timed_out);
+    let stderr = String::from_utf8_lossy(&finished.output.stderr).to_string();
+    assert_eq!(finished.output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no record BAD"), "{stderr}");
 }
 
 #[test]
