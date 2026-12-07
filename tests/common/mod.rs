@@ -69,14 +69,17 @@ fn spawn_in_new_session(command: &mut Command, stdin_text: Option<&str>) -> Chil
 
 fn kill_group(pid: u32) {
     // Never shell out to kill(1) here: procps-ng 4.0.4 parses `kill -KILL -12345`
-    // as `kill(-1, SIGKILL)` and kills every process of the user. A pid of 0 or 1
+    // as `kill(-1, SIGKILL)` and kills every process of the user. A group of 0 or 1
     // would also signal far more than the child's group.
-    if pid <= 1 {
+    let Ok(group) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if group <= 1 {
         return;
     }
 
     unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+        libc::killpg(group, libc::SIGKILL);
     }
 }
 
