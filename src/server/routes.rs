@@ -4,8 +4,8 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 
 use crate::api::{
-    EditRequest, LinkRequest, RecordView, RelatedResponse, SearchQuery, SearchResponse,
-    StatusResponse, WriteResponse,
+    ConfirmRequest, EditRequest, LinkRequest, RecordView, RelatedResponse, RestoreRequest,
+    SearchQuery, SearchResponse, StatusResponse, WriteResponse,
 };
 use crate::model::{self, Action, Change, Link, RecordState, validate_link_type};
 use crate::repo;
@@ -225,4 +225,111 @@ pub async fn related(
     };
 
     Ok(Json(RelatedResponse { id, related }))
+}
+
+pub async fn confirm(
+    State(state): State<AppState>,
+    Extension(device): Extension<Device>,
+    Path(id): Path<String>,
+    Json(request): Json<ConfirmRequest>,
+) -> Result<Json<WriteResponse>, ApiError> {
+    state
+        .owner_gate
+        .verify(&state, request.owner_password)
+        .await?;
+
+    let note = request
+        .note
+        .map(|note| note.trim().to_string())
+        .filter(|note| !note.is_empty());
+    if note
+        .as_ref()
+        .is_some_and(|note| note.chars().count() > 2000)
+    {
+        return Err(ApiError::invalid("note must be at most 2000 characters"));
+    }
+
+    let base_version = request.base_version;
+    let name = device.name;
+    let (record, changed) = run_store(&state, move |store| {
+        let Some(head) = store.get_record(&id)? else {
+            return Err(StoreError::NotFound(format!("no record {id}")));
+        };
+        if head.version != base_version {
+            return Err(StoreError::VersionConflict {
+                id: id.clone(),
+                current_version: head.version,
+            });
+        }
+
+        let state_model = head.state.owner_confirm(note, model::now());
+        let change = Change {
+            action: Action::Confirm,
+            device: Some(name),
+            restored_from: None,
+        };
+        let result = store.write_version(&id, base_version, state_model, &change)?;
+
+        Ok((result.record, result.changed))
+    })
+    .await?;
+    let view = run_store(&state, move |store| store.view_of(&record)).await?;
+
+    Ok(Json(WriteResponse {
+        changed,
+        record: view,
+    }))
+}
+
+pub async fn restore(
+    State(state): State<AppState>,
+    Extension(device): Extension<Device>,
+    Path(id): Path<String>,
+    Json(request): Json<RestoreRequest>,
+) -> Result<Json<WriteResponse>, ApiError> {
+    state
+        .owner_gate
+        .verify(&state, request.owner_password)
+        .await?;
+
+    let base_version = request.base_version;
+    let version = request.version;
+    let name = device.name;
+    let (record, changed) = run_store(&state, move |store| {
+        let Some(head) = store.get_record(&id)? else {
+            return Err(StoreError::NotFound(format!("no record {id}")));
+        };
+        if head.version != base_version {
+            return Err(StoreError::VersionConflict {
+                id: id.clone(),
+                current_version: head.version,
+            });
+        }
+        let Some(old) = store.get_version(&id, version)? else {
+            return Err(StoreError::NotFound(format!(
+                "record {id} has no version {version}"
+            )));
+        };
+        if version == head.version {
+            return Err(StoreError::Invalid(format!(
+                "version {version} is the current version of {id}"
+            )));
+        }
+
+        let change = Change {
+            action: Action::Restore,
+            device: Some(name),
+            restored_from: Some(version),
+        };
+        let result = store.write_version(&id, base_version, old.state, &change)?;
+
+        Ok((result.record, result.changed))
+    })
+    .await?;
+    let view = run_store(&state, move |store| store.view_of(&record)).await?;
+
+    Ok(Json(WriteResponse {
+        changed,
+        record: view,
+    }))
 }

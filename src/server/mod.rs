@@ -1,3 +1,4 @@
+pub mod owner;
 pub mod routes;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,11 +13,13 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::ErrorBody;
 use crate::config::ServerConfig;
+use crate::server::owner::OwnerGate;
 use crate::store::{Store, StoreError};
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
+    pub owner_gate: Arc<OwnerGate>,
 }
 
 #[derive(Clone)]
@@ -161,6 +164,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/records/{id}", put(routes::edit))
         .route("/api/v1/records/{id}/links", post(routes::link))
         .route("/api/v1/records/{id}/related", get(routes::related))
+        .route("/api/v1/records/{id}/confirm", post(routes::confirm))
+        .route("/api/v1/records/{id}/restore", post(routes::restore))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_device,
@@ -183,6 +188,7 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
 async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
+        owner_gate: Arc::new(OwnerGate::new()),
     };
     let app = router(state);
 

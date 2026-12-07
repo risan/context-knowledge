@@ -114,6 +114,20 @@ pub struct EditRequest {
     pub content: RecordContent,
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmRequest {
+    pub base_version: i64,
+    pub note: Option<String>,
+    pub owner_password: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    pub base_version: i64,
+    pub version: i64,
+    pub owner_password: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LinkRequest {
     pub base_version: i64,

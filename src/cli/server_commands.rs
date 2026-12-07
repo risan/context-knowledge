@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::Failure;
+use crate::cli::password::prompt_password;
 use crate::store::{Store, StoreError};
-use crate::{config, server};
+use crate::{config, owner, server};
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
@@ -88,4 +89,35 @@ pub fn device_revoke(
         }
         false => Err(Failure::not_found(format!("no device {name}"))),
     }
+}
+
+pub fn owner_set_password(
+    config_flag: Option<PathBuf>,
+    db_flag: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let path = db_path(config_flag.as_deref(), db_flag.as_deref())?;
+    let first = prompt_password("new owner password: ").map_err(terminal_failure)?;
+    let second = prompt_password("repeat owner password: ").map_err(terminal_failure)?;
+    if first != second {
+        return Err(Failure::error(
+            "owner passwords do not match; nothing changed",
+        ));
+    }
+    owner::check_new_password(&first)
+        .map_err(|error| Failure::error(format!("{error}; nothing changed")))?;
+
+    let hash = owner::hash_password(&first).map_err(Failure::error)?;
+    let mut store = open_store(&path)?;
+    store
+        .set_owner_password_hash(&hash)
+        .map_err(store_failure)?;
+    println!("owner password set");
+
+    Ok(())
+}
+
+fn terminal_failure(message: String) -> Failure {
+    Failure::error(format!(
+        "owner set-password needs the owner password typed at a terminal, and {message}; nothing changed"
+    ))
 }

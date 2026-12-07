@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -11,6 +11,7 @@ use ck::model::{Action, Change, RecordContent, RecordState};
 use serde_json::Value;
 
 pub const TEST_DEVICE: &str = "test-device";
+pub const OWNER_PASSWORD: &str = "correct horse battery";
 
 pub fn ck_bin() -> &'static str {
     env!("CARGO_BIN_EXE_ck")
@@ -39,9 +40,13 @@ pub struct Finished {
     pub timed_out: bool,
 }
 
-fn spawn_in_new_session(command: &mut Command) -> Child {
+fn spawn_in_new_session(command: &mut Command, stdin_text: Option<&str>) -> Child {
     command
-        .stdin(Stdio::null())
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     unsafe {
@@ -54,7 +59,12 @@ fn spawn_in_new_session(command: &mut Command) -> Child {
         });
     }
 
-    command.spawn().expect("cannot spawn the command")
+    let mut child = command.spawn().expect("cannot spawn the command");
+    if let (Some(text), Some(mut stdin)) = (stdin_text, child.stdin.take()) {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+
+    child
 }
 
 fn kill_group(pid: u32) {
@@ -66,7 +76,15 @@ fn kill_group(pid: u32) {
 }
 
 pub fn run_with_timeout(command: &mut Command, secs: u64) -> Finished {
-    let mut child = spawn_in_new_session(command);
+    run_with_timeout_stdin(command, secs, None)
+}
+
+pub fn run_with_timeout_stdin(
+    command: &mut Command,
+    secs: u64,
+    stdin_text: Option<&str>,
+) -> Finished {
+    let mut child = spawn_in_new_session(command, stdin_text);
     let pid = child.id();
     let stdout = child.stdout.take().expect("stdout pipe");
     let stderr = child.stderr.take().expect("stderr pipe");
@@ -170,9 +188,25 @@ pub struct TestServer {
 
 impl TestServer {
     pub fn start() -> TestServer {
+        TestServer::start_with_owner(true)
+    }
+
+    pub fn start_without_owner_password() -> TestServer {
+        TestServer::start_with_owner(false)
+    }
+
+    fn start_with_owner(with_owner: bool) -> TestServer {
         let temp = tempfile::tempdir().expect("cannot create the test directory");
         let db = temp.path().join("ck.db");
         let token = raw_device_add(temp.path(), &db, TEST_DEVICE);
+        if with_owner {
+            let mut store = ck::store::Store::open(&db).expect("cannot open the test store");
+            let hash = ck::owner::hash_password(OWNER_PASSWORD).expect("cannot hash the password");
+
+            store
+                .set_owner_password_hash(&hash)
+                .expect("cannot set the owner password");
+        }
 
         let mut command = ck_command(temp.path());
         command
@@ -180,7 +214,7 @@ impl TestServer {
             .arg(&db)
             .args(["--listen", "127.0.0.1:0"])
             .stderr(Stdio::null());
-        let mut child = spawn_in_new_session(&mut command);
+        let mut child = spawn_in_new_session(&mut command, None);
         let stdout = child.stdout.take().expect("server stdout");
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
@@ -294,44 +328,7 @@ impl TestServer {
         token: Option<&str>,
         body: Option<Value>,
     ) -> (u16, String) {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_global(Some(Duration::from_secs(10)))
-            .http_status_as_error(false)
-            .proxy(None)
-            .build()
-            .into();
-        let url = format!("{}{}", self.url, path);
-        let authorization = token.map(|token| format!("Bearer {token}"));
-        let response = if method == "GET" {
-            let mut request = agent.get(&url);
-            if let Some(value) = &authorization {
-                request = request.header("Authorization", value.clone());
-            }
-            request.call()
-        } else {
-            let mut request = match method {
-                "POST" => agent.post(&url),
-                "PUT" => agent.put(&url),
-                other => panic!("unsupported test HTTP method {other}"),
-            };
-            if let Some(value) = &authorization {
-                request = request.header("Authorization", value.clone());
-            }
-            match body {
-                Some(body) => request.send_json(body),
-                None => request.send_empty(),
-            }
-        };
-        let mut response =
-            response.unwrap_or_else(|error| panic!("{method} {url} failed: {error}"));
-        let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .expect("cannot read the response body");
-
-        (status, text)
+        api_at(&self.url, method, path, token, body)
     }
 }
 
@@ -398,4 +395,202 @@ pub fn seed_record(
     store
         .create_record(state, &change)
         .expect("cannot seed a record")
+}
+
+pub fn api_at(
+    url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (u16, String) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_global(Some(Duration::from_secs(10)))
+        .http_status_as_error(false)
+        .proxy(None)
+        .build()
+        .into();
+    let target = format!("{url}{path}");
+    let authorization = token.map(|token| format!("Bearer {token}"));
+    let response = if method == "GET" {
+        let mut request = agent.get(&target);
+        if let Some(value) = &authorization {
+            request = request.header("Authorization", value.clone());
+        }
+        request.call()
+    } else {
+        let mut request = match method {
+            "POST" => agent.post(&target),
+            "PUT" => agent.put(&target),
+            other => panic!("unsupported test HTTP method {other}"),
+        };
+        if let Some(value) = &authorization {
+            request = request.header("Authorization", value.clone());
+        }
+        match body {
+            Some(body) => request.send_json(body),
+            None => request.send_empty(),
+        }
+    };
+    let mut response = response.unwrap_or_else(|error| panic!("{method} {target} failed: {error}"));
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .expect("cannot read the response body");
+
+    (status, text)
+}
+
+pub fn test_env(root: &Path) -> Vec<(String, String)> {
+    vec![
+        ("HOME".to_string(), root.display().to_string()),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            root.join("config").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME".to_string(),
+            root.join("data").display().to_string(),
+        ),
+        ("TMPDIR".to_string(), root.display().to_string()),
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+    ]
+}
+
+pub struct TtyRun {
+    pub exit_code: Option<u32>,
+    pub output: String,
+    pub timed_out: bool,
+}
+
+fn drain_output(receiver: &mpsc::Receiver<Vec<u8>>, output: &mut String, wait: Duration) -> bool {
+    match receiver.recv_timeout(wait) {
+        Ok(chunk) => {
+            output.push_str(&String::from_utf8_lossy(&chunk));
+
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn echo_is_off(master: &dyn portable_pty::MasterPty) -> bool {
+    let Some(fd) = master.as_raw_fd() else {
+        return false;
+    };
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    let result = unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) };
+    if result != 0 {
+        return false;
+    }
+    let termios = unsafe { termios.assume_init() };
+
+    termios.c_lflag & libc::ECHO == 0
+}
+
+pub fn run_tty(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    cwd: &Path,
+    typed: &[&str],
+    secs: u64,
+) -> TtyRun {
+    let pair = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("cannot open a pty");
+    let mut builder = portable_pty::CommandBuilder::new(program);
+    builder.args(args);
+    builder.env_clear();
+    builder.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    builder.env("TERM", "dumb");
+    for (key, value) in env {
+        builder.env(key, value);
+    }
+    builder.cwd(cwd);
+
+    let mut child = pair
+        .slave
+        .spawn_command(builder)
+        .expect("cannot spawn the command on the pty");
+    drop(pair.slave);
+
+    let master = pair.master;
+    let mut writer = master.take_writer().expect("cannot write to the pty");
+    let mut reader = master.try_clone_reader().expect("cannot read from the pty");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    if sender.send(buffer[..count].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut output = String::new();
+    for answer in typed {
+        let seen = output.matches("password: ").count();
+        let prompt_deadline = Instant::now() + Duration::from_secs(10);
+        while output.matches("password: ").count() == seen {
+            assert!(
+                Instant::now() < prompt_deadline,
+                "no password prompt appeared; output so far: {output}"
+            );
+            drain_output(&receiver, &mut output, Duration::from_millis(20));
+        }
+
+        let echo_deadline = Instant::now() + Duration::from_secs(10);
+        while !echo_is_off(master.as_ref()) {
+            assert!(
+                Instant::now() < echo_deadline,
+                "the pty kept echoing; output so far: {output}"
+            );
+            drain_output(&receiver, &mut output, Duration::from_millis(10));
+        }
+
+        let _ = writer.write_all(answer.as_bytes());
+        let _ = writer.write_all(b"\r");
+        let _ = writer.flush();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("cannot poll the tty child") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        drain_output(&receiver, &mut output, Duration::from_millis(10));
+    };
+
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => output.push_str(&String::from_utf8_lossy(&chunk)),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    TtyRun {
+        exit_code: status.map(|status| status.exit_code()),
+        output,
+        timed_out,
+    }
 }

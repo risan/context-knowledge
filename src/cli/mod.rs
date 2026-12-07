@@ -1,3 +1,4 @@
+pub mod password;
 pub mod server_commands;
 
 use std::path::PathBuf;
@@ -26,6 +27,10 @@ pub enum Command {
         #[command(subcommand)]
         command: DeviceCommand,
     },
+    Owner {
+        #[command(subcommand)]
+        command: OwnerCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -39,6 +44,16 @@ pub enum DeviceCommand {
     },
     Revoke {
         name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum OwnerCommand {
+    SetPassword {
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -78,6 +93,11 @@ pub fn run() -> ExitCode {
             }
             DeviceCommand::Revoke { name, config, db } => {
                 server_commands::device_revoke(&name, config, db)
+            }
+        },
+        Command::Owner { command } => match command {
+            OwnerCommand::SetPassword { config, db } => {
+                server_commands::owner_set_password(config, db)
             }
         },
     };

@@ -1,4 +1,5 @@
 pub mod devices;
+pub mod owner;
 pub mod records;
 pub mod schema;
 pub mod search;
