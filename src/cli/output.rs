@@ -293,7 +293,7 @@ pub fn collection_text(status: &CollectionStatus, now: Timestamp) -> String {
             .map(|harness| harness.sessions)
             .sum();
         let turns: i64 = report.harnesses.iter().map(|harness| harness.turns).sum();
-        let mut next_run = match report.next_run_at {
+        let next_run = match report.next_run_at {
             Some(next) => {
                 let mut next_run = format!("next run {next}");
                 if now.as_second() > next.as_second() + 300 {
@@ -304,8 +304,6 @@ pub fn collection_text(status: &CollectionStatus, now: Timestamp) -> String {
             }
             None => "next run not scheduled".to_string(),
         };
-        next_run.shrink_to_fit();
-        next_run.shrink_to_fit();
 
         text.push_str(&format!(
             "collect {}: last run {} {}, {sessions} sessions, {turns} turns; {next_run}\n",

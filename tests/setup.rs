@@ -576,7 +576,7 @@ fn status_shows_per_harness_counts_and_last_and_next_run() {
 
 #[test]
 fn status_with_a_run_documents_every_key() {
-    let server = TestServer::start();
+    let mut server = TestServer::start();
     let home = CollectHome::new();
     seed_homes(&home);
     let setup_output = setup(&home, &server);
@@ -596,11 +596,21 @@ fn status_with_a_run_documents_every_key() {
     );
     let output = home.ck(&server, &["collect"], None);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    // A run whose report never reached the server fills `local_run`, so its
+    // keys (with `delivery_error`) are checked too.
+    server.stop();
+    let output = home.ck(&server, &["collect"], None);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+    server.restart();
 
     let docs = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/json.md"))
         .expect("cannot read docs/json.md");
     let output = home.ck(&server, &["status", "--json"], None);
     let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        body["collection"]["local_run"]["delivery_error"].is_string(),
+        "{body}"
+    );
     let mut keys = BTreeSet::new();
     collect_keys(&body, &mut keys);
 

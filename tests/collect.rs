@@ -1080,10 +1080,23 @@ fn one_record_larger_than_a_batch_is_split() {
         let seqs: Vec<i64> = stored.iter().map(|stored| stored.seq).collect();
         assert_eq!(seqs, (0..row.turn_count).collect::<Vec<_>>(), "{harness:?}");
     }
+    // The Claude line's 20 blocks (over 1 MiB together) all arrive, in order,
+    // after the first turn.
+    let claude_texts: Vec<String> = turn_texts(&server, ck::model::Harness::Claude, "claude-1")
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(claude_texts.len(), 21);
+    assert_eq!(claude_texts[0], "first");
+    for index in 0..20 {
+        assert_eq!(claude_texts[index + 1], format!("{block}{index}"));
+    }
+
     let texts: Vec<String> = turn_texts(&server, ck::model::Harness::Opencode, "opencode-1")
         .into_iter()
         .map(|(_, text)| text)
         .collect();
+    assert_eq!(texts.len(), 600);
     for index in 0..300 {
         assert_eq!(texts[index * 2], format!("tool{index} {{\"i\":{index}}}"));
         assert_eq!(texts[index * 2 + 1], format!("result {index}"));
@@ -1382,6 +1395,12 @@ fn report_post_failure_is_kept_locally() {
         stderr_of(&output).contains("cannot report the run to the server"),
         "{}",
         stderr_of(&output)
+    );
+    // The summary is still printed before the delivery error (C10).
+    assert!(
+        stdout_of(&output).contains("uploaded 0 sessions, 0 turns"),
+        "{}",
+        stdout_of(&output)
     );
 
     server.restart();
