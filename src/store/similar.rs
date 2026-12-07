@@ -1,9 +1,13 @@
 use std::collections::HashSet;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::embedding::{
+    Embedding, EngineState, QueryVector, Semantic, VECTOR_MIN_COSINE, record_text,
+};
 use crate::extract::Finding;
-use crate::model::{self, RecordContent};
+use crate::model::{self, RecordContent, Status};
+use crate::store::hybrid::fuse;
 use crate::store::records::load_record;
 use crate::store::search::search_terms;
 use crate::store::{StoreError, StoredRecord};
@@ -41,25 +45,15 @@ fn query_text(query: &CandidateQuery) -> String {
     format!("{} {} {}", query.title, query.aliases.join(" "), query.body)
 }
 
-fn load_ids(conn: &Connection, ids: &[String]) -> Result<Vec<StoredRecord>, StoreError> {
-    let mut records = Vec::new();
-    for id in ids {
-        if let Some(record) = load_record(conn, id, None)? {
-            records.push(record);
-        }
-    }
-
-    Ok(records)
-}
-
 pub fn candidates(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     scope: &str,
     query: &CandidateQuery,
     limit: usize,
 ) -> Result<Vec<StoredRecord>, StoreError> {
-    let mut ids = Vec::new();
-    let mut seen = HashSet::new();
+    let mut exact = Vec::new();
+    let mut exact_set = HashSet::new();
 
     // One exact group, newest first across every key (C6), before the limit.
     let keys = serde_json::to_string(&query_keys(query))
@@ -77,13 +71,15 @@ pub fn candidates(
     let rows = statement.query_map(params![scope, keys], |row| row.get::<_, String>(0))?;
     for row in rows {
         let id = row?;
-        if seen.insert(id.clone()) {
-            ids.push(id);
+        if exact_set.insert(id.clone()) {
+            exact.push(id);
         }
     }
+    drop(statement);
 
+    let mut keyword = Vec::new();
     let terms = search_terms(&query_text(query));
-    if ids.len() < limit && !terms.is_empty() {
+    if !terms.is_empty() {
         let expression = terms.join(" OR ");
         let mut statement = conn.prepare(&format!(
             "SELECT r.id FROM records_fts JOIN records r ON r.seq = records_fts.rowid
@@ -95,25 +91,75 @@ pub fn candidates(
             statement.query_map(params![expression, scope], |row| row.get::<_, String>(0))?;
         for row in rows {
             let id = row?;
-            if seen.insert(id.clone()) {
-                ids.push(id);
+            if !exact_set.contains(&id) && !keyword.contains(&id) {
+                keyword.push(id);
             }
         }
     }
 
-    ids.truncate(limit);
+    let mut vector = Vec::new();
+    if let Some(semantic) = semantic {
+        let text = record_text(&query.title, &query.aliases.join("\n"), &query.body);
+        if let QueryVector::Vector(query_vector) = semantic.query(&text) {
+            for (id, _) in semantic.nearest(&query_vector, 16, &|candidate_scope, status, _| {
+                candidate_scope == scope
+                    && matches!(
+                        status,
+                        Status::Unverified | Status::Confirmed | Status::Conflict
+                    )
+            }) {
+                if !exact_set.contains(&id) && !vector.contains(&id) {
+                    vector.push(id);
+                }
+            }
+        }
+    }
 
-    load_ids(conn, &ids)
+    let mut ordered = exact;
+    ordered.extend(fuse(&keyword, &vector));
+    let mut records = Vec::new();
+    for id in ordered {
+        let Some(record) = load_record(conn, &id, None)? else {
+            continue;
+        };
+        let allowed = record.state.content.scope == scope
+            && matches!(
+                record.state.status,
+                Status::Unverified | Status::Confirmed | Status::Conflict
+            );
+        if !allowed {
+            continue;
+        }
+        records.push(record);
+        if records.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(records)
 }
 
-pub fn fill_job_findings(conn: &Connection, findings: &[Finding]) -> Result<(), StoreError> {
+pub fn fill_job_findings(
+    conn: &Connection,
+    semantic: Option<&Semantic>,
+    findings: &[Finding],
+) -> Result<(), StoreError> {
     conn.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.job_findings USING fts5 (
             title, aliases, body,
             tokenize = 'porter unicode61 remove_diacritics 2'
         )",
     )?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS job_finding_vectors (
+            idx INTEGER PRIMARY KEY,
+            scale REAL NOT NULL,
+            vector BLOB NOT NULL
+        )",
+    )?;
     conn.execute("DELETE FROM temp.job_findings", [])?;
+    conn.execute("DELETE FROM temp.job_finding_vectors", [])?;
+    let embed = semantic.filter(|semantic| semantic.state() == EngineState::Ready);
     for (index, finding) in findings.iter().enumerate() {
         conn.execute(
             "INSERT INTO temp.job_findings (rowid, title, aliases, body) VALUES (?1, ?2, ?3, ?4)",
@@ -124,6 +170,23 @@ pub fn fill_job_findings(conn: &Connection, findings: &[Finding]) -> Result<(), 
                 finding.content.body
             ],
         )?;
+        if let Some(semantic) = embed {
+            let text = record_text(
+                &finding.content.title,
+                &finding.content.aliases.join("\n"),
+                &finding.content.body,
+            );
+            if let QueryVector::Vector(embedding) = semantic.query(&text) {
+                conn.execute(
+                    "INSERT INTO temp.job_finding_vectors (idx, scale, vector) VALUES (?1, ?2, ?3)",
+                    params![
+                        index as i64,
+                        f64::from(embedding.scale),
+                        embedding.to_blob()
+                    ],
+                )?;
+            }
+        }
     }
 
     Ok(())
@@ -131,6 +194,7 @@ pub fn fill_job_findings(conn: &Connection, findings: &[Finding]) -> Result<(), 
 
 pub fn job_candidates(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     findings: &[Finding],
     index: usize,
     limit: usize,
@@ -155,8 +219,9 @@ pub fn job_candidates(
         }
     }
 
+    let mut keyword = Vec::new();
     let terms = search_terms(&query_text(&query));
-    if results.len() < limit && !terms.is_empty() {
+    if !terms.is_empty() {
         let expression = terms.join(" OR ");
         let mut statement = conn.prepare(
             "SELECT rowid FROM temp.job_findings
@@ -170,14 +235,95 @@ pub fn job_candidates(
         for row in rows {
             let earlier = usize::try_from(row?).unwrap_or(usize::MAX);
             if seen.insert(earlier) {
-                results.push(earlier);
+                keyword.push(earlier);
             }
         }
     }
 
+    let mut vector = Vec::new();
+    if let Some(semantic) = semantic.filter(|semantic| semantic.state() == EngineState::Ready) {
+        let mut statement =
+            conn.prepare("SELECT idx, scale, vector FROM temp.job_finding_vectors WHERE idx < ?1")?;
+        let rows = statement.query_map(params![index as i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let _ = row?;
+        }
+        drop(statement);
+        let query_vector = job_finding_vector(conn, semantic, index)?;
+        if let Some(query_vector) = query_vector {
+            let mut scored = Vec::new();
+            let mut statement = conn.prepare(
+                "SELECT idx, scale, vector FROM temp.job_finding_vectors WHERE idx < ?1",
+            )?;
+            let rows = statement.query_map(params![index as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (earlier, scale, blob) = row?;
+                let earlier = usize::try_from(earlier).unwrap_or(usize::MAX);
+                let Some(embedding) =
+                    Embedding::from_blob(&blob, scale as f32, semantic.dims().unwrap_or(0))
+                else {
+                    continue;
+                };
+                let cosine = query_vector.cosine(&embedding);
+                if cosine >= VECTOR_MIN_COSINE && !seen.contains(&earlier) {
+                    scored.push((earlier, cosine));
+                }
+            }
+            scored.sort_by(|left, right| {
+                right
+                    .1
+                    .partial_cmp(&left.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            vector = scored
+                .into_iter()
+                .take(16)
+                .map(|(index, _)| index)
+                .collect();
+        }
+    }
+
+    results.extend(fuse(&keyword, &vector));
+
     results.truncate(limit);
 
     Ok(results)
+}
+
+fn job_finding_vector(
+    conn: &Connection,
+    semantic: &Semantic,
+    index: usize,
+) -> Result<Option<Embedding>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT scale, vector FROM temp.job_finding_vectors WHERE idx = ?1",
+            params![index as i64],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    let Some((scale, blob)) = row else {
+        return Ok(None);
+    };
+
+    Ok(Embedding::from_blob(
+        &blob,
+        scale as f32,
+        semantic.dims().unwrap_or(0),
+    ))
 }
 
 #[cfg(test)]
@@ -281,6 +427,7 @@ mod tests {
 
         let in_x = candidates(
             &store.conn,
+            None,
             "github.com/a/x",
             &query("Widgets deploys", "on Mondays"),
             5,
@@ -291,6 +438,7 @@ mod tests {
 
         let in_global = candidates(
             &store.conn,
+            None,
             "global",
             &query("Widgets deploys", "on Mondays"),
             5,
@@ -312,6 +460,7 @@ mod tests {
 
         let found = candidates(
             &store.conn,
+            None,
             "global",
             &query("Widgets deploys", "on Mondays"),
             5,
@@ -328,6 +477,7 @@ mod tests {
 
         let found = candidates(
             &store.conn,
+            None,
             "global",
             &query("Widgets deploys", "on Mondays"),
             5,
@@ -345,6 +495,7 @@ mod tests {
 
         let found = candidates(
             &store.conn,
+            None,
             "global",
             &query("Widgets deploys", "nothing"),
             5,
@@ -358,7 +509,7 @@ mod tests {
         let aliased = create_content(&mut store, aliased);
         let mut alias_query = query("Deploy policy", "nothing");
         alias_query.aliases = vec!["deploy policy".to_string()];
-        let found = candidates(&store.conn, "global", &alias_query, 5).unwrap();
+        let found = candidates(&store.conn, None, "global", &alias_query, 5).unwrap();
         assert_eq!(found[0].id, aliased.id);
     }
 
@@ -379,7 +530,7 @@ mod tests {
         let mut exact = query("Zeta port", "nothing");
         exact.aliases = vec!["aaa key".to_string()];
 
-        let found = candidates(&store.conn, "global", &exact, 5).unwrap();
+        let found = candidates(&store.conn, None, "global", &exact, 5).unwrap();
 
         assert_eq!(found.len(), 5);
         assert_eq!(found[0].id, newest);
@@ -396,6 +547,7 @@ mod tests {
 
         let found = candidates(
             &store.conn,
+            None,
             "global",
             &query(
                 "Widgets deploys run on Mondays",
@@ -422,6 +574,7 @@ mod tests {
 
         let found = candidates(
             &store.conn,
+            None,
             "global",
             &query("Widgets deploy", "widgets deploy"),
             5,
@@ -440,7 +593,7 @@ mod tests {
         let exact = create(&mut store, "!!!", "???");
         create(&mut store, "Widgets deploys", "on Mondays");
 
-        let found = candidates(&store.conn, "global", &query("!!!", ""), 5).unwrap();
+        let found = candidates(&store.conn, None, "global", &query("!!!", ""), 5).unwrap();
 
         assert_eq!(ids(&found), vec![exact.id]);
     }
@@ -452,6 +605,7 @@ mod tests {
 
         let found = candidates(
             &store.conn,
+            None,
             "global",
             &query("NEAR(\"a\" OR b) -x*", "quote \" and * and -"),
             5,
@@ -469,13 +623,13 @@ mod tests {
         finding(&mut progress, "Billing batch runs nightly", "");
         finding(&mut progress, "Deploy day for widgets is Friday", "");
 
-        fill_job_findings(&store.conn, &progress.findings).unwrap();
+        fill_job_findings(&store.conn, None, &progress.findings).unwrap();
         assert_eq!(
-            job_candidates(&store.conn, &progress.findings, 2, 5).unwrap(),
+            job_candidates(&store.conn, None, &progress.findings, 2, 5).unwrap(),
             vec![0]
         );
         assert!(
-            job_candidates(&store.conn, &progress.findings, 0, 5)
+            job_candidates(&store.conn, None, &progress.findings, 0, 5)
                 .unwrap()
                 .is_empty()
         );
@@ -483,17 +637,146 @@ mod tests {
         // Refilling with another list replaces the rows.
         let mut other = Progress::start(0);
         finding(&mut other, "Kafka retention notes", "");
-        fill_job_findings(&store.conn, &other.findings).unwrap();
+        fill_job_findings(&store.conn, None, &other.findings).unwrap();
         assert_eq!(
-            job_candidates(&store.conn, &other.findings, 0, 5).unwrap(),
+            job_candidates(&store.conn, None, &other.findings, 0, 5).unwrap(),
             Vec::<usize>::new()
         );
         let mut two = Progress::start(0);
         finding(&mut two, "Kafka retention notes", "kafka");
         finding(&mut two, "Kafka topics", "retention of kafka topics");
-        fill_job_findings(&store.conn, &two.findings).unwrap();
+        fill_job_findings(&store.conn, None, &two.findings).unwrap();
         assert_eq!(
-            job_candidates(&store.conn, &two.findings, 1, 5).unwrap(),
+            job_candidates(&store.conn, None, &two.findings, 1, 5).unwrap(),
+            vec![0]
+        );
+    }
+
+    fn semantic(concepts: &[&[&str]]) -> std::sync::Arc<Semantic> {
+        let groups: Vec<Vec<String>> = concepts
+            .iter()
+            .map(|group| group.iter().map(|word| word.to_string()).collect())
+            .collect();
+
+        Semantic::with_embedder(std::sync::Arc::new(
+            crate::embedding::test_hash::TestHash::new(&groups),
+        ))
+    }
+
+    fn embed_all(store: &mut Store, semantic: &std::sync::Arc<Semantic>) {
+        store.set_semantic(std::sync::Arc::clone(semantic));
+        loop {
+            match store.embed_pending(semantic, 256).unwrap() {
+                crate::store::vectors::EmbedRun::Applied { read: 0, .. } => break,
+                crate::store::vectors::EmbedRun::Applied { .. } => continue,
+                other => panic!(
+                    "unexpected embed run: {}",
+                    match other {
+                        crate::store::vectors::EmbedRun::NoEmbedder => "no embedder",
+                        crate::store::vectors::EmbedRun::Panicked(_) => "panicked",
+                        crate::store::vectors::EmbedRun::Applied { .. } => "applied",
+                    }
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn vector_neighbor_becomes_a_candidate() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = create(
+            &mut store,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+        );
+        let semantic = semantic(&[
+            &["deploy", "deploys", "rilis", "produksi"],
+            &["monday", "senin"],
+            &["day", "hari"],
+        ]);
+        embed_all(&mut store, &semantic);
+        let query = query(
+            "Rilis produksi tiap Senin",
+            "Rilis ke produksi dilakukan setiap hari Senin.",
+        );
+
+        let without = candidates(&store.conn, None, "global", &query, 5).unwrap();
+        assert!(without.is_empty(), "{without:?}");
+        let with = candidates(&store.conn, Some(&semantic), "global", &query, 5).unwrap();
+        assert_eq!(ids(&with), vec![record.id]);
+    }
+
+    #[test]
+    fn vector_candidates_keep_scope_and_status() {
+        let mut store = Store::open_in_memory().unwrap();
+        let semantic = semantic(&[
+            &["deploy", "deploys", "rilis", "produksi"],
+            &["monday", "senin"],
+        ]);
+        let scoped = create_scoped(
+            &mut store,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+            "github.com/acme/widgets",
+        );
+        create_scoped(
+            &mut store,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+            "github.com/acme/billing",
+        );
+        let outdated = create_scoped(
+            &mut store,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+            "github.com/acme/widgets",
+        );
+        let outdated = set_status(&mut store, &outdated, Status::Outdated);
+        embed_all(&mut store, &semantic);
+        let query = query("Rilis produksi Senin", "Rilis produksi tiap Senin.");
+
+        let found = candidates(
+            &store.conn,
+            Some(&semantic),
+            "github.com/acme/widgets",
+            &query,
+            5,
+        )
+        .unwrap();
+
+        assert_eq!(ids(&found), vec![scoped.id.clone()]);
+        assert_ne!(outdated.id, scoped.id);
+    }
+
+    #[test]
+    fn job_candidates_find_a_reworded_earlier_finding() {
+        let store = Store::open_in_memory().unwrap();
+        let semantic = semantic(&[
+            &["deploy", "deploys", "rilis", "produksi"],
+            &["monday", "senin"],
+            &["day", "hari"],
+        ]);
+        let mut progress = Progress::start(0);
+        finding(
+            &mut progress,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+        );
+        finding(
+            &mut progress,
+            "Rilis produksi tiap Senin",
+            "Rilis ke produksi dilakukan setiap hari Senin.",
+        );
+
+        fill_job_findings(&store.conn, None, &progress.findings).unwrap();
+        assert!(
+            job_candidates(&store.conn, None, &progress.findings, 1, 5)
+                .unwrap()
+                .is_empty()
+        );
+        fill_job_findings(&store.conn, Some(&semantic), &progress.findings).unwrap();
+        assert_eq!(
+            job_candidates(&store.conn, Some(&semantic), &progress.findings, 1, 5).unwrap(),
             vec![0]
         );
     }
@@ -506,10 +789,10 @@ mod tests {
         finding(&mut progress, "Cache notes", "nothing shared here");
         finding(&mut progress, "Cache notes", "nothing shared here either");
 
-        fill_job_findings(&store.conn, &progress.findings).unwrap();
+        fill_job_findings(&store.conn, None, &progress.findings).unwrap();
 
         assert_eq!(
-            job_candidates(&store.conn, &progress.findings, 2, 5).unwrap(),
+            job_candidates(&store.conn, None, &progress.findings, 2, 5).unwrap(),
             vec![0, 1]
         );
     }

@@ -649,6 +649,7 @@ mod tests {
         vec![
             Listed {
                 finding: 0,
+                earlier: Vec::new(),
                 set: vec![("rec0000000".to_string(), 1)],
                 handles: vec![
                     ("R1".to_string(), Target::Record("rec0000000".to_string())),
@@ -657,6 +658,7 @@ mod tests {
             },
             Listed {
                 finding: 1,
+                earlier: Vec::new(),
                 set: Vec::new(),
                 handles: vec![("R2".to_string(), Target::Record("rec0000002".to_string()))],
             },

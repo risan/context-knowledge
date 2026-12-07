@@ -245,11 +245,13 @@ fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         progress.batch = Vec::new();
         progress.decided.fill(None);
         progress.judged_against.fill(None);
+        progress.judged_earlier.fill(None);
+        progress.align_snapshots();
         progress.rejudges = 0;
         progress.retarget.clear();
 
         let scope = session_scope(transaction, session_seq)?;
-        crate::store::jobs::decide(transaction, &mut progress, &scope)?;
+        crate::store::jobs::decide(transaction, None, &mut progress, &scope)?;
 
         let text = serde_json::to_string(&progress)
             .map_err(|error| StoreError::Data(format!("cannot serialize progress: {error}")))?;

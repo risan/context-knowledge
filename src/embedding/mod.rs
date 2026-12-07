@@ -381,6 +381,10 @@ impl Semantic {
             .map(|engine| Arc::clone(&engine.embedder))
     }
 
+    pub fn dims(&self) -> Option<usize> {
+        self.embedder().map(|embedder| embedder.dims())
+    }
+
     pub fn indexed(&self) -> i64 {
         self.engine
             .read()

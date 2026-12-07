@@ -9,6 +9,7 @@ use crate::api::{
     StepOutcome,
 };
 use crate::config::JobSettings;
+use crate::embedding::Semantic;
 use crate::extract::merge::{self, MergePlan, RecordRef};
 use crate::extract::output::{parse_extract, parse_judge};
 use crate::extract::prompt::{
@@ -182,8 +183,11 @@ fn load_session(conn: &Connection, seq: i64) -> Result<Option<JobSession>, Store
 }
 
 fn progress_of(row: &JobRow) -> Result<Progress, StoreError> {
-    serde_json::from_str(&row.progress)
-        .map_err(|error| StoreError::Data(format!("invalid job progress JSON: {error}")))
+    let mut progress: Progress = serde_json::from_str(&row.progress)
+        .map_err(|error| StoreError::Data(format!("invalid job progress JSON: {error}")))?;
+    progress.align_snapshots();
+
+    Ok(progress)
 }
 
 fn job_error(error: String) -> StoreError {
@@ -240,6 +244,7 @@ fn store_sets(records: &[Vec<StoredRecord>]) -> Vec<Vec<(String, i64)>> {
 
 fn candidate_records(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     findings: &[Finding],
     scope: &str,
 ) -> Result<Vec<Vec<StoredRecord>>, StoreError> {
@@ -247,6 +252,7 @@ fn candidate_records(
     for finding in findings {
         result.push(candidates(
             conn,
+            semantic,
             scope,
             &CandidateQuery::of(&finding.content),
             CANDIDATE_LIMIT,
@@ -427,17 +433,19 @@ struct BuiltItem {
     finding: usize,
     candidates: Vec<OwnedCandidate>,
     set: Vec<(String, i64)>,
+    earlier: Vec<usize>,
     handles: Vec<(String, Target)>,
 }
 
 fn build_judge_items(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     findings: &[Finding],
     progress: &Progress,
     undecided: &[usize],
     scope: &str,
 ) -> Result<Vec<BuiltItem>, StoreError> {
-    let records = candidate_records(conn, findings, scope)?;
+    let records = candidate_records(conn, semantic, findings, scope)?;
     let mut items = Vec::new();
     let mut handle_number = 0;
     for &index in undecided {
@@ -463,7 +471,8 @@ fn build_judge_items(
             handles.push((handle, target));
         }
 
-        let mut earlier = job_candidates(conn, findings, index, CANDIDATE_LIMIT)?;
+        let mut earlier = job_candidates(conn, semantic, findings, index, CANDIDATE_LIMIT)?;
+        let earlier_before_offers = earlier.clone();
         if let Some(retarget) = retarget {
             for offer in &retarget.offer {
                 if !earlier.contains(offer) {
@@ -492,6 +501,7 @@ fn build_judge_items(
                 .iter()
                 .map(|record| (record.id.clone(), record.version))
                 .collect(),
+            earlier: earlier_before_offers,
             handles,
         });
     }
@@ -625,11 +635,13 @@ fn apply_outcome(
 
 pub(crate) fn decide(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     progress: &mut Progress,
     scope: &str,
 ) -> Result<(), StoreError> {
-    fill_job_findings(conn, &progress.findings)?;
-    let records = candidate_records(conn, &progress.findings, scope)?;
+    fill_job_findings(conn, semantic, &progress.findings)?;
+    progress.align_snapshots();
+    let records = candidate_records(conn, semantic, &progress.findings, scope)?;
     for index in 0..progress.findings.len() {
         if progress.decided.get(index).cloned().flatten().is_some() {
             continue;
@@ -638,7 +650,7 @@ pub(crate) fn decide(
             .iter()
             .map(|record| (record.id.clone(), record.version))
             .collect();
-        let earlier = job_candidates(conn, &progress.findings, index, CANDIDATE_LIMIT)?;
+        let earlier = job_candidates(conn, semantic, &progress.findings, index, CANDIDATE_LIMIT)?;
         let exact_store = records[index]
             .iter()
             .find(|record| {
@@ -665,6 +677,7 @@ pub(crate) fn decide(
         if let Some(decision) = decision {
             progress.decided[index] = Some(decision);
             progress.judged_against[index] = Some(set);
+            progress.judged_earlier[index] = Some(earlier);
         }
     }
 
@@ -673,13 +686,15 @@ pub(crate) fn decide(
 
 fn final_check(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     row: &JobRow,
     progress: &mut Progress,
     session: &JobSession,
     now: Timestamp,
 ) -> Result<CheckOutcome, StoreError> {
-    fill_job_findings(conn, &progress.findings)?;
-    let records = candidate_records(conn, &progress.findings, &session.scope())?;
+    progress.align_snapshots();
+    fill_job_findings(conn, semantic, &progress.findings)?;
+    let records = candidate_records(conn, semantic, &progress.findings, &session.scope())?;
     let sets = store_sets(&records);
 
     let mut stale = false;
@@ -694,8 +709,18 @@ fn final_check(
             .cloned()
             .flatten()
             .unwrap_or_default();
-        if judged != sets[index] {
+        let dragged = progress
+            .judged_earlier
+            .get(index)
+            .cloned()
+            .flatten()
+            .unwrap_or_default();
+        let earlier_now =
+            job_candidates(conn, semantic, &progress.findings, index, CANDIDATE_LIMIT)?;
+        if judged != sets[index] || dragged != earlier_now {
             progress.decided[index] = None;
+            progress.judged_against[index] = None;
+            progress.judged_earlier[index] = None;
             stale = true;
         }
     }
@@ -751,6 +776,9 @@ fn final_check(
                 *decision = None;
             }
             if let Some(judged) = progress.judged_against.get_mut(*index) {
+                *judged = None;
+            }
+            if let Some(judged) = progress.judged_earlier.get_mut(*index) {
                 *judged = None;
             }
             progress.retarget.insert(*index, retarget.clone());
@@ -936,6 +964,7 @@ fn apply(
 
 fn claim_attempt(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     worker: &str,
     offers: &[ProviderOffer],
     settings: &JobSettings,
@@ -994,8 +1023,8 @@ fn claim_attempt(
             if turns.is_empty() {
                 progress.next_turn = to_turn;
                 write_progress(conn, row.id, &progress)?;
-                decide(conn, &mut progress, &session.scope())?;
-                let outcome = final_check(conn, &row, &mut progress, &session, now)?;
+                decide(conn, semantic, &mut progress, &session.scope())?;
+                let outcome = final_check(conn, semantic, &row, &mut progress, &session, now)?;
                 apply_outcome(conn, &mut row, &progress, outcome, now)?;
 
                 return Ok(ClaimAttempt::Again);
@@ -1024,16 +1053,17 @@ fn claim_attempt(
                 .filter(|index| progress.decided.get(*index).cloned().flatten().is_none())
                 .collect();
             if undecided.is_empty() {
-                decide(conn, &mut progress, &session.scope())?;
-                let outcome = final_check(conn, &row, &mut progress, &session, now)?;
+                decide(conn, semantic, &mut progress, &session.scope())?;
+                let outcome = final_check(conn, semantic, &row, &mut progress, &session, now)?;
                 apply_outcome(conn, &mut row, &progress, outcome, now)?;
 
                 return Ok(ClaimAttempt::Again);
             }
 
-            fill_job_findings(conn, &progress.findings)?;
+            fill_job_findings(conn, semantic, &progress.findings)?;
             let built = build_judge_items(
                 conn,
+                semantic,
                 &progress.findings,
                 &progress,
                 &undecided,
@@ -1081,6 +1111,7 @@ fn claim_attempt(
                 batch.push(Listed {
                     finding: built[position].finding,
                     set: built[position].set.clone(),
+                    earlier: built[position].earlier.clone(),
                     handles: built[position].handles.clone(),
                 });
                 selected.push(position);
@@ -1258,10 +1289,18 @@ impl Store {
         now: Timestamp,
     ) -> Result<Option<ClaimedStep>, StoreError> {
         self.job_tick(settings, now)?;
+        let semantic = self.semantic.clone();
 
         loop {
             let transaction = self.conn.unchecked_transaction()?;
-            let attempt = claim_attempt(&transaction, worker, offers, settings, now)?;
+            let attempt = claim_attempt(
+                &transaction,
+                semantic.as_deref(),
+                worker,
+                offers,
+                settings,
+                now,
+            )?;
             transaction.commit()?;
             match attempt {
                 ClaimAttempt::Claimed(step) => return Ok(Some(*step)),
@@ -1290,6 +1329,7 @@ impl Store {
             return Err(job_error(format!("job {job} has no session")));
         };
         let mut progress = progress_of(&row)?;
+        let semantic = self.semantic.clone();
 
         if output.len() > MAX_STEP_OUTPUT {
             let outcome = set_failed(
@@ -1306,6 +1346,7 @@ impl Store {
         let outcome = if row.step == "extract" {
             submit_extract(
                 &transaction,
+                semantic.as_deref(),
                 &mut row,
                 &mut progress,
                 &session,
@@ -1316,6 +1357,7 @@ impl Store {
         } else {
             submit_judge(
                 &transaction,
+                semantic.as_deref(),
                 &mut row,
                 &mut progress,
                 &session,
@@ -1504,6 +1546,7 @@ impl Store {
 #[allow(clippy::too_many_arguments)]
 fn submit_extract(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     row: &mut JobRow,
     progress: &mut Progress,
     session: &JobSession,
@@ -1535,6 +1578,7 @@ fn submit_extract(
     for _ in 0..added {
         progress.decided.push(None);
         progress.judged_against.push(None);
+        progress.judged_earlier.push(None);
     }
     progress.summary = Some(parsed.summary);
     progress.rejected += parsed.rejected;
@@ -1576,14 +1620,15 @@ fn submit_extract(
         });
     }
 
-    decide(conn, progress, &session.scope())?;
-    let outcome = final_check(conn, row, progress, session, now)?;
+    decide(conn, semantic, progress, &session.scope())?;
+    let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn submit_judge(
     conn: &Connection,
+    semantic: Option<&Semantic>,
     row: &mut JobRow,
     progress: &mut Progress,
     session: &JobSession,
@@ -1599,7 +1644,8 @@ fn submit_judge(
         }
     };
 
-    let records = candidate_records(conn, &progress.findings, &session.scope())?;
+    fill_job_findings(conn, semantic, &progress.findings)?;
+    let records = candidate_records(conn, semantic, &progress.findings, &session.scope())?;
     let sets = store_sets(&records);
     let mut undecided = false;
     for (index, decision) in decisions {
@@ -1610,7 +1656,9 @@ fn submit_judge(
         if index >= progress.findings.len() {
             continue;
         }
-        if sets[index] != listed.set {
+        let earlier_now =
+            job_candidates(conn, semantic, &progress.findings, index, CANDIDATE_LIMIT)?;
+        if sets[index] != listed.set || earlier_now != listed.earlier {
             undecided = true;
             continue;
         }
@@ -1619,6 +1667,9 @@ fn submit_judge(
         }
         if let Some(judged) = progress.judged_against.get_mut(index) {
             *judged = Some(sets[index].clone());
+        }
+        if let Some(judged) = progress.judged_earlier.get_mut(index) {
+            *judged = Some(listed.earlier.clone());
         }
         progress.retarget.remove(&index);
     }
@@ -1638,7 +1689,7 @@ fn submit_judge(
     }
     progress.batch = Vec::new();
 
-    let outcome = final_check(conn, row, progress, session, now)?;
+    let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
 }
 
@@ -1651,6 +1702,7 @@ mod tests {
     use super::*;
     use crate::api::{ClaimedStep, JobState, ProviderOffer, StepOutcome};
     use crate::config::JobSettings;
+    use crate::embedding::Semantic;
     use crate::extract::prompt::{EXTRACT_SYSTEM, JUDGE_SYSTEM};
     use crate::model::{Author, Harness, RecordContent, RecordState, Source, Turn};
     use crate::store::Store;
@@ -3369,6 +3421,314 @@ mod tests {
         }
 
         claim_at(store, settings, judge_offers, now).unwrap()
+    }
+
+    fn hybrid_semantic() -> std::sync::Arc<Semantic> {
+        let concepts: Vec<Vec<String>> = vec![
+            vec!["deploy", "deploys", "rilis", "produksi"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            vec!["monday", "senin"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            vec!["day", "hari"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        ];
+
+        Semantic::with_embedder(std::sync::Arc::new(
+            crate::embedding::test_hash::TestHash::new(&concepts),
+        ))
+    }
+
+    fn embed_all(store: &mut Store, semantic: &std::sync::Arc<Semantic>) {
+        store.set_semantic(std::sync::Arc::clone(semantic));
+        loop {
+            match store.embed_pending(semantic, 256).unwrap() {
+                crate::store::vectors::EmbedRun::Applied { read: 0, .. } => break,
+                crate::store::vectors::EmbedRun::Applied { .. } => continue,
+                crate::store::vectors::EmbedRun::NoEmbedder => panic!("no embedder"),
+                crate::store::vectors::EmbedRun::Panicked(message) => {
+                    panic!("embedding panicked: {message}");
+                }
+            }
+        }
+    }
+
+    fn push_finding(progress: &mut Progress, title: &str, body: &str) {
+        progress.findings.push(Finding {
+            content: RecordContent {
+                kind: "fact".to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+                aliases: Vec::new(),
+                scope: "global".to_string(),
+                valid_from: None,
+                valid_until: None,
+            }
+            .normalize()
+            .unwrap(),
+            links: Vec::new(),
+            quotes: Vec::new(),
+            confirmed: false,
+        });
+        progress.decided.push(None);
+        progress.judged_against.push(None);
+    }
+
+    #[test]
+    fn reworded_finding_goes_to_judge_with_the_record() {
+        let mut store = Store::open_in_memory().unwrap();
+        let semantic = hybrid_semantic();
+        embed_all(&mut store, &semantic);
+        seed_record(
+            &mut store,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        embed_all(&mut store, &semantic);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("Rilis produksi tiap Senin")],
+        );
+        let settings = settings();
+        let offers = offers(&[("fake", 100_000)]);
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "Rilis produksi tiap Senin",
+                "Rilis ke produksi dilakukan setiap hari Senin.",
+                json!([quote_json(0, "Rilis produksi tiap Senin", true)])
+            )]),
+        );
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "extract");
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T3));
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "judge");
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let handles: Vec<&str> = prompt["findings"][0]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|candidate| candidate["record"].as_str())
+            .collect();
+        assert!(handles.contains(&"R1"), "{handles:?}");
+        let candidate_title = prompt["findings"][0]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["record"] == "R1")
+            .map(|candidate| candidate["title"].as_str().unwrap_or_default());
+        assert_eq!(candidate_title, Some("Deploy day is Monday"));
+    }
+
+    #[test]
+    fn final_check_rejudges_when_earlier_candidates_appear() {
+        let mut store = Store::open_in_memory().unwrap();
+        let semantic = hybrid_semantic();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("one"), assistant("two")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let row = load_job(&store.conn, 1).unwrap().unwrap();
+        let session = load_session(&store.conn, row.session_seq.unwrap())
+            .unwrap()
+            .unwrap();
+        let mut progress = Progress::start(0);
+        push_finding(
+            &mut progress,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+        );
+        push_finding(
+            &mut progress,
+            "Rilis produksi tiap Senin",
+            "Rilis ke produksi dilakukan setiap hari Senin.",
+        );
+
+        decide(&store.conn, None, &mut progress, "global").unwrap();
+        assert_eq!(
+            progress.decided,
+            vec![Some(Decision::New), Some(Decision::New)]
+        );
+        assert_eq!(progress.judged_earlier.len(), 2);
+
+        let outcome = final_check(
+            &store.conn,
+            Some(&semantic),
+            &row,
+            &mut progress,
+            &session,
+            at(T3),
+        )
+        .unwrap();
+
+        match outcome {
+            CheckOutcome::Pending { step, .. } => assert_eq!(step, "judge"),
+            other => panic!(
+                "unexpected {:?}",
+                matches!(other, CheckOutcome::Done { .. })
+            ),
+        }
+        assert_eq!(progress.decided[0], Some(Decision::New));
+        assert_eq!(progress.decided[1], None);
+
+        let undecided = [1];
+        let built = build_judge_items(
+            &store.conn,
+            Some(&semantic),
+            &progress.findings,
+            &progress,
+            &undecided,
+            "global",
+        )
+        .unwrap();
+        let handles: Vec<&str> = built[0]
+            .handles
+            .iter()
+            .map(|(handle, _)| handle.as_str())
+            .collect();
+        assert!(handles.contains(&"F0"), "{handles:?}");
+    }
+
+    #[test]
+    fn same_engine_state_keeps_decisions() {
+        for use_semantic in [false, true] {
+            let mut store = Store::open_in_memory().unwrap();
+            let semantic = hybrid_semantic();
+            seed_session(
+                &mut store,
+                Harness::Claude,
+                "s1",
+                None,
+                &[user("one"), assistant("two")],
+            );
+            let settings = settings();
+            store.job_tick(&settings, at(T2)).unwrap();
+            let row = load_job(&store.conn, 1).unwrap().unwrap();
+            let session = load_session(&store.conn, row.session_seq.unwrap())
+                .unwrap()
+                .unwrap();
+            let mut progress = Progress::start(0);
+            push_finding(&mut progress, "Kafka retention notes", "seven days");
+            push_finding(&mut progress, "Redis session ttl", "two hours");
+            let semantic_ref = use_semantic.then_some(semantic.as_ref());
+
+            decide(&store.conn, semantic_ref, &mut progress, "global").unwrap();
+            assert_eq!(progress.rejudges, 0);
+            let outcome = final_check(
+                &store.conn,
+                semantic_ref,
+                &row,
+                &mut progress,
+                &session,
+                at(T3),
+            )
+            .unwrap();
+
+            assert!(matches!(outcome, CheckOutcome::Done { .. }));
+            assert_eq!(progress.rejudges, 0);
+        }
+    }
+
+    #[test]
+    fn align_snapshots_pads_old_progress() {
+        let mut progress = Progress::start(0);
+        push_finding(&mut progress, "one", "body");
+        push_finding(&mut progress, "two", "body");
+        push_finding(&mut progress, "three", "body");
+        progress.judged_earlier.clear();
+
+        progress.align_snapshots();
+
+        assert_eq!(progress.judged_earlier, vec![None, None, None]);
+        progress.judged_earlier[0] = Some(vec![0]);
+        progress.align_snapshots();
+        assert_eq!(progress.judged_earlier[0], Some(vec![0]));
+    }
+
+    #[test]
+    fn old_progress_resumes_to_done() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("one"), assistant("two")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let mut progress = Progress::start(0);
+        push_finding(&mut progress, "first finding", "alpha");
+        push_finding(&mut progress, "second finding", "beta");
+        let mut value = serde_json::to_value(&progress).unwrap();
+        value.as_object_mut().unwrap().remove("judged_earlier");
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = ?1, step = 'extract' WHERE id = 1",
+                params![value.to_string()],
+            )
+            .unwrap();
+        let offers = offers(&[("fake", 100_000)]);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "extract");
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "third finding",
+                "gamma",
+                json!([quote_json(0, "one", true)])
+            )]),
+        );
+        let mut outcome = submit_at(&mut store, &step, &output, &settings, at(T3));
+        for _ in 0..3 {
+            if outcome.state == JobState::Done {
+                break;
+            }
+            assert_eq!(outcome.step, "judge", "{:?}", outcome.message);
+            let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let decisions: Vec<Value> = prompt["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| decision_json(item["finding"].as_i64().unwrap() as usize, "new", None))
+                .collect();
+            outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(Value::Array(decisions)),
+                &settings,
+                at(T3),
+            );
+        }
+
+        assert_eq!(outcome.state, JobState::Done, "{:?}", outcome.message);
+        let records = all_records(&store);
+        assert_eq!(records.len(), 3);
     }
 
     #[test]
