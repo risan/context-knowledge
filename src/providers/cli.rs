@@ -213,10 +213,12 @@ fn supervise(mut child: Child, input: &str, timeout_secs: u64) -> Result<Finishe
     let (sender, receiver) = mpsc::channel();
 
     let input = input.to_string();
+    let (written_sender, written) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         if let Some(mut stdin) = stdin {
             let _ = stdin.write_all(input.as_bytes());
         }
+        let _ = written_sender.send(());
     });
     let pipes: Vec<(bool, Box<dyn Read + Send>)> =
         vec![(true, Box::new(stdout)), (false, Box::new(stderr))];
@@ -245,6 +247,12 @@ fn supervise(mut child: Child, input: &str, timeout_secs: u64) -> Result<Finishe
                 .map_err(|error| format!("cannot poll {pid}: {error}"))?;
         }
         if status.is_some() && readers == 2 {
+            // The CLI exited with its prompt not fully read: a descendant still
+            // holds stdin. End the group so the writer and that descendant go.
+            if written.try_recv().is_err() {
+                kill_group(pid);
+                let _ = written.recv_timeout(Duration::from_secs(2));
+            }
             break;
         }
         if Instant::now() >= deadline {

@@ -487,6 +487,49 @@ fn codex_answer_over_8_mib_is_an_error() {
 }
 
 #[test]
+fn descendant_holding_stdin_is_stopped_after_the_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let bg_file = home.path().join("bgpid");
+    let script = bin.join("claude");
+    // The CLI answers without reading stdin; a background child keeps stdin open.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec 3<&0\nsh -c 'echo $$ > \"{bg}\"; exec sleep 30' <&3 >/dev/null 2>&1 &\n\
+             while [ ! -s \"{bg}\" ]; do sleep 0.05; done\n\
+             printf '%s' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}}'\n",
+            bg = bg_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let stub = StubCli::install(&home.path().join("unused"), "claude");
+    let mut provider = cli_provider(ProviderKind::Claude, &stub, None);
+    provider.command = Some(script.display().to_string());
+    let step = ClaimedStep {
+        prompt: "p".repeat(1024 * 1024),
+        ..timed_step(20)
+    };
+    let started = Instant::now();
+
+    let answer = run_step(&provider, &step, Some(&home.path().join("jobs"))).unwrap();
+
+    assert_eq!(answer, "ok");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let bgpid: u32 = std::fs::read_to_string(&bg_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        gone_or_zombie(bgpid),
+        "the descendant {bgpid} is still running"
+    );
+}
+
+#[test]
 fn cli_output_over_8_mib_is_an_error() {
     let home = tempfile::tempdir().unwrap();
     let stub = StubCli::install(&home.path().join("bin"), "claude");
