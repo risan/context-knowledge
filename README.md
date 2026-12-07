@@ -315,6 +315,9 @@ systemctl --user enable --now ck-worker.service
 
   ck checks the home before every run and at `ck worker` start, and refuses to
   run otherwise.
+- These flags were probed on `claude` 2.1.337 and `codex` 0.174.0. A CLI
+  version that drops or renames one fails the step with the CLI's error; the
+  job is then `failed` and visible in `ck status`.
 
 ## Exit codes
 
