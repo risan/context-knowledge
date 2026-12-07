@@ -7,10 +7,24 @@ pub mod privacy;
 pub mod scope;
 pub mod state;
 
-use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
-use crate::model::Harness;
+use jiff::{Timestamp, Unit};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::api::{
+    CollectRunReport, HarnessRunReport, RunResult, SessionUpload, SkipCounts, UnknownFormatSession,
+};
+use crate::client::{Client, ClientError};
+use crate::config::{CollectConfig, LocalPaths};
+use crate::model::{self, Author, Harness, Turn};
+
+use self::privacy::{PrivateScan, clean_turn};
+use self::scope::{Identities, MAX_WALK_DIRS, ScopeRules, SkipReason, ancestors, repos_under};
+use self::state::{CollectState, Position, RunLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHeader {
@@ -23,15 +37,6 @@ pub struct SessionHeader {
     pub repo_hint: Option<String>,
     pub child: bool,
 }
-
-use std::path::PathBuf;
-
-use jiff::Unit;
-use serde::Deserializer;
-use serde::de::{self, SeqAccess, Visitor};
-
-use crate::api::UnknownFormatSession;
-use crate::model::{Author, Turn};
 
 pub const IN_MEMORY_LINE: u64 = 8 * 1024 * 1024;
 pub const READ_CHUNK_TURNS: usize = 2000;
@@ -273,21 +278,6 @@ pub(crate) fn tool_text(name: Option<&str>, input: Option<&serde_json::Value>) -
 
     Some(text)
 }
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
-
-use crate::api::{CollectRunReport, HarnessRunReport, RunResult, SessionUpload, SkipCounts};
-use crate::client::{Client, ClientError};
-use crate::config::{CollectConfig, LocalPaths};
-use crate::model;
-
-use self::privacy::{PrivateScan, clean_turn};
-use self::scope::{
-    Identities, MAX_WALK_DIRS, PathForms, ScopeRules, SkipReason, ancestors, forms_under,
-    repos_under,
-};
-use self::state::{CollectState, Position, RunLock};
 
 const MAX_BATCH_TURNS: usize = 500;
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -354,7 +344,9 @@ pub fn checkpoint(start: &Position, records: &[AckRecord], read_end: i64, acked:
             None
         };
     }
-    if all_covered && !records.is_empty() {
+    // Every turn of the read is covered, so the offset moves past the records
+    // and past whatever the read skipped (malformed or ignored records).
+    if all_covered {
         offset = read_end;
     }
 
@@ -686,7 +678,7 @@ pub fn run(
         .flat_map(|(_, discovery)| discovery.unknown.iter().cloned())
         .collect();
 
-    'sessions: for (harness, found, identity, initial) in candidates {
+    for (harness, found, identity, initial) in candidates {
         let harness_index = harness_runs
             .iter()
             .position(|(report, _)| report.harness == harness)
@@ -770,7 +762,13 @@ pub fn run(
                             uploaded_turns += response.accepted;
                         }
                         let next = checkpoint(&start, &records, read.end, known - start.turns);
-                        state.save_position(harness, &found.header.native_id, &next)?;
+                        if let Err(error) =
+                            state.save_position(harness, &found.header.native_id, &next)
+                        {
+                            aborted = Some(error);
+
+                            break 'read;
+                        }
                     }
                     Err(ClientError::Rejected {
                         status: 400,
@@ -787,7 +785,7 @@ pub fn run(
                     Err(error) => {
                         aborted = Some(client_message(client, error));
 
-                        break 'sessions;
+                        break 'read;
                     }
                 }
             }
@@ -800,31 +798,37 @@ pub fn run(
                     version: Some(version.clone()),
                 });
                 let next = checkpoint(&start, &records, read.end, known - start.turns);
-                state.save_position(harness, &found.header.native_id, &next)?;
+                if let Err(error) = state.save_position(harness, &found.header.native_id, &next) {
+                    aborted = Some(error);
+                }
 
                 break;
             }
 
             let next = checkpoint(&start, &records, read.end, known - start.turns);
-            state.save_position(harness, &found.header.native_id, &next)?;
+            if let Err(error) = state.save_position(harness, &found.header.native_id, &next) {
+                aborted = Some(error);
+
+                break;
+            }
             if !read.more || next.offset == start.offset {
                 break;
             }
             start = next;
         }
 
-        if aborted.is_some() {
-            break;
-        }
         if session_uploaded {
             uploaded_sessions += 1;
         }
         harness_runs[harness_index].0.sessions += 1;
         harness_runs[harness_index].0.turns += session_turns;
         harness_runs[harness_index].0.malformed += session_malformed;
+        if aborted.is_some() {
+            break;
+        }
     }
 
-    let summary = RunSummary {
+    let mut summary = RunSummary {
         harnesses: harness_runs.into_iter().map(|(report, _)| report).collect(),
         skipped,
         unknown_format_sessions,
@@ -832,34 +836,26 @@ pub fn run(
         uploaded_sessions,
         uploaded_turns,
         refused,
-        aborted: aborted.clone(),
+        aborted,
     };
     let report = run_report(&summary, now, model::now(), options.history, setup_at);
     state.save_last_run(&report)?;
     if let Err(error) = client.report_collect_run(&report) {
         let message = client_message(client, error);
         state.mark_undelivered(&message)?;
-
-        return Err(match aborted {
-            Some(aborted) => {
-                format!("{aborted}; cannot report the run to the server: {message}")
-            }
-            None => format!("cannot report the run to the server: {message}"),
+        // The report is built; the delivery failure is told through `aborted`,
+        // so the caller still prints the summary before the error (C10).
+        let failure = format!("cannot report the run to the server: {message}");
+        summary.aborted = Some(match summary.aborted.take() {
+            Some(aborted) => format!("{aborted}; {failure}"),
+            None => failure,
         });
+
+        return Ok(summary);
     }
     state.mark_delivered()?;
 
     Ok(summary)
-}
-
-#[allow(dead_code)]
-fn path_forms(path: &Path) -> PathForms {
-    PathForms::of(path)
-}
-
-#[allow(dead_code)]
-fn under(path: &PathForms, root: &PathForms) -> bool {
-    forms_under(path, root)
 }
 
 #[cfg(test)]
@@ -928,6 +924,11 @@ mod tests {
         assert_eq!(all.offset, 35);
         assert_eq!(all.turns, 5);
         assert_eq!(all.carry, None);
+
+        // A read of only skipped records (malformed or ignored) still moves on.
+        let skipped_only = checkpoint(&start, &[], 42, 0);
+        assert_eq!(skipped_only.offset, 42);
+        assert_eq!(skipped_only.turns, 0);
     }
 
     #[test]
