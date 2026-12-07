@@ -2,6 +2,7 @@ pub mod output;
 pub mod password;
 pub mod read_commands;
 pub mod server_commands;
+pub mod write_commands;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,6 +64,37 @@ pub enum Command {
         id: String,
         #[arg(long)]
         json: bool,
+    },
+    Add {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        body: String,
+        #[arg(long = "alias")]
+        alias: Vec<String>,
+        #[arg(long)]
+        global: bool,
+        #[arg(long = "valid-from")]
+        valid_from: Option<String>,
+        #[arg(long = "valid-until")]
+        valid_until: Option<String>,
+    },
+    Confirm {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Restore {
+        id: String,
+        version: i64,
+    },
+    Link {
+        id: String,
+        #[arg(value_name = "type")]
+        link_type: String,
+        target: String,
     },
 }
 
@@ -190,6 +222,37 @@ pub fn run() -> ExitCode {
         Command::Related { id, json } => {
             with_client(|client| read_commands::related(client, &id, json))
         }
+        Command::Add {
+            kind,
+            title,
+            body,
+            alias,
+            global,
+            valid_from,
+            valid_until,
+        } => with_client(|client| {
+            write_commands::add(
+                client,
+                kind,
+                title,
+                body,
+                alias,
+                global,
+                valid_from,
+                valid_until,
+            )
+        }),
+        Command::Confirm { id, note } => {
+            with_client(|client| write_commands::confirm(client, &id, note))
+        }
+        Command::Restore { id, version } => {
+            with_client(|client| write_commands::restore(client, &id, version))
+        }
+        Command::Link {
+            id,
+            link_type,
+            target,
+        } => with_client(|client| write_commands::link(client, &id, &link_type, &target)),
     };
 
     match result {
