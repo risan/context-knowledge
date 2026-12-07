@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::ErrorBody;
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, check_listen_address};
 use crate::server::owner::OwnerGate;
 use crate::store::{Store, StoreError};
 
@@ -174,6 +174,14 @@ pub fn router(state: AppState) -> Router {
 }
 
 pub fn serve(config: ServerConfig) -> Result<(), String> {
+    // ServerConfig fields are public, so check again here: never all interfaces (D14).
+    if config.listen.is_empty() {
+        return Err("no listen address configured; set listen or pass --listen".to_string());
+    }
+    for address in &config.listen {
+        check_listen_address(address)?;
+    }
+
     let store = Store::open(&config.db)
         .map_err(|error| format!("cannot open database {}: {error}", config.db.display()))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -241,5 +249,33 @@ async fn terminate_signal() {
             terminate.recv().await;
         }
         Err(_) => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(listen: &[&str], db: &std::path::Path) -> ServerConfig {
+        ServerConfig {
+            listen: listen.iter().map(|entry| entry.parse().unwrap()).collect(),
+            db: db.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn serve_checks_listen_addresses_before_opening_the_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("ck.db");
+
+        let error = serve(config(&[], &db)).unwrap_err();
+        assert!(error.contains("no listen address"), "{error}");
+
+        for wildcard in ["0.0.0.0:0", "[::]:0", "[::ffff:0.0.0.0]:0"] {
+            let error = serve(config(&[wildcard], &db)).unwrap_err();
+            assert!(error.contains("all interfaces"), "{wildcard}: {error}");
+        }
+
+        assert!(!db.exists());
     }
 }

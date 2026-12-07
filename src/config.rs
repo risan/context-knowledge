@@ -137,6 +137,11 @@ pub fn resolve_db_path(
     xdg_data_home: Option<&str>,
 ) -> Result<PathBuf, String> {
     if let Some(db) = db_flag {
+        // An explicit --config must still exist and parse, as it must for serve.
+        if let Some(path) = config_path {
+            read_file(path, true)?;
+        }
+
         return Ok(db.to_path_buf());
     }
 
@@ -202,6 +207,16 @@ fn read_file(path: &Path, required: bool) -> Result<FileConfig, String> {
     }
 }
 
+pub fn check_listen_address(address: &SocketAddr) -> Result<(), String> {
+    if address.ip().to_canonical().is_unspecified() {
+        return Err(format!(
+            "refusing to listen on all interfaces ({address}); configure a LAN or Tailscale address"
+        ));
+    }
+
+    Ok(())
+}
+
 fn parse_listen(entries: &[String], path: &Path) -> Result<Vec<SocketAddr>, String> {
     if entries.is_empty() {
         return Err(format!(
@@ -215,11 +230,7 @@ fn parse_listen(entries: &[String], path: &Path) -> Result<Vec<SocketAddr>, Stri
         let address: SocketAddr = entry
             .parse()
             .map_err(|_| format!("invalid listen address {entry:?}: expected ip:port"))?;
-        if address.ip().to_canonical().is_unspecified() {
-            return Err(format!(
-                "refusing to listen on all interfaces ({address}); configure a LAN or Tailscale address"
-            ));
-        }
+        check_listen_address(&address)?;
         addresses.push(address);
     }
 
@@ -337,6 +348,22 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.db, PathBuf::from("flag.db"));
+    }
+
+    #[test]
+    fn admin_db_flag_still_requires_an_explicit_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.toml");
+        let db = PathBuf::from("flag.db");
+
+        let error = resolve_db_path(Some(&db), Some(&missing), None, None, None).unwrap_err();
+        assert!(error.contains("missing.toml"), "{error}");
+
+        let path = write_config(temp.path(), "db = \"from-file.db\"\n");
+        assert_eq!(
+            resolve_db_path(Some(&db), Some(&path), None, None, None).unwrap(),
+            db
+        );
     }
 
     #[test]
