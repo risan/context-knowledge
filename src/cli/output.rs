@@ -1,0 +1,547 @@
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+
+use crate::api::{Direction, RecordView, RelatedItem, SearchHit, StatusResponse};
+use crate::model::{Author, Source, Status};
+
+fn timestamp_text(timestamp: Timestamp) -> String {
+    timestamp.to_string()
+}
+
+pub(crate) fn bound_text(timestamp: Timestamp) -> String {
+    let zoned = timestamp.to_zoned_datetime(TimeZone::UTC);
+    if zoned.hour() == 0
+        && zoned.minute() == 0
+        && zoned.second() == 0
+        && zoned.subsec_nanosecond() == 0
+    {
+        zoned.date().to_string()
+    } else {
+        timestamp_text(timestamp)
+    }
+}
+
+pub fn window_text(from: Option<Timestamp>, until: Option<Timestamp>) -> Option<String> {
+    if from.is_none() && until.is_none() {
+        return None;
+    }
+
+    let from = from.map(bound_text).unwrap_or_default();
+    let until = until.map(bound_text).unwrap_or_default();
+
+    Some(format!("{from}..{until}"))
+}
+
+pub fn status_label(status: Status, from: Option<Timestamp>, until: Option<Timestamp>) -> String {
+    match window_text(from, until) {
+        Some(window) => format!("[{} valid {window}]", status.as_str()),
+        None => format!("[{}]", status.as_str()),
+    }
+}
+
+pub fn search_line(hit: &SearchHit) -> String {
+    let mut line = format!(
+        "{} {} {} {}",
+        hit.id,
+        status_label(hit.status, hit.valid_from, hit.valid_until),
+        hit.scope,
+        hit.title
+    );
+    if !hit.snippet.is_empty() {
+        line.push_str(&format!(" — {}", hit.snippet));
+    }
+
+    line
+}
+
+pub fn record_line(view: &RecordView, changed: bool) -> String {
+    let mut line = format!(
+        "{} v{} {} {} {}",
+        view.id,
+        view.version,
+        status_label(view.status, view.valid_from, view.valid_until),
+        view.scope,
+        view.title
+    );
+    if !changed {
+        line.push_str(" (unchanged)");
+    }
+
+    line
+}
+
+pub fn related_line(item: &RelatedItem) -> String {
+    let arrow = match item.direction {
+        Direction::Out => "->",
+        Direction::In => "<-",
+    };
+
+    format!(
+        "{arrow} {} {} {} {} {}",
+        item.link_type,
+        item.id,
+        status_label(item.status, item.valid_from, item.valid_until),
+        item.scope,
+        item.title
+    )
+}
+
+fn author_text(author: Author) -> &'static str {
+    match author {
+        Author::User => "user",
+        Author::Assistant => "assistant",
+        Author::Tool => "tool",
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn source_lines(source: &Source) -> Vec<String> {
+    match source {
+        Source::Client { device, added_at } => {
+            vec![format!(
+                "client {device}, added {}",
+                timestamp_text(*added_at)
+            )]
+        }
+        Source::Owner { note, added_at } => {
+            let line = format!("owner, added {}", timestamp_text(*added_at));
+            match note {
+                Some(note) => vec![format!("{line}: {note}")],
+                None => vec![line],
+            }
+        }
+        Source::Session {
+            harness,
+            session,
+            quotes,
+            added_at,
+        } => {
+            let mut lines = vec![format!(
+                "session {harness}/{session}, added {}",
+                timestamp_text(*added_at)
+            )];
+            for quote in quotes {
+                let at = quote
+                    .at
+                    .map(timestamp_text)
+                    .unwrap_or_else(|| "unknown time".to_string());
+                lines.push(format!(
+                    "  > [{} {at}] {}",
+                    author_text(quote.author),
+                    collapse_whitespace(&quote.text)
+                ));
+            }
+
+            lines
+        }
+        Source::RepoCheck {
+            repo,
+            commit,
+            paths,
+            result,
+            added_at,
+        } => vec![format!(
+            "repo check {repo} at {commit}: {result} (paths: {}), added {}",
+            paths.join(", "),
+            timestamp_text(*added_at)
+        )],
+    }
+}
+
+fn push_sources(text: &mut String, sources: &[Source], heading_indent: &str) {
+    if sources.is_empty() {
+        text.push_str(&format!("{heading_indent}sources: none\n"));
+
+        return;
+    }
+
+    text.push_str(&format!("{heading_indent}sources:\n"));
+    let indent = format!("{heading_indent}  ");
+    for source in sources {
+        for (index, line) in source_lines(source).into_iter().enumerate() {
+            if index == 0 {
+                text.push_str(&format!("{indent}- {line}\n"));
+            } else {
+                text.push_str(&format!("{indent}{line}\n"));
+            }
+        }
+    }
+}
+
+pub fn record_text(view: &RecordView) -> String {
+    let mut text = String::new();
+    let mut header = format!(
+        "{} v{} {}",
+        view.id,
+        view.version,
+        status_label(view.status, view.valid_from, view.valid_until)
+    );
+    if view.version < view.current_version {
+        header.push_str(&format!(" (current: v{})", view.current_version));
+    }
+    text.push_str(&header);
+    text.push('\n');
+    text.push_str(&format!("title: {}\n", view.title));
+    text.push_str(&format!("kind: {}\n", view.kind));
+    text.push_str(&format!("scope: {}\n", view.scope));
+    if !view.aliases.is_empty() {
+        text.push_str(&format!("aliases: {}\n", view.aliases.join(", ")));
+    }
+    if let Some(window) = window_text(view.valid_from, view.valid_until) {
+        text.push_str(&format!("valid: {window}\n"));
+    }
+    let device = view
+        .updated_by
+        .device
+        .clone()
+        .unwrap_or_else(|| "server".to_string());
+    let action = match (
+        view.updated_by.action.as_str(),
+        view.updated_by.restored_from,
+    ) {
+        ("restore", Some(version)) => format!("restore from v{version}"),
+        (action, _) => action.to_string(),
+    };
+    text.push_str(&format!(
+        "updated: {} by {device} ({action})\n",
+        timestamp_text(view.updated_at)
+    ));
+    text.push_str(&format!("created: {}\n", timestamp_text(view.created_at)));
+    if !view.body.is_empty() {
+        text.push('\n');
+        text.push_str(&view.body);
+        text.push('\n');
+    }
+    push_sources(&mut text, &view.sources, "");
+    if !view.links.is_empty() {
+        text.push_str("links:\n");
+        for link in &view.links {
+            text.push_str(&format!(
+                "  - {} -> {} [{}] {}\n",
+                link.link_type,
+                link.target,
+                link.status.as_str(),
+                link.title
+            ));
+        }
+    }
+    if view.status == Status::Conflict {
+        if view.conflict_with.is_empty() {
+            text.push_str("conflict with: no linked record\n");
+        } else {
+            text.push_str("conflict with:\n");
+        }
+        for side in &view.conflict_with {
+            text.push_str(&format!(
+                "  - {} v{} {} {} {}\n",
+                side.id,
+                side.version,
+                status_label(side.status, side.valid_from, side.valid_until),
+                side.scope,
+                side.title
+            ));
+            for line in side.body.lines() {
+                text.push_str(&format!("    {line}\n"));
+            }
+            push_sources(&mut text, &side.sources, "    ");
+        }
+    }
+
+    text
+}
+
+pub fn status_text(server: &str, status: &StatusResponse, client_version: &str) -> String {
+    let counts = &status.records;
+
+    format!(
+        "server: {server} (reachable)\n\
+         server version: {}\n\
+         client version: {client_version}\n\
+         device: {}\n\
+         records: {} total; unverified {}, confirmed {}, outdated {}, conflict {}, archived {}",
+        status.server_version,
+        status.device,
+        counts.total,
+        counts.unverified,
+        counts.confirmed,
+        counts.outdated,
+        counts.conflict,
+        counts.archived
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+
+    use super::*;
+    use crate::api::{
+        ConflictSide, Direction, LinkView, RecordCounts, RecordView, RelatedItem, SearchHit,
+        StatusResponse, UpdatedBy,
+    };
+    use crate::model::{Author, Quote, Source, Status};
+
+    fn ts(text: &str) -> Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn hit() -> SearchHit {
+        SearchHit {
+            id: "abcdefghjk".to_string(),
+            version: 1,
+            status: Status::Unverified,
+            scope: "global".to_string(),
+            kind: "fact".to_string(),
+            title: "Deploy policy".to_string(),
+            snippet: "deploys weekly".to_string(),
+            match_kind: crate::api::MatchKind::Keyword,
+            valid_from: None,
+            valid_until: None,
+        }
+    }
+
+    fn related(direction: Direction) -> RelatedItem {
+        RelatedItem {
+            direction,
+            link_type: "consumes".to_string(),
+            id: "0123456789".to_string(),
+            title: "Other".to_string(),
+            status: Status::Unverified,
+            scope: "global".to_string(),
+            valid_from: None,
+            valid_until: None,
+        }
+    }
+
+    fn view() -> RecordView {
+        RecordView {
+            id: "abcdefghjk".to_string(),
+            version: 2,
+            current_version: 2,
+            kind: "fact".to_string(),
+            title: "Deploy policy".to_string(),
+            body: "line one\nline two".to_string(),
+            aliases: vec!["deploy".to_string(), "policy".to_string()],
+            scope: "global".to_string(),
+            status: Status::Confirmed,
+            valid_from: Some(ts("2026-12-01T00:00:00Z")),
+            valid_until: Some(ts("2026-12-20T00:00:00Z")),
+            sources: vec![
+                Source::Client {
+                    device: "laptop".to_string(),
+                    added_at: ts("2026-12-01T10:00:00Z"),
+                },
+                Source::Owner {
+                    note: Some("checked".to_string()),
+                    added_at: ts("2026-12-02T10:00:00Z"),
+                },
+                Source::Session {
+                    harness: "claude".to_string(),
+                    session: "ses_1".to_string(),
+                    quotes: vec![Quote {
+                        author: Author::User,
+                        at: Some(ts("2026-12-01T09:00:00Z")),
+                        text: "the  quote\nsaid".to_string(),
+                    }],
+                    added_at: ts("2026-12-03T10:00:00Z"),
+                },
+                Source::RepoCheck {
+                    repo: "github.com/a/b".to_string(),
+                    commit: "abc1234".to_string(),
+                    paths: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                    result: "pass".to_string(),
+                    added_at: ts("2026-12-04T10:00:00Z"),
+                },
+            ],
+            links: vec![LinkView {
+                link_type: "consumes".to_string(),
+                target: "0123456789".to_string(),
+                title: "Other".to_string(),
+                status: Status::Confirmed,
+            }],
+            conflict_with: Vec::new(),
+            created_at: ts("2026-12-01T08:00:00Z"),
+            updated_at: ts("2026-12-02T10:00:00Z"),
+            updated_by: UpdatedBy {
+                device: Some("laptop".to_string()),
+                action: "edit".to_string(),
+                restored_from: None,
+            },
+        }
+    }
+
+    #[test]
+    fn window_text_forms() {
+        let from = ts("2026-12-01T00:00:00Z");
+        let until = ts("2026-12-20T00:00:00Z");
+
+        assert_eq!(window_text(None, None), None);
+        assert_eq!(
+            window_text(Some(from), Some(until)).as_deref(),
+            Some("2026-12-01..2026-12-20")
+        );
+        assert_eq!(
+            window_text(Some(from), None).as_deref(),
+            Some("2026-12-01..")
+        );
+        assert_eq!(
+            window_text(None, Some(until)).as_deref(),
+            Some("..2026-12-20")
+        );
+        assert_eq!(
+            window_text(Some(ts("2026-12-01T10:30:00Z")), None).as_deref(),
+            Some("2026-12-01T10:30:00Z..")
+        );
+    }
+
+    #[test]
+    fn status_label_with_and_without_window() {
+        assert_eq!(status_label(Status::Confirmed, None, None), "[confirmed]");
+        assert_eq!(
+            status_label(
+                Status::Confirmed,
+                Some(ts("2026-12-01T00:00:00Z")),
+                Some(ts("2026-12-20T00:00:00Z"))
+            ),
+            "[confirmed valid 2026-12-01..2026-12-20]"
+        );
+    }
+
+    #[test]
+    fn search_line_format() {
+        assert_eq!(
+            search_line(&hit()),
+            "abcdefghjk [unverified] global Deploy policy — deploys weekly"
+        );
+    }
+
+    #[test]
+    fn related_line_format() {
+        assert_eq!(
+            related_line(&related(Direction::Out)),
+            "-> consumes 0123456789 [unverified] global Other"
+        );
+        assert_eq!(
+            related_line(&related(Direction::In)),
+            "<- consumes 0123456789 [unverified] global Other"
+        );
+    }
+
+    #[test]
+    fn record_text_lists_sections_in_order() {
+        let text = record_text(&view());
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert_eq!(
+            lines[0],
+            "abcdefghjk v2 [confirmed valid 2026-12-01..2026-12-20]"
+        );
+        assert!(text.contains("title: Deploy policy"));
+        assert!(text.contains("kind: fact"));
+        assert!(text.contains("scope: global"));
+        assert!(text.contains("aliases: deploy, policy"));
+        assert!(text.contains("valid: 2026-12-01..2026-12-20"));
+        assert!(text.contains("updated: 2026-12-02T10:00:00Z by laptop (edit)"));
+        assert!(text.contains("created: 2026-12-01T08:00:00Z"));
+        assert!(text.contains("line one\nline two"));
+        assert!(text.contains("sources:\n"));
+        assert!(text.contains("  - client laptop, added 2026-12-01T10:00:00Z"));
+        assert!(text.contains("  - owner, added 2026-12-02T10:00:00Z: checked"));
+        assert!(text.contains("  - session claude/ses_1, added 2026-12-03T10:00:00Z"));
+        assert!(text.contains("    > [user 2026-12-01T09:00:00Z] the quote said"));
+        assert!(text.contains(
+            "  - repo check github.com/a/b at abc1234: pass (paths: src/a.rs, src/b.rs), added 2026-12-04T10:00:00Z"
+        ));
+        assert!(text.contains("links:\n"));
+        assert!(text.contains("  - consumes -> 0123456789 [confirmed] Other"));
+
+        let order = [
+            "title:", "kind:", "scope:", "aliases:", "valid:", "updated:", "created:", "sources:",
+            "links:",
+        ];
+        let mut last = 0;
+        for header in order {
+            let position = text.find(header).unwrap_or_else(|| panic!("{header}"));
+            assert!(position >= last, "{header} out of order");
+            last = position;
+        }
+    }
+
+    #[test]
+    fn record_text_shows_conflict_sides() {
+        let mut view = view();
+        view.status = Status::Conflict;
+        view.conflict_with = vec![ConflictSide {
+            id: "zzzzzzzzzz".to_string(),
+            version: 1,
+            title: "Old claim".to_string(),
+            body: "the other side".to_string(),
+            status: Status::Conflict,
+            scope: "global".to_string(),
+            valid_from: Some(ts("2026-11-01T00:00:00Z")),
+            valid_until: Some(ts("2026-11-30T00:00:00Z")),
+            sources: vec![Source::Client {
+                device: "seed".to_string(),
+                added_at: ts("2026-11-01T00:00:00Z"),
+            }],
+        }];
+
+        let text = record_text(&view);
+
+        assert!(text.contains("conflict with:"));
+        assert!(text.contains(
+            "  - zzzzzzzzzz v1 [conflict valid 2026-11-01..2026-11-30] global Old claim"
+        ));
+        assert!(text.contains("    the other side"));
+        assert!(text.contains("    sources:"));
+        assert!(text.contains("      - client seed, added 2026-11-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn record_text_names_empty_sources_and_conflict_sides_on_one_line() {
+        let mut view = view();
+        view.sources = Vec::new();
+        view.status = Status::Conflict;
+        view.conflict_with = Vec::new();
+
+        let text = record_text(&view);
+
+        assert!(text.contains("\nsources: none\n"), "{text}");
+        assert!(
+            text.contains("\nconflict with: no linked record\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn status_text_lists_server_and_counts() {
+        let response = StatusResponse {
+            server_version: "0.1.0".to_string(),
+            device: "laptop".to_string(),
+            records: RecordCounts {
+                total: 4,
+                unverified: 1,
+                confirmed: 2,
+                outdated: 1,
+                conflict: 0,
+                archived: 0,
+            },
+        };
+
+        let text = status_text("http://127.0.0.1:7878", &response, "0.1.0");
+
+        assert_eq!(
+            text.lines().next(),
+            Some("server: http://127.0.0.1:7878 (reachable)")
+        );
+        assert!(text.contains("server version: 0.1.0"));
+        assert!(text.contains("client version: 0.1.0"));
+        assert!(text.contains("device: laptop"));
+        assert!(text.contains(
+            "records: 4 total; unverified 1, confirmed 2, outdated 1, conflict 0, archived 0"
+        ));
+    }
+}
