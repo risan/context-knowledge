@@ -148,12 +148,15 @@ fn spawn(
     dir: &Path,
 ) -> Result<Child, String> {
     let mut command = Command::new(program);
+    command.args(args).current_dir(dir);
+    // No ck setting reaches the provider: CK_TOKEN, CK_SERVER, CK_CONFIG and
+    // any other CK_ variable.
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"CK_") {
+            command.env_remove(key);
+        }
+    }
     command
-        .args(args)
-        .current_dir(dir)
-        .env_remove("CK_TOKEN")
-        .env_remove("CK_SERVER")
-        .env_remove("CK_CONFIG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

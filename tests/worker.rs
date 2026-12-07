@@ -145,7 +145,15 @@ fn client_worker_runs_claude_from_the_job_dir() {
     seed_one(&server, "client turn the ck server listens on port 7878");
     enqueue(&server);
 
-    let output = home.ck(&server, &["worker"], None);
+    let output = home.ck_plain(
+        &["worker"],
+        &[
+            ("CK_SERVER", server.url()),
+            ("CK_TOKEN", server.token()),
+            ("CK_EXTRA_SETTING", "1"),
+        ],
+        None,
+    );
 
     assert!(
         output.status.success(),
@@ -181,12 +189,7 @@ fn client_worker_runs_claude_from_the_job_dir() {
     let cwd = PathBuf::from(stub.cwd(1));
     assert!(cwd.starts_with(&job_dir), "{}", cwd.display());
     let env = stub.env(1);
-    assert!(
-        !env.lines().any(|line| line.starts_with("CK_TOKEN=")
-            || line.starts_with("CK_SERVER=")
-            || line.starts_with("CK_CONFIG=")),
-        "{env}"
-    );
+    assert!(!env.lines().any(|line| line.starts_with("CK_")), "{env}");
     assert_eq!(server.store().counts().unwrap().total, 1);
 }
 
