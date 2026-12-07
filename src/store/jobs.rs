@@ -828,10 +828,15 @@ fn apply(
                 updates.get_mut(id).expect("just inserted")
             }
         };
-        entry.1.links.push(Link {
+        let link = Link {
             link_type: link_type.clone(),
             target,
-        });
+        };
+        // A later job can restate a link the record already has; the links
+        // table's primary key refuses a duplicate row.
+        if !entry.1.links.contains(&link) {
+            entry.1.links.push(link);
+        }
     }
     for (id, (base_version, state)) in &updates {
         write_version_tx(conn, id, *base_version, state.clone(), &change, now)?;
@@ -3153,6 +3158,101 @@ mod tests {
             other => panic!("unexpected source {other:?}"),
         };
         assert_eq!(quotes.len(), 2);
+    }
+
+    #[test]
+    fn restated_link_between_existing_records_is_written_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[
+                user("ck server listens on port 7878"),
+                user("gateway forwards billing traffic"),
+            ],
+        );
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+        let linked_findings = |port_turn: i64, proxy_turn: i64| {
+            let mut port = finding_json(
+                "decision",
+                "Server port",
+                "ck server listens on port 7878",
+                json!([quote_json(
+                    port_turn,
+                    "ck server listens on port 7878",
+                    true
+                )]),
+            );
+            port["links"] = json!([{"type": "depends_on", "to": 1}]);
+            let proxy = finding_json(
+                "fact",
+                "Gateway target",
+                "gateway forwards billing traffic",
+                json!([quote_json(
+                    proxy_turn,
+                    "gateway forwards billing traffic",
+                    true
+                )]),
+            );
+
+            json!([port, proxy])
+        };
+
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("v1", linked_findings(0, 1)),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        let port_id = summary.record_ids[0].clone();
+        assert_eq!(
+            store
+                .get_record(&port_id)
+                .unwrap()
+                .unwrap()
+                .state
+                .links
+                .len(),
+            1
+        );
+
+        append_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            2,
+            &[
+                (Author::User, Some(T2), "ck server listens on port 7878"),
+                (Author::User, Some(T2), "gateway forwards billing traffic"),
+            ],
+        );
+        store.job_tick(&settings, at(T3)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("v2", linked_findings(2, 3)),
+            &settings,
+            at(T3),
+        );
+
+        assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
+        assert_eq!(store.counts().unwrap().total, 2);
+        let port = store.get_record(&port_id).unwrap().unwrap();
+        assert_eq!(port.state.links.len(), 1);
+        assert_eq!(port.state.links[0].link_type, "depends_on");
     }
 
     fn part_offers() -> Vec<ProviderOffer> {
