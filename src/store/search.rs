@@ -384,6 +384,7 @@ mod tests {
         let hits = store.search(&params("frobnicator", Some(repo))).unwrap();
 
         assert_eq!(hits[0].id, scoped.id);
+        assert_eq!(hits[0].match_kind, MatchKind::Keyword);
     }
 
     #[test]
@@ -445,10 +446,10 @@ mod tests {
     fn global_all_terms_match_outranks_repo_one_term_match() {
         let mut store = Store::open_in_memory().unwrap();
         let repo = "github.com/acme/widgets";
-        let weak = create_scoped(&mut store, "Repo notes", "policy only", repo);
+        let weak = create_scoped(&mut store, "Policy notes", "policy policy policy", repo);
         let strong = create(
             &mut store,
-            "Kafka retention policy",
+            "Event bus settings",
             "kafka retention policy details",
         );
 
@@ -458,6 +459,42 @@ mod tests {
 
         assert_eq!(hits[0].id, strong.id);
         assert_eq!(hits[1].id, weak.id);
+        assert_eq!(hits[0].match_kind, MatchKind::Keyword);
+        assert_eq!(hits[1].match_kind, MatchKind::Keyword);
+    }
+
+    #[test]
+    fn repo_boost_lifts_a_slightly_weaker_repo_record() {
+        let mut store = Store::open_in_memory().unwrap();
+        let repo = "github.com/acme/widgets";
+        for index in 0..20 {
+            create(
+                &mut store,
+                &format!("Filler {index}"),
+                "unrelated filler words",
+            );
+        }
+        let global = create(&mut store, "Cache notes", "zeppelin words words words");
+        let scoped = create_scoped(
+            &mut store,
+            "Cache notes",
+            "zeppelin words words words words words",
+            repo,
+        );
+
+        let mut unboosted = params("zeppelin", None);
+        unboosted.all_repos = true;
+        let hits = store.search(&unboosted).unwrap();
+        assert_eq!(
+            hits[0].id, global.id,
+            "without the boost the global record is stronger"
+        );
+        assert_eq!(hits[1].id, scoped.id);
+
+        let hits = store.search(&params("zeppelin", Some(repo))).unwrap();
+        assert_eq!(hits[0].id, scoped.id);
+        assert_eq!(hits[1].id, global.id);
+        assert_eq!(hits[0].match_kind, MatchKind::Keyword);
     }
 
     #[test]
@@ -488,13 +525,15 @@ mod tests {
     #[test]
     fn all_terms_rank_before_any_term() {
         let mut store = Store::open_in_memory().unwrap();
-        let any = create(&mut store, "Alpha only", "alpha");
-        let all = create(&mut store, "Alpha beta", "alpha beta");
+        let any = create(&mut store, "Alpha notes", "alpha alpha alpha");
+        let all = create(&mut store, "Mixed notes", "alpha beta");
 
         let hits = store.search(&params("alpha beta", None)).unwrap();
 
         assert_eq!(hits[0].id, all.id);
         assert_eq!(hits[1].id, any.id);
+        assert_eq!(hits[0].match_kind, MatchKind::Keyword);
+        assert_eq!(hits[1].match_kind, MatchKind::Keyword);
     }
 
     #[test]

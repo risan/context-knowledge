@@ -912,6 +912,32 @@ mod tests {
         assert_eq!(new_alias, 1);
         assert_eq!(fts_count(&store, "oldword"), 0);
         assert_eq!(fts_count(&store, "newbody"), 1);
+
+        let other = create(&mut store, "Other target", "other");
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        let mut relinked = head.state.clone();
+        relinked.links = vec![Link {
+            link_type: "uses".to_string(),
+            target: other.id.clone(),
+        }];
+        store
+            .write_version(&record.id, 2, relinked, &edit_change())
+            .unwrap();
+
+        let links: Vec<(String, String)> = store
+            .conn
+            .prepare("SELECT link_type, to_id FROM links WHERE from_id = ?1")
+            .unwrap()
+            .query_map([&record.id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(links, vec![("uses".to_string(), other.id.clone())]);
+        assert!(store.related(&target.id).unwrap().unwrap().is_empty());
+        let incoming = store.related(&other.id).unwrap().unwrap();
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].id, record.id);
+        assert_eq!(incoming[0].direction, Direction::In);
     }
 
     #[test]

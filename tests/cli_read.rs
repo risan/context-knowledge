@@ -189,16 +189,16 @@ fn search_exact_id_and_alias_rank_first() {
 #[test]
 fn search_ranks_by_relevance_with_repo_boost() {
     let server = TestServer::start();
-    seed_record(
+    let all_terms = seed_record(
         &mut server.store(),
-        "Kafka retention policy",
+        "Event bus settings",
         "kafka retention policy notes",
         "global",
     );
     seed_record(
         &mut server.store(),
-        "Policy",
-        "policy",
+        "Policy notes",
+        "policy policy",
         "github.com/acme/widgets",
     );
     let repo = git_repo(
@@ -211,17 +211,18 @@ fn search_ranks_by_relevance_with_repo_boost() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let lines = stdout_of(&output);
     let first = lines.lines().next().unwrap().to_string();
-    assert!(first.contains("Kafka retention policy"), "{lines}");
+    assert!(first.starts_with(&all_terms.id), "{lines}");
 
-    let global = seed_record(
-        &mut server.store(),
-        "Widget cache",
-        "widget cache",
-        "global",
-    );
+    let output = server.ck(&repo, &["search", "kafka retention policy", "--json"]);
+    let body = parsed(&output.stdout);
+    assert_eq!(body["results"][0]["id"], all_terms.id.as_str());
+    assert_eq!(body["results"][0]["match"], "keyword");
+    assert_eq!(body["results"][1]["match"], "keyword");
+
+    let global = seed_record(&mut server.store(), "Cache notes", "widget cache", "global");
     let scoped = seed_record(
         &mut server.store(),
-        "Widget cache",
+        "Cache notes",
         "widget cache",
         "github.com/acme/widgets",
     );
@@ -231,6 +232,10 @@ fn search_ranks_by_relevance_with_repo_boost() {
     let first = lines.lines().next().unwrap().to_string();
     assert!(first.starts_with(&scoped.id), "{lines}");
     assert_ne!(global.id, scoped.id);
+
+    let output = server.ck(&repo, &["search", "widget cache", "--json"]);
+    let body = parsed(&output.stdout);
+    assert_eq!(body["results"][0]["match"], "keyword");
 }
 
 #[test]
@@ -541,9 +546,9 @@ fn get_older_version() {
     let record = seed_record(&mut server.store(), "Title", "first", "global");
     let mut store = server.store();
     let head = store.get_record(&record.id).unwrap().unwrap();
-    let edited = head
-        .state
-        .client_edit(record.state.content.clone(), "seed2", now());
+    let mut second = record.state.content.clone();
+    second.body = "second".to_string();
+    let edited = head.state.client_edit(second, "seed2", now());
     store
         .write_version(
             &record.id,
@@ -562,8 +567,14 @@ fn get_older_version() {
 
     let text = stdout_of(&output);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
-    assert!(text.contains("first"), "{text}");
+    assert!(text.contains("\nfirst\n"), "{text}");
+    assert!(!text.contains("second"), "{text}");
     assert!(text.contains("(current: v2)"), "{text}");
+
+    let output = server.ck(server.root(), &["get", &record.id]);
+    let text = stdout_of(&output);
+    assert!(text.contains("\nsecond\n"), "{text}");
+    assert!(!text.contains("first"), "{text}");
 }
 
 #[test]
@@ -643,6 +654,28 @@ fn missing_server_config_exits_2() {
     assert!(!finished.timed_out);
     assert_eq!(finished.output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&finished.output.stderr).contains("no server configured"));
+}
+
+#[test]
+fn invalid_client_config_error_is_one_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config").join("ck");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "server = \"http://x\"\ntoken = [\n",
+    )
+    .unwrap();
+    let mut command = ck_command(temp.path());
+    command.current_dir(temp.path()).arg("status");
+
+    let finished = run_with_timeout(&mut command, 20);
+
+    assert!(!finished.timed_out);
+    let stderr = String::from_utf8_lossy(&finished.output.stderr).to_string();
+    assert_eq!(finished.output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.starts_with("ck: invalid client config"), "{stderr}");
+    assert_eq!(stderr.trim_end().lines().count(), 1, "{stderr}");
 }
 
 fn collect_keys(value: &Value, keys: &mut BTreeSet<String>) {

@@ -569,6 +569,14 @@ Exit codes and messages (R9, D15, D22):
 
 ## Changes after build
 - check: the editor group-kill tests treat a zombie as gone — under `unshare -Urpf` with `cargo test` last in a `bash -c` `&&` list, bash execs cargo as the namespace's pid 1, which never reaps orphans, so `/proc/<pid>` of a killed sleeper stays.
+- check: the test harness kills a process group with `libc::killpg` after a checked `pid_t` conversion (group ≤ 1 refused), never `kill(1)` (Tests deadlines; procps-ng 4.0.4 turns `kill -KILL -12345` into `kill(-1)`). `rusqlite` is also a dev-dependency (integration tests hold `BEGIN EXCLUSIVE`); `Store::open` retries the WAL pragma on busy for `BUSY_TIMEOUT` (C3); `search_json_has_documented_shape` compares keys as a set (serde_json sorts keys).
+- check: S4/S7 ranking tests use non-exact titles and assert `match: keyword`, so they exercise the keyword tiers; new S4 `repo_boost_lifts_a_slightly_weaker_repo_record` shows the global record first without a repo and the repo record first with it (D9).
+- check: `ck link` validates the target ID format before any request (D21); S8 `link_to_malformed_target_exits_1_before_any_request`.
+- check: every CLI error prints on one line (D22), and a failed response-body read names the server URL (R9).
+- check: `ck device` / `ck owner set-password` with `--db` still require an explicit `--config` to exist and parse (C8).
+- check: `server::serve` itself refuses an empty listen list and unspecified addresses before opening the database (S6 "validate listen", D14).
+- check: empty sections print `sources: none` and `conflict with: no linked record` on one line (C7).
+- check: S3 `write_replaces_head_aliases_links_and_fts` also replaces a link and checks both directions; S7 `get_older_version` gives v1 and v2 different bodies.
 
 ## Review round 1 — 2026-12-07
 - Accepted (Major, repo identity): path case is now kept except on `github.com`, `gitlab.com`, `bitbucket.org`; host always lowercased (D11, S1 `is_repo_identity`, S2 table with a case-distinct negative case).
