@@ -1053,10 +1053,20 @@ fn check_base_url(
             format!("base_url {url:?} must start with https:// (or http:// on loopback)"),
         ));
     };
-    let host = if let Some(after) = rest.strip_prefix('[') {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // `http://127.0.0.1@remote.example` connects to remote.example: user info
+    // would hide the real host.
+    if authority.contains('@') {
+        return Err(provider_error(
+            name,
+            path,
+            format!("base_url {url:?} must not contain user info (@)"),
+        ));
+    }
+    let host = if let Some(after) = authority.strip_prefix('[') {
         after.split(']').next().unwrap_or("")
     } else {
-        rest.split([':', '/']).next().unwrap_or("")
+        authority.split(':').next().unwrap_or("")
     };
     if matches!(host, "127.0.0.1" | "localhost" | "::1") {
         return Ok(url);
@@ -1447,6 +1457,21 @@ mod provider_tests {
         )
         .unwrap_err();
         assert!(error.contains("non-loopback"), "{error}");
+
+        for url in [
+            "http://127.0.0.1:80@remote.example/v1",
+            "http://localhost@remote.example",
+            "http://[::1]@remote.example",
+        ] {
+            let error = server(
+                temp.path(),
+                &format!(
+                    "[providers.fake]\nkind = \"deepseek\"\napi_key = \"k\"\nbase_url = \"{url}\"\n"
+                ),
+            )
+            .unwrap_err();
+            assert!(error.contains("user info"), "{url}: {error}");
+        }
 
         let config = server(
             temp.path(),
