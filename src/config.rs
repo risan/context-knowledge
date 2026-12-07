@@ -40,11 +40,30 @@ struct ClientFileConfig {
     token: Option<String>,
 }
 
+/// A TOML error without the source excerpt the default message carries: the
+/// failing line can hold an API key or a device token.
+fn toml_error(text: &str, error: &toml::de::Error) -> String {
+    let line = error
+        .span()
+        .and_then(|span| text.get(..span.start))
+        .map(|before| before.matches('\n').count() + 1);
+
+    match line {
+        Some(line) => format!("line {line}: {}", error.message()),
+        None => error.message().to_string(),
+    }
+}
+
 pub fn load_client_config(input: ClientConfigInput<'_>) -> Result<ClientConfig, String> {
     let path = client_config_path(input.config_path, input.xdg_config_home, input.home)?;
     let file = match std::fs::read_to_string(&path) {
-        Ok(text) => toml::from_str::<ClientFileConfig>(&text)
-            .map_err(|error| format!("invalid client config {}: {error}", path.display()))?,
+        Ok(text) => toml::from_str::<ClientFileConfig>(&text).map_err(|error| {
+            format!(
+                "invalid client config {}: {}",
+                path.display(),
+                toml_error(&text, &error)
+            )
+        })?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => ClientFileConfig::default(),
         Err(error) => {
             return Err(format!(
@@ -229,8 +248,13 @@ pub fn load_collect_config(path: &Path, home: &Path) -> Result<CollectConfig, St
             ));
         }
     };
-    let file = toml::from_str::<CollectFileConfig>(&text)
-        .map_err(|error| format!("invalid collect config {}: {error}", path.display()))?;
+    let file = toml::from_str::<CollectFileConfig>(&text).map_err(|error| {
+        format!(
+            "invalid collect config {}: {}",
+            path.display(),
+            toml_error(&text, &error)
+        )
+    })?;
     let section = file.collect.unwrap_or_default();
 
     let mut config = CollectConfig::default();
@@ -393,8 +417,13 @@ pub fn default_db_path(xdg_data_home: Option<&str>, home: Option<&str>) -> Resul
 
 fn read_file(path: &Path, required: bool) -> Result<FileConfig, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text)
-            .map_err(|error| format!("invalid server config {}: {error}", path.display())),
+        Ok(text) => toml::from_str(&text).map_err(|error| {
+            format!(
+                "invalid server config {}: {}",
+                path.display(),
+                toml_error(&text, &error)
+            )
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
             Ok(FileConfig::default())
         }
@@ -1316,8 +1345,13 @@ pub fn load_client_providers(path: &Path) -> Result<Vec<ProviderConfig>, String>
             ));
         }
     };
-    let file: ClientProvidersFile = toml::from_str(&text)
-        .map_err(|error| format!("invalid client config {}: {error}", path.display()))?;
+    let file: ClientProvidersFile = toml::from_str(&text).map_err(|error| {
+        format!(
+            "invalid client config {}: {}",
+            path.display(),
+            toml_error(&text, &error)
+        )
+    })?;
 
     parse_providers(file.providers.as_ref(), true, path)
 }
@@ -1445,6 +1479,22 @@ mod provider_tests {
 
         assert!(error.contains("api_key is required"), "{error}");
         assert!(error.contains("server.toml"), "{error}");
+    }
+
+    #[test]
+    fn malformed_config_errors_do_not_show_the_key_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let text = "[providers.fake]\nkind = \"deepseek\"\napi_key = \"sk-secret-4321\n";
+        let error = server(temp.path(), text).unwrap_err();
+        assert!(error.contains("invalid server config"), "{error}");
+        assert!(error.contains("line 3"), "{error}");
+        assert!(!error.contains("sk-secret-4321"), "{error}");
+
+        let client = temp.path().join("config.toml");
+        std::fs::write(&client, text).unwrap();
+        let error = load_client_providers(&client).unwrap_err();
+        assert!(error.contains("invalid client config"), "{error}");
+        assert!(!error.contains("sk-secret-4321"), "{error}");
     }
 
     #[test]
