@@ -765,6 +765,31 @@ home = "/home/me/.local/share/ck/codex-home"   # required: a CODEX_HOME with its
 - Summaries have no CLI view in this child; consolidation and the web view read `session_summaries`.
 - OpenCode Go acceptable use for ck's extraction traffic (owner).
 
+## Changes after build
+Build deviations accepted at check (2026-12-08):
+- C5: `PartSpan` has a fourth field `overlap: usize` (serde default 0), and `extract_prompt` takes `part: Option<&PartSpan>`, so the renderer knows which chars of a piece repeat the previous one.
+- C11: `FakeProvider::on_with` gets the user message content parsed as JSON (raw string when it is not JSON).
+- C3/C4: `Store::job` and `Store::retry_job` return `JobView.route = None` (they take no `JobSettings`); `jobs_status` and the HTTP retry route fill `route`.
+- C3: `fail_step` also takes `&JobSettings` (unused).
+- C6/C7: reads are bounded: a claim scans at most 200 pending jobs, and the exact title/alias group reads at most 64 records.
+- C7 Claim 3: the claim reads only the turns the next part needs (`load_claim_turns`).
+- C7 Claim 4: a judge item over the budget fails the step even when it is not the batch's first item (the job would fail at it anyway; this saves the model call).
+
+Fixes made at check:
+- C7 Apply 3: a link an existing record already has is not added again (a restated link failed the apply on the `links` primary key).
+- C9 Supervision: the deadline holds when the child closes stdout and stderr but keeps running (the supervisor waited with no deadline).
+- C6 rule 7: a decision on a record missing from the loaded set is `New` (it panicked).
+- S12: the README names the probed CLI versions (`claude` 2.1.337, `codex` 0.174.0).
+- D14/C8: a plain-`http://` base URL with user info (`http://127.0.0.1@remote.example`) is refused; it connected to the host after `@`.
+- D14/C8: TOML parse errors in the server and client config readers give the line number and message only, never the failing source line (it can hold an `api_key` or token).
+- D14/C9: `run_step` fails a step whose answer contains the provider's `api_key` (`the answer contains the provider's API key`), so a key never reaches a summary, record or `last_error`.
+- C6 `candidates`: the exact title/alias group is one query over every key, ordered `updated_at DESC, seq`, before the limit.
+- D26/C9: codex's `answer.txt` is read with the 8 MiB limit (`output larger than 8 MiB`).
+- D11/C7 Apply 9: `done` resets `failures` to 0. C7 failure path: a Final-check failure (re-judge limit) and the claim-time capacity failure keep the step's `progress`.
+- C4 retry route: the response's `route` is the configured route.
+- D16/C9: the CLI child's environment drops every `CK_`-prefixed variable, not only `CK_TOKEN`, `CK_SERVER`, `CK_CONFIG`.
+- Tests: the S11 retention test asserts the kept session quote (author, `at`, text); `new_similar_record_after_the_judge_claim_is_judged_again` picks the judge handle by record id.
+
 ## Review round 1 — 2026-12-08
 Codex `sol` (high). Verdict: "Not safe to implement as-is; resolve findings 1–9 and correct the status-handler edit inventory first."
 - Findings within one job could leave contradictory current records (Major) → accepted. Later findings are compared with the job's earlier findings too (`F<j>` candidates over a temporary FTS5 table), and the merge follows supersessions made earlier in the job (D27, C6 `job_candidates`, rule 1). Tests: S2 `job_candidates_rank_only_earlier_findings`, S5 `later_part_changing_a_superseded_record_applies_to_its_replacement`, `same_as_an_earlier_finding_adds_to_its_record`, S6 `changes_across_parts_leave_one_current_record`.
