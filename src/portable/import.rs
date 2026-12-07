@@ -29,9 +29,34 @@ pub enum ImportFailure {
     Failed(String),
 }
 
+/// What pass 1 keeps of a parsed file: enough for the cross checks, so memory
+/// stays bounded by the file count rather than the export's content (D8).
+struct Scanned {
+    id: String,
+    version: i64,
+    created_at: Option<Timestamp>,
+    link_targets: Vec<String>,
+}
+
+impl Scanned {
+    fn of(parsed: format::ParsedFile) -> Scanned {
+        Scanned {
+            id: parsed.id,
+            version: parsed.version,
+            created_at: parsed.created_at,
+            link_targets: parsed
+                .state
+                .links
+                .into_iter()
+                .map(|link| link.target)
+                .collect(),
+        }
+    }
+}
+
 struct ScannedFile {
     path: PathBuf,
-    parsed: format::ParsedFile,
+    parsed: Scanned,
     digest: [u8; 32],
 }
 
@@ -281,7 +306,7 @@ fn scan_record_directory(
         first_paths.insert(parsed.id.clone(), relative.clone());
         out.push(ScannedFile {
             path: relative,
-            parsed,
+            parsed: Scanned::of(parsed),
             digest,
         });
     }
@@ -377,7 +402,7 @@ fn scan_history(dir: &Path, problems: &mut Vec<Problem>) -> HashMap<String, Vec<
             }
             files.push(ScannedFile {
                 path: file_relative,
-                parsed,
+                parsed: Scanned::of(parsed),
                 digest,
             });
         }
@@ -389,14 +414,14 @@ fn scan_history(dir: &Path, problems: &mut Vec<Problem>) -> HashMap<String, Vec<
 
 fn check_links(file: &ScannedFile, record_ids: &HashSet<String>, problems: &mut Vec<Problem>) {
     let mut seen = HashSet::new();
-    for link in &file.parsed.state.links {
-        if record_ids.contains(&link.target) {
+    for target in &file.parsed.link_targets {
+        if record_ids.contains(target) {
             continue;
         }
-        if seen.insert(link.target.clone()) {
+        if seen.insert(target.clone()) {
             problems.push(Problem {
                 path: file.path.clone(),
-                message: format!("link target {} is not in the import", link.target),
+                message: format!("link target {target} is not in the import"),
             });
         }
     }
