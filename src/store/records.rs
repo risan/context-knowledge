@@ -1069,12 +1069,18 @@ mod tests {
         let path = temp.path().join("ck.db");
 
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 1);
+        assert_eq!(
+            user_version(&store),
+            crate::store::schema::MIGRATIONS.len() as i64
+        );
         let created = create(&mut store, "Title", "body");
         drop(store);
 
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 1);
+        assert_eq!(
+            user_version(&store),
+            crate::store::schema::MIGRATIONS.len() as i64
+        );
         assert!(store.get_record(&created.id).unwrap().is_some());
     }
 
@@ -1117,7 +1123,10 @@ mod tests {
         }
 
         let store = Store::open(&path).unwrap();
-        assert_eq!(user_version(&store), 1);
+        assert_eq!(
+            user_version(&store),
+            crate::store::schema::MIGRATIONS.len() as i64
+        );
     }
 
     #[test]

@@ -48,12 +48,75 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Author {
     User,
     Assistant,
     Tool,
+}
+
+impl Author {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Author::User => "user",
+            Author::Assistant => "assistant",
+            Author::Tool => "tool",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Author> {
+        match text {
+            "user" => Some(Author::User),
+            "assistant" => Some(Author::Assistant),
+            "tool" => Some(Author::Tool),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Harness {
+    Claude,
+    Codex,
+    Omp,
+    Opencode,
+}
+
+impl Harness {
+    pub const ALL: [Harness; 4] = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::Omp,
+        Harness::Opencode,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+            Harness::Omp => "omp",
+            Harness::Opencode => "opencode",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Harness> {
+        match text {
+            "claude" => Some(Harness::Claude),
+            "codex" => Some(Harness::Codex),
+            "omp" => Some(Harness::Omp),
+            "opencode" => Some(Harness::Opencode),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub author: Author,
+    pub at: Option<Timestamp>,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +460,39 @@ mod tests {
         let mut global = content("fact", "Title", "body");
         global.scope = "global".to_string();
         assert_eq!(global.normalize().unwrap().scope, "global");
+    }
+
+    #[test]
+    fn harness_serializes_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&Harness::Opencode).unwrap(),
+            "\"opencode\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Harness>("\"opencode\"").unwrap(),
+            Harness::Opencode
+        );
+
+        let names: Vec<&str> = Harness::ALL.iter().map(Harness::as_str).collect();
+        assert_eq!(names, ["claude", "codex", "omp", "opencode"]);
+        for harness in Harness::ALL {
+            assert_eq!(Harness::parse(harness.as_str()), Some(harness));
+        }
+
+        assert_eq!(Harness::parse("vim"), None);
+        assert!(serde_json::from_str::<Harness>("\"vim\"").is_err());
+    }
+
+    #[test]
+    fn author_as_str_and_parse_round_trip() {
+        assert_eq!(Author::User.as_str(), "user");
+        assert_eq!(Author::Assistant.as_str(), "assistant");
+        assert_eq!(Author::Tool.as_str(), "tool");
+        for author in [Author::User, Author::Assistant, Author::Tool] {
+            assert_eq!(Author::parse(author.as_str()), Some(author));
+        }
+
+        assert_eq!(Author::parse("system"), None);
     }
 
     #[test]

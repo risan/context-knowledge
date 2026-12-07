@@ -1,4 +1,4 @@
-pub const MIGRATIONS: &[&str] = &[MIGRATION_1];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2];
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE records (
@@ -72,4 +72,39 @@ CREATE VIRTUAL TABLE records_fts USING fts5 (
     title, aliases, body,
     tokenize = 'porter unicode61 remove_diacritics 2'
 );
+"#;
+
+const MIGRATION_2: &str = r#"
+CREATE TABLE sessions (
+    seq INTEGER PRIMARY KEY,
+    harness TEXT NOT NULL CHECK (harness IN ('claude', 'codex', 'omp', 'opencode')),
+    native_id TEXT NOT NULL,
+    parent_native_id TEXT,
+    device TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    repo TEXT,
+    started_at TEXT NOT NULL,
+    turn_count INTEGER NOT NULL,
+    extracted_turns INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (harness, native_id)
+) STRICT;
+CREATE INDEX sessions_updated ON sessions (updated_at);
+
+CREATE TABLE session_turns (
+    session_seq INTEGER NOT NULL REFERENCES sessions (seq),
+    seq INTEGER NOT NULL,
+    author TEXT NOT NULL CHECK (author IN ('user', 'assistant', 'tool')),
+    at TEXT,
+    text TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL,
+    PRIMARY KEY (session_seq, seq)
+) STRICT;
+
+CREATE TABLE collect_runs (
+    device TEXT PRIMARY KEY,
+    report TEXT NOT NULL,
+    received_at TEXT NOT NULL
+) STRICT;
 "#;
