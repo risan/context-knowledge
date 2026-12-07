@@ -567,6 +567,9 @@ Exit codes and messages (R9, D15, D22):
 | Edge: database locked or corrupt → exit 2, no partial write | S3, S6 (`locked_database_…`, `corrupt_database_…`), S8 (`add_while_database_locked_…`) |
 | R11 `ck status` | S6, S7 |
 
+## Changes after build
+- check: the editor group-kill tests treat a zombie as gone — under `unshare -Urpf` with `cargo test` last in a `bash -c` `&&` list, bash execs cargo as the namespace's pid 1, which never reaps orphans, so `/proc/<pid>` of a killed sleeper stays.
+
 ## Review round 1 — 2026-12-07
 - Accepted (Major, repo identity): path case is now kept except on `github.com`, `gitlab.com`, `bitbucket.org`; host always lowercased (D11, S1 `is_repo_identity`, S2 table with a case-distinct negative case).
 - Pushed back (same finding, ports): dropping the port stays — an SSH and an HTTPS remote of one repo never share a port, and R4 requires them equal; two repos at the same host and path on different ports is not a case worth breaking that for.

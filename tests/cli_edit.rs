@@ -138,6 +138,19 @@ fn run_edit(server: &TestServer, id: &str, editor: &Path) -> std::process::Outpu
     finished.output
 }
 
+// A killed process whose parent is gone stays a zombie until the namespace's
+// init reaps it; under `unshare -p`, init can be `cargo`, which never does.
+fn process_is_running(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next());
+
+    !matches!(state, Some('Z') | Some('X') | None)
+}
+
 fn read_pid(path: &Path) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -338,7 +351,7 @@ fn hanging_editor_is_killed_with_its_group() {
     let pid = read_pid(&server.root().join("editor.pid"));
     std::thread::sleep(Duration::from_secs(1));
     assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
+        !process_is_running(pid),
         "the editor's sleep {pid} survived"
     );
     assert_eq!(get_json(&server, &id)["version"], 1);
@@ -364,7 +377,7 @@ fn backgrounded_editor_child_does_not_hang_the_harness() {
     let pid = read_pid(&server.root().join("editor.pid"));
     std::thread::sleep(Duration::from_secs(1));
     assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
+        !process_is_running(pid),
         "the background sleeper {pid} survived"
     );
 }
