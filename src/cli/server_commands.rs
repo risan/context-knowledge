@@ -9,7 +9,10 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-fn db_path(config_flag: Option<&Path>, db_flag: Option<&Path>) -> Result<PathBuf, Failure> {
+pub(crate) fn db_path(
+    config_flag: Option<&Path>,
+    db_flag: Option<&Path>,
+) -> Result<PathBuf, Failure> {
     let xdg_config_home = env("XDG_CONFIG_HOME");
     let home = env("HOME");
     let xdg_data_home = env("XDG_DATA_HOME");
@@ -24,7 +27,7 @@ fn db_path(config_flag: Option<&Path>, db_flag: Option<&Path>) -> Result<PathBuf
     .map_err(Failure::error)
 }
 
-fn open_store(path: &Path) -> Result<Store, Failure> {
+pub(crate) fn open_store(path: &Path) -> Result<Store, Failure> {
     Store::open(path).map_err(|error| {
         Failure::error(format!("cannot open database {}: {error}", path.display()))
     })
