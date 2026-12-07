@@ -74,6 +74,9 @@ impl From<StoreError> for ApiError {
             StoreError::Busy(message) => {
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "store_busy", message)
             }
+            StoreError::LeaseLost(message) => {
+                ApiError::new(StatusCode::CONFLICT, "lease_lost", message)
+            }
             StoreError::Sqlite(error) => ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "store_error",
@@ -270,6 +273,14 @@ mod tests {
             listen: listen.iter().map(|entry| entry.parse().unwrap()).collect(),
             db: db.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn lease_lost_maps_to_409() {
+        let error = ApiError::from(StoreError::LeaseLost("x".to_string()));
+
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.body.error, "lease_lost");
     }
 
     #[test]

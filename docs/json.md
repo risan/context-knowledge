@@ -26,7 +26,8 @@ A refused HTTP request answers with:
 
 - `error` — a stable code: `invalid`, `unauthorized`, `owner_password_required`,
   `owner_password_invalid`, `owner_password_not_set`, `not_found`,
-  `version_conflict`, `owner_throttled`, `store_busy`, `store_error`.
+  `version_conflict`, `owner_throttled`, `store_busy`, `lease_lost`,
+  `store_error`.
 - `message` — the human-readable reason.
 - `current_version` — the record's current version on a `version_conflict`.
 
@@ -108,8 +109,8 @@ Each result:
   and `sources`.
 - `created_at`, `updated_at` — the record's first and last change.
 - `updated_by` — the last change: `device` (`null` for a server-side change),
-  `action` (`add`, `edit`, `confirm`, `restore` or `link`) and `restored_from`
-  (the restored version on a restore, else `null`).
+  `action` (`add`, `edit`, `confirm`, `restore`, `link` or `extract`) and
+  `restored_from` (the restored version on a restore, else `null`).
 
 ### Source objects
 
