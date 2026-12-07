@@ -119,7 +119,7 @@ impl CollectHome {
         let path = self.home().join(".local/state/ck/collect.db");
         let mut state =
             ck::collect::state::CollectState::open(&path).expect("cannot open the collect state");
-        state.record_setup(at);
+        state.record_setup(at).unwrap();
     }
 
     pub fn systemctl_calls(&self) -> Vec<String> {

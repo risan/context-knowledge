@@ -109,13 +109,16 @@ impl CollectState {
         text.and_then(|text| text.parse().ok())
     }
 
-    pub fn record_setup(&mut self, at: Timestamp) -> Timestamp {
-        let _ = self.conn.execute(
-            "INSERT OR IGNORE INTO setup (id, setup_at) VALUES (1, ?1)",
-            [at.to_string()],
-        );
+    pub fn record_setup(&mut self, at: Timestamp) -> Result<Timestamp, String> {
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO setup (id, setup_at) VALUES (1, ?1)",
+                [at.to_string()],
+            )
+            .map_err(|error| format!("cannot save the setup time: {error}"))?;
 
-        self.setup_at().unwrap_or(at)
+        self.setup_at()
+            .ok_or_else(|| "cannot read back the saved setup time".to_string())
     }
 
     pub fn position(&self, harness: Harness, native_id: &str) -> Option<Position> {
@@ -350,9 +353,19 @@ mod tests {
         let first = at("2026-12-01T10:00:00Z");
         let second = at("2026-12-02T10:00:00Z");
 
-        assert_eq!(state.record_setup(first), first);
-        assert_eq!(state.record_setup(second), first);
+        assert_eq!(state.record_setup(first), Ok(first));
+        assert_eq!(state.record_setup(second), Ok(first));
         assert_eq!(state.setup_at(), Some(first));
+    }
+
+    #[test]
+    fn failed_setup_write_is_an_error() {
+        let mut state = CollectState::open_in_memory().unwrap();
+        state.conn.execute_batch("DROP TABLE setup").unwrap();
+
+        let error = state.record_setup(at("2026-12-01T10:00:00Z")).unwrap_err();
+
+        assert!(error.contains("cannot save the setup time"), "{error}");
     }
 
     #[test]
@@ -437,7 +450,7 @@ mod tests {
         let setup = at("2026-12-01T10:00:00Z");
         {
             let mut state = CollectState::open(&path).unwrap();
-            state.record_setup(setup);
+            state.record_setup(setup).unwrap();
             state
                 .save_position(
                     Harness::Claude,

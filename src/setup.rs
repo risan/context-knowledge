@@ -83,7 +83,22 @@ fn random_suffix() -> String {
 }
 
 pub fn write_file(path: &Path, text: &str, mode: Option<u32>) -> std::io::Result<()> {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A symlink whose target is gone is the user's file: renaming over
+            // it would replace the link with a regular file.
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(std::io::Error::other(format!(
+                    "{} is a symlink to a missing file; fix the link by hand",
+                    path.display()
+                )));
+            }
+
+            path.to_path_buf()
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -310,5 +325,30 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn write_file_refuses_a_dangling_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("dotfiles/CLAUDE.md");
+        let link = temp.path().join("CLAUDE.md");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+
+        let error = write_file(&link, "block", None).unwrap_err();
+
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), missing);
+        assert!(!missing.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("CLAUDE.md")]);
     }
 }

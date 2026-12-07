@@ -159,7 +159,7 @@ pub fn setup(server: Option<String>) -> Result<(), Failure> {
     let state_path = paths.state_dir.join("collect.db");
     let mut state = collect::state::CollectState::open(&state_path).map_err(Failure::error)?;
     let existing = state.setup_at();
-    let setup_at = state.record_setup(model::now());
+    let setup_at = state.record_setup(model::now()).map_err(Failure::error)?;
     let kept = if existing.is_some() { " (kept)" } else { "" };
     println!("setup time: {setup_at}{kept}");
 
