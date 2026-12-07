@@ -493,6 +493,40 @@ fn export_refuses_a_busy_directory() {
 }
 
 #[test]
+fn export_never_follows_a_symlinked_tree_root() {
+    let server = TestServer::start();
+    let id = {
+        let mut store = server.store();
+        create(&mut store, "Rooted", "body", "global").id
+    };
+    let dir = server.root().join("export");
+    export_dir(&server, &dir);
+
+    let outside = server.root().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("mine.txt"), b"mine").unwrap();
+    std::os::unix::fs::symlink(outside.join("mine.txt"), outside.join("link.txt")).unwrap();
+    std::fs::remove_dir_all(dir.join("records")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("records")).unwrap();
+
+    export_dir(&server, &dir);
+
+    let records = std::fs::symlink_metadata(dir.join("records")).unwrap();
+    assert!(records.file_type().is_dir());
+    assert!(
+        dir.join(format::record_path("global", "Rooted", &id))
+            .is_file()
+    );
+    assert_eq!(tree(&outside).keys().collect::<Vec<_>>(), vec!["mine.txt"]);
+    assert!(
+        std::fs::symlink_metadata(outside.join("link.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
 fn export_refuses_a_missing_database() {
     let server = TestServer::start();
     let dir = server.root().join("export");

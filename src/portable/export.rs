@@ -144,6 +144,17 @@ fn invalid_marker(marker: &Path) -> String {
 }
 
 fn remove_symlinks(root: &Path) -> Result<(), String> {
+    // A symlinked root would make read_dir and the writes follow it out of <dir>.
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return std::fs::remove_file(root)
+                .map_err(|error| format!("cannot remove {}: {error}", root.display()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot read {}: {error}", root.display())),
+    }
+
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
