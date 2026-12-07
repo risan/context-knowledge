@@ -82,6 +82,34 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+// The journal_mode switch returns SQLITE_BUSY at once instead of waiting on the
+// busy timeout, so two processes opening a new file would race here.
+fn enable_wal(conn: &Connection) -> Result<(), StoreError> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        let result = conn
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0));
+
+        match result {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                let busy = matches!(
+                    &error,
+                    rusqlite::Error::SqliteFailure(code, _)
+                        if matches!(
+                            code.code,
+                            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                        )
+                );
+                if !busy || std::time::Instant::now() >= deadline {
+                    return Err(error.into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         if let Some(parent) = path
@@ -110,9 +138,7 @@ impl Store {
     fn setup(mut conn: Connection, wal: bool) -> Result<Store, StoreError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         if wal {
-            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
-                row.get::<_, String>(0)
-            })?;
+            enable_wal(&conn)?;
         }
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.set_transaction_behavior(TransactionBehavior::Immediate);

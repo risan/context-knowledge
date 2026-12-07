@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Source, Status};
+use crate::model::{RecordContent, Source, Status};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatedBy {
@@ -105,4 +105,66 @@ pub struct SearchHit {
     pub match_kind: MatchKind,
     pub valid_from: Option<Timestamp>,
     pub valid_until: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditRequest {
+    pub base_version: i64,
+    #[serde(flatten)]
+    pub content: RecordContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub base_version: i64,
+    #[serde(rename = "type")]
+    pub link_type: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WriteResponse {
+    pub changed: bool,
+    pub record: RecordView,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StatusResponse {
+    pub server_version: String,
+    pub device: String,
+    pub records: RecordCounts,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchQuery {
+    pub q: String,
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub all_repos: bool,
+    #[serde(default)]
+    pub history: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub query: String,
+    pub repo: Option<String>,
+    pub all_repos: bool,
+    pub history: bool,
+    pub results: Vec<SearchHit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RelatedResponse {
+    pub id: String,
+    pub related: Vec<RelatedItem>,
 }

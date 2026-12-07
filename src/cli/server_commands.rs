@@ -1,0 +1,91 @@
+use std::path::{Path, PathBuf};
+
+use crate::cli::Failure;
+use crate::store::{Store, StoreError};
+use crate::{config, server};
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn db_path(config_flag: Option<&Path>, db_flag: Option<&Path>) -> Result<PathBuf, Failure> {
+    let xdg_config_home = env("XDG_CONFIG_HOME");
+    let home = env("HOME");
+    let xdg_data_home = env("XDG_DATA_HOME");
+
+    config::resolve_db_path(
+        db_flag,
+        config_flag,
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+        xdg_data_home.as_deref(),
+    )
+    .map_err(Failure::error)
+}
+
+fn open_store(path: &Path) -> Result<Store, Failure> {
+    Store::open(path).map_err(|error| {
+        Failure::error(format!("cannot open database {}: {error}", path.display()))
+    })
+}
+
+fn store_failure(error: StoreError) -> Failure {
+    Failure::error(error.to_string())
+}
+
+pub fn serve(
+    config_flag: Option<PathBuf>,
+    listen: Vec<String>,
+    db_flag: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let xdg_config_home = env("XDG_CONFIG_HOME");
+    let home = env("HOME");
+    let xdg_data_home = env("XDG_DATA_HOME");
+
+    let config = config::load_server_config(config::ServerConfigInput {
+        config_path: config_flag.as_deref(),
+        listen,
+        db: db_flag.as_deref(),
+        xdg_config_home: xdg_config_home.as_deref(),
+        home: home.as_deref(),
+        xdg_data_home: xdg_data_home.as_deref(),
+    })
+    .map_err(Failure::error)?;
+
+    server::serve(config).map_err(Failure::error)
+}
+
+pub fn device_add(
+    name: &str,
+    config_flag: Option<PathBuf>,
+    db_flag: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let path = db_path(config_flag.as_deref(), db_flag.as_deref())?;
+    let mut store = open_store(&path)?;
+
+    let token = store.add_device(name).map_err(store_failure)?;
+    println!("{token}");
+    eprintln!(
+        "device {name} added; the token is shown once; set it as token in ~/.config/ck/config.toml or CK_TOKEN on that device"
+    );
+
+    Ok(())
+}
+
+pub fn device_revoke(
+    name: &str,
+    config_flag: Option<PathBuf>,
+    db_flag: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let path = db_path(config_flag.as_deref(), db_flag.as_deref())?;
+    let mut store = open_store(&path)?;
+
+    match store.revoke_device(name).map_err(store_failure)? {
+        true => {
+            println!("device {name} revoked");
+
+            Ok(())
+        }
+        false => Err(Failure::not_found(format!("no device {name}"))),
+    }
+}
