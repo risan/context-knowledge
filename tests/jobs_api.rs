@@ -291,7 +291,7 @@ fn invalid_output_marks_failed_and_status_lists_it() {
 
 #[test]
 fn retry_route_requeues_only_failed_jobs() {
-    let server = TestServer::start_with_config(CONFIG);
+    let server = TestServer::start_with_config(&format!("{CONFIG}extraction = \"fake\"\n"));
     seed(&server);
     enqueue(&server);
 
@@ -315,6 +315,7 @@ fn retry_route_requeues_only_failed_jobs() {
     assert_eq!(code, 200, "{body}");
     let view: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(view["state"], "pending");
+    assert_eq!(view["route"], "fake");
 
     let (code, body) = server.api(
         "POST",

@@ -85,7 +85,8 @@ pub async fn retry(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<JobView>, ApiError> {
-    let view = run_store(&state, move |store| store.retry_job(id, model::now())).await?;
+    let mut view = run_store(&state, move |store| store.retry_job(id, model::now())).await?;
+    view.route = state.jobs.routes.get(&view.job_type).cloned();
 
     Ok(Json(view))
 }
