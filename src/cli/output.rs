@@ -151,13 +151,15 @@ fn source_lines(source: &Source) -> Vec<String> {
     }
 }
 
-fn push_sources(text: &mut String, sources: &[Source], indent: &str) {
+fn push_sources(text: &mut String, sources: &[Source], heading_indent: &str) {
     if sources.is_empty() {
-        text.push_str(&format!("{indent}none\n"));
+        text.push_str(&format!("{heading_indent}sources: none\n"));
 
         return;
     }
 
+    text.push_str(&format!("{heading_indent}sources:\n"));
+    let indent = format!("{heading_indent}  ");
     for source in sources {
         for (index, line) in source_lines(source).into_iter().enumerate() {
             if index == 0 {
@@ -213,8 +215,7 @@ pub fn record_text(view: &RecordView) -> String {
         text.push_str(&view.body);
         text.push('\n');
     }
-    text.push_str("sources:\n");
-    push_sources(&mut text, &view.sources, "  ");
+    push_sources(&mut text, &view.sources, "");
     if !view.links.is_empty() {
         text.push_str("links:\n");
         for link in &view.links {
@@ -228,9 +229,10 @@ pub fn record_text(view: &RecordView) -> String {
         }
     }
     if view.status == Status::Conflict {
-        text.push_str("conflict with:\n");
         if view.conflict_with.is_empty() {
-            text.push_str("  no linked record\n");
+            text.push_str("conflict with: no linked record\n");
+        } else {
+            text.push_str("conflict with:\n");
         }
         for side in &view.conflict_with {
             text.push_str(&format!(
@@ -244,8 +246,7 @@ pub fn record_text(view: &RecordView) -> String {
             for line in side.body.lines() {
                 text.push_str(&format!("    {line}\n"));
             }
-            text.push_str("    sources:\n");
-            push_sources(&mut text, &side.sources, "      ");
+            push_sources(&mut text, &side.sources, "    ");
         }
     }
 
@@ -497,6 +498,22 @@ mod tests {
         assert!(text.contains("    the other side"));
         assert!(text.contains("    sources:"));
         assert!(text.contains("      - client seed, added 2026-11-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn record_text_names_empty_sources_and_conflict_sides_on_one_line() {
+        let mut view = view();
+        view.sources = Vec::new();
+        view.status = Status::Conflict;
+        view.conflict_with = Vec::new();
+
+        let text = record_text(&view);
+
+        assert!(text.contains("\nsources: none\n"), "{text}");
+        assert!(
+            text.contains("\nconflict with: no linked record\n"),
+            "{text}"
+        );
     }
 
     #[test]
