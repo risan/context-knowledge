@@ -722,6 +722,7 @@ pub fn run(
     }
     measuring.store(true, Ordering::SeqCst);
 
+    report(format!("timing {searches} searches"));
     let exe = std::env::current_exe().map_err(|error| format!("cannot find ck: {error}"))?;
     let mut times = Vec::with_capacity(search_list.len());
     let mut errors = 0;
@@ -807,9 +808,6 @@ pub fn run(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let (p50_ms, p95_ms, max_ms) = percentiles(times);
-    report(format!(
-        "searches: {searches} ({errors} errors, {empty} without results, {fallbacks} keyword fallbacks); p50 {p50_ms:.1} ms, p95 {p95_ms:.1} ms, max {max_ms:.1} ms"
-    ));
 
     Ok(BenchReport {
         searches,

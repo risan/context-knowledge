@@ -39,6 +39,93 @@ Ctrl-C or SIGTERM.
 Traffic and tokens cross the network as plain HTTP, so bind the server to a
 Tailscale address (or a trusted LAN). There is no TLS yet.
 
+## Embeddings and hybrid search
+
+`ck search` combines keyword results with a small local multilingual embedding
+model. The model runs on the server host, in pure Rust, and its vectors live in
+the same SQLite database.
+
+Install it once on the server host with one HTTPS download of about 436 MB
+(`tokenizer.json` and `model.safetensors`, pinned by size and sha256):
+
+```sh
+ck model install
+```
+
+`--from <dir>` copies an offline copy of the two files instead (one `tokenizer.json`
+and one `model.safetensors`, in the model directory). Nothing is downloaded in
+tests or in `ck serve`. The server must be restarted after the install to load
+the model; until then, and whenever the model is missing, loading, indexing or
+has failed, search answers from keywords only and `--json` says so:
+
+```json
+{"fallback": true, "fallback_reason": "embedding model ... is not installed; run ck model install on the server host"}
+```
+
+The shape is documented in [docs/json.md](docs/json.md). The server's
+`~/.config/ck/server.toml` holds the setting:
+
+```toml
+[embedding]
+model = "static-similarity-mrl-multilingual-v1"   # default; "none" turns embeddings off; "test-hash" is for tests
+# dir = "/srv/ck/models/static-similarity-mrl-multilingual-v1"   # default: <data dir>/ck/models/<model>
+# concepts = [["ship", "deploy"]]                  # test-hash only: words that share one vector key
+```
+
+New and edited records are embedded in the background; writes never wait for
+the model. After a model change, the server re-embeds every record in the
+background while keyword search keeps answering. The search also returns the
+extraction merge step's candidate matches: a finding worded differently from an
+existing record is offered to the judge as a candidate.
+
+`ck status` shows the embedding state and its counts:
+
+```
+embedding: static-similarity-mrl-multilingual-v1@b68f412/512 ready; 1200 indexed, 0 pending
+```
+
+`ck status` also shows the record usage signals: the most used records, records
+never returned, and recent searches that returned nothing. Each record returned
+by `ck search`, `ck get` and `ck related` is counted; internal reads (for
+example by `ck edit` or `ck link`) are not. Counts are flushed in the
+background and at shutdown, and are reset by `ck import --replace`.
+
+## Evaluation and benchmarks
+
+`ck eval` runs the versioned fixture and question set compiled into the binary,
+in keyword-only and hybrid mode, and prints hit@1 and hit@5 per question type.
+It exits `1` when the quality gate fails:
+
+```sh
+ck eval
+```
+
+The question set is stored in `eval/questions.toml`; changing a question is a
+change to the measurement, not a tuning step.
+
+`ck bench` reproduces the speed and memory measurement. On the server host,
+`prepare` builds a separate 50 000-record database (plus a 400-turn session)
+and a server config with no providers:
+
+```sh
+ck bench prepare --dir /srv/ck-bench --listen 100.64.0.10:7979
+ck serve --config /srv/ck-bench/server.toml
+```
+
+On a client with the printed device token:
+
+```sh
+CK_SERVER=http://100.64.0.10:7979 CK_TOKEN=ck_... ck bench run
+```
+
+`bench run` waits until embedding is ready, runs a canned extraction worker
+through the job API, times 200 sequential `ck search` processes in each
+question's repository scope, and reads the server's peak resident memory from
+`ck status`. It reports p50, p95, max and memory, and exits `0` only when the
+target (p95 under 100 ms, peak resident under 300 MB) is met and every R8
+condition holds. A small or `test-hash` store only measures; it never
+certifies.
+
 ## Devices
 
 Every client request needs a token for the device it runs on. Tokens are shown
@@ -88,7 +175,7 @@ ck search deploy --json          # documented shape, see docs/json.md
 ck get <id>                      # the full record, sources, links, window
 ck get <id> --version 2          # an earlier version
 ck related <id>                  # links in both directions
-ck status                        # server, version, counts, device
+ck status                        # server, version, counts, device, embedding, usage, memory
 ```
 
 Write:
@@ -353,6 +440,22 @@ systemctl --user enable --now ck-worker.service
 - These flags were probed on `claude` 2.1.337 and `codex` 0.174.0. A CLI
   version that drops or renames one fails the step with the CLI's error; the
   job is then `failed` and visible in `ck status`.
+
+## Upgrading
+
+This version migrates the database. The previous `ck` refuses a migrated
+database afterwards (`database schema <n> is newer than this ck`), so before
+upgrading:
+
+1. Stop `ck serve`.
+2. Copy the database file together with the `-wal` and `-shm` files beside it.
+3. Start the new `ck`. The model install is separate (`ck model install`).
+
+To roll back: stop the new server, run `ck export <dir>` with the new binary
+(records only), put the copy back, start the previous binary, and run
+`ck import <dir> --replace` to carry over the records written since the
+upgrade. Sessions, jobs, devices added and usage counts since the upgrade are
+lost.
 
 ## Exit codes
 
