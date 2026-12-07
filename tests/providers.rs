@@ -424,6 +424,39 @@ fn descendant_holding_stdout_cannot_outlive_the_deadline() {
 }
 
 #[test]
+fn provider_that_closes_its_pipes_cannot_outlive_the_deadline() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let pid_file = home.path().join("pid");
+    let script = bin.join("claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec >/dev/null 2>&1 </dev/null\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let stub = StubCli::install(&home.path().join("unused"), "claude");
+    let mut provider = cli_provider(ProviderKind::Claude, &stub, None);
+    provider.command = Some(script.display().to_string());
+    let started = Instant::now();
+
+    let error = run_step(&provider, &timed_step(1), Some(&home.path().join("jobs"))).unwrap_err();
+
+    assert!(error.contains("timed out after 1 s"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(gone_or_zombie(pid), "the provider {pid} is still running");
+}
+
+#[test]
 fn cli_output_over_8_mib_is_an_error() {
     let home = tempfile::tempdir().unwrap();
     let stub = StubCli::install(&home.path().join("bin"), "claude");

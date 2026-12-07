@@ -276,7 +276,9 @@ fn supervise(mut child: Child, input: &str, timeout_secs: u64) -> Result<Finishe
                 readers += 1;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            // Both readers are done, but the child may still run with its
+            // pipes closed: keep polling it until the deadline.
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(remaining.min(POLL)),
         }
     }
 
