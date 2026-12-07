@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Author, Quote, RecordContent};
 
 pub mod output;
+pub mod prompt;
 
 /// Bytes of model output a step may return; larger output fails the step.
 pub const MAX_STEP_OUTPUT: usize = 1_048_576;
@@ -50,6 +51,9 @@ pub struct PartSpan {
     pub first: i64,
     pub end: i64,
     pub chars: Option<(usize, usize)>,
+    /// Chars of the previous piece repeated at the start of this one.
+    #[serde(default)]
+    pub overlap: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

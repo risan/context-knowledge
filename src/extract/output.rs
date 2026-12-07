@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::extract::prompt::cut_summary;
 use crate::extract::{Decision, Finding, Listed, PartTurn};
 use crate::model::{self, Author, Quote, RecordContent};
 
@@ -12,7 +13,6 @@ const MAX_ALIASES: usize = 10;
 const MAX_ALIAS_CHARS: usize = 100;
 const MAX_QUOTES: usize = 10;
 const MAX_QUOTE_CHARS: usize = 2_000;
-const MAX_SUMMARY_CHARS: usize = 4_000;
 
 #[derive(Debug)]
 pub struct PartResult {
@@ -63,35 +63,6 @@ struct RawDecision {
 
 pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn serialized_chars(text: &str) -> usize {
-    serde_json::to_string(text)
-        .map(|serialized| serialized.chars().count())
-        .unwrap_or(usize::MAX)
-}
-
-/// Cuts a summary on a char boundary until its serialized size is at most
-/// 4 000 chars.
-pub(crate) fn cut_summary(text: &str) -> String {
-    if serialized_chars(text) <= MAX_SUMMARY_CHARS {
-        return text.to_string();
-    }
-
-    let total = text.chars().count();
-    let mut low = 0;
-    let mut high = total;
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        let candidate: String = text.chars().take(middle).collect();
-        if serialized_chars(&candidate) <= MAX_SUMMARY_CHARS {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-
-    text.chars().take(low).collect()
 }
 
 pub fn json_object_of(text: &str) -> Result<serde_json::Map<String, Value>, String> {
