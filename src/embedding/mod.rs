@@ -1,4 +1,5 @@
 pub mod index;
+pub mod install;
 pub mod static_model;
 pub mod test_hash;
 pub mod wordpiece;

@@ -329,6 +329,10 @@ mod tests {
             db: db.to_path_buf(),
             jobs: Default::default(),
             providers: Vec::new(),
+            embedding: crate::config::EmbeddingConfig {
+                model: crate::config::EmbeddingModel::None,
+                dir: std::path::PathBuf::from("/nonexistent"),
+            },
         }
     }
 

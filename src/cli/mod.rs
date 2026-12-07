@@ -1,5 +1,6 @@
 pub mod collect_commands;
 pub mod edit;
+pub mod eval_commands;
 pub mod output;
 pub mod password;
 pub mod portable_commands;
@@ -138,6 +139,20 @@ pub enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ModelCommand {
+    Install {
+        #[arg(long)]
+        from: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -335,6 +350,9 @@ pub fn run() -> ExitCode {
             config,
             db,
         } => portable_commands::import(&dir, replace, config, db),
+        Command::Model { command } => match command {
+            ModelCommand::Install { from, config } => eval_commands::model_install(from, config),
+        },
     };
 
     match result {
