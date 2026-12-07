@@ -3,6 +3,7 @@ pub mod cli;
 pub mod client;
 pub mod collect;
 pub mod config;
+pub mod extract;
 pub mod ids;
 pub mod model;
 pub mod owner;

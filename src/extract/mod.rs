@@ -1,0 +1,102 @@
+use std::collections::BTreeMap;
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Author, Quote, RecordContent};
+
+/// Bytes of model output a step may return; larger output fails the step.
+pub const MAX_STEP_OUTPUT: usize = 1_048_576;
+
+/// The job row's progress between steps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub next_turn: i64,
+    /// > 0 while the next part continues a turn that was split.
+    pub next_char: usize,
+    pub part: Option<PartSpan>,
+    pub parts: i64,
+    pub summary: Option<String>,
+    pub findings: Vec<Finding>,
+    pub decided: Vec<Option<Decision>>,
+    /// Per finding: the store candidate set `(id, version)` its decision was
+    /// made against.
+    pub judged_against: Vec<Option<Vec<(String, i64)>>>,
+    /// Findings to judge again (D27).
+    pub retarget: BTreeMap<usize, Retarget>,
+    /// The judge batch of the current claim.
+    pub batch: Vec<Listed>,
+    pub rejudges: i64,
+    pub redos: i64,
+    pub rejected: i64,
+    pub invalid: i64,
+}
+
+impl Progress {
+    pub fn start(from_turn: i64) -> Progress {
+        Progress {
+            next_turn: from_turn,
+            ..Progress::default()
+        }
+    }
+}
+
+/// Whole turns `[first, end)`, or with `chars = Some((a, b))` only chars
+/// `[a, b)` of turn `first` (`end = first + 1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartSpan {
+    pub first: i64,
+    pub end: i64,
+    pub chars: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retarget {
+    /// Every candidate that resolves to a record superseded before this
+    /// finding.
+    pub excluded: Vec<Target>,
+    /// The findings that created the current (terminal) replacements.
+    pub offer: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    /// Normalized; scope is the session's.
+    pub content: RecordContent,
+    /// Link type and an index into `Progress.findings`.
+    pub links: Vec<(String, usize)>,
+    /// Author and `at` come from the stored turn.
+    pub quotes: Vec<Quote>,
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Target {
+    Record(String),
+    Finding(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decision {
+    New,
+    Same(Target),
+    Changed(Target),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    pub finding: usize,
+    /// Store candidates at claim time.
+    pub set: Vec<(String, i64)>,
+    /// Handle (`"R1"..` or `"F<j>"`) to the target it names.
+    pub handles: Vec<(String, Target)>,
+}
+
+/// One stored turn, the whole of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartTurn {
+    pub turn: i64,
+    pub author: Author,
+    pub at: Option<Timestamp>,
+    pub text: String,
+}

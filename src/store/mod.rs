@@ -5,6 +5,7 @@ pub mod records;
 pub mod schema;
 pub mod search;
 pub mod sessions;
+pub mod similar;
 
 use std::path::Path;
 use std::time::Duration;
