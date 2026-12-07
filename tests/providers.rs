@@ -173,6 +173,17 @@ fn answer_echoing_the_key_is_an_error() {
 
     assert!(error.contains("contains the provider's API key"), "{error}");
     assert!(!error.contains(KEY), "{error}");
+
+    // The same key with its first letter JSON-escaped.
+    let escaped = format!("\\u0073{}", &KEY[1..]);
+    let fake = FakeProvider::start();
+    fake.on(
+        "system text",
+        &format!("{{\"summary\": \"{escaped}\", \"findings\": []}}"),
+    );
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+    let error = run_step(&provider, &step(), None).unwrap_err();
+    assert!(error.contains("contains the provider's API key"), "{error}");
 }
 
 #[test]

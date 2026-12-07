@@ -28,11 +28,23 @@ pub fn check_ready(provider: &ProviderConfig) -> Result<(), String> {
 /// a summary, a record or a stored error.
 fn refuse_key_echo(output: String, provider: &ProviderConfig) -> Result<String, String> {
     match &provider.api_key {
-        Some(key) if !key.is_empty() && output.contains(key.as_str()) => {
+        Some(key)
+            if !key.is_empty()
+                && (output.contains(key.as_str()) || decoded_contains(&output, key)) =>
+        {
             Err("the answer contains the provider's API key".to_string())
         }
         _ => Ok(output),
     }
+}
+
+/// The server stores the decoded JSON (`\u0073k-..` is `sk-..`), so the check
+/// also looks at the answer as the server will read it.
+fn decoded_contains(output: &str, key: &str) -> bool {
+    crate::extract::output::json_object_of(output)
+        .ok()
+        .and_then(|object| serde_json::to_string(&object).ok())
+        .is_some_and(|decoded| decoded.contains(key))
 }
 
 pub fn run_step(
