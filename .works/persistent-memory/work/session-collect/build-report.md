@@ -14,6 +14,7 @@ Tests: `cargo test -j 2 -- --test-threads=2` → pending
 - S5 — d31fd8c — JSONL reader and the Claude Code, Codex and OMP readers
 - S6 — f131144 — OpenCode reader (read-only, WAL-safe, part ordering)
 - S7 — 82e023d — Scope rules (paths in both forms, include roots, ancestry, repo walk)
-- S8 — pending — `ck collect`: run loop, exactly-once chunks, gaps, dry run, status local run, CLI and tests
+- S8 — 8e3f875 — `ck collect`: run loop, exactly-once chunks, gaps, dry run, status local run, CLI and tests
+- S9 — pending — `ck setup`: credentials, instruction blocks, systemd user timer, status after collection
 
 ## Deviations

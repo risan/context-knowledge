@@ -107,6 +107,10 @@ pub enum Command {
         #[arg(long = "dry-run")]
         dry_run: bool,
     },
+    Setup {
+        #[arg(long)]
+        server: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -281,6 +285,7 @@ pub fn run() -> ExitCode {
         } => with_client(|client| write_commands::link(client, &id, &link_type, &target)),
         Command::Edit { id } => with_client(|client| edit::edit(client, &id)),
         Command::Collect { history, dry_run } => collect_commands::collect(history, dry_run),
+        Command::Setup { server } => collect_commands::setup(server),
     };
 
     match result {

@@ -8,4 +8,5 @@ pub mod model;
 pub mod owner;
 pub mod repo;
 pub mod server;
+pub mod setup;
 pub mod store;
