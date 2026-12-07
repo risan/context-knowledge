@@ -18,6 +18,88 @@ pub struct ServerConfigInput<'a> {
     pub xdg_data_home: Option<&'a str>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    pub server: String,
+    pub token: String,
+}
+
+pub struct ClientConfigInput<'a> {
+    pub config_path: Option<&'a Path>,
+    pub xdg_config_home: Option<&'a str>,
+    pub home: Option<&'a str>,
+    pub ck_server: Option<&'a str>,
+    pub ck_token: Option<&'a str>,
+}
+
+#[derive(Default, Deserialize)]
+struct ClientFileConfig {
+    server: Option<String>,
+    token: Option<String>,
+}
+
+pub fn load_client_config(input: ClientConfigInput<'_>) -> Result<ClientConfig, String> {
+    let path = client_config_path(input.config_path, input.xdg_config_home, input.home)?;
+    let file = match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str::<ClientFileConfig>(&text)
+            .map_err(|error| format!("invalid client config {}: {error}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ClientFileConfig::default(),
+        Err(error) => {
+            return Err(format!(
+                "cannot read client config {}: {error}",
+                path.display()
+            ));
+        }
+    };
+
+    let server = match input.ck_server {
+        Some(server) => server.to_string(),
+        None => file.server.ok_or_else(|| {
+            format!(
+                "no server configured; set server in {} or CK_SERVER",
+                path.display()
+            )
+        })?,
+    };
+    if !server.starts_with("http://") {
+        return Err(format!("server URL must start with http:// (got {server})"));
+    }
+    let server = server.trim_end_matches('/').to_string();
+
+    let token = match input.ck_token {
+        Some(token) => token.to_string(),
+        None => file.token.ok_or_else(|| {
+            format!(
+                "no device token configured; set token in {} or CK_TOKEN",
+                path.display()
+            )
+        })?,
+    };
+
+    Ok(ClientConfig { server, token })
+}
+
+pub fn client_config_path(
+    config_flag: Option<&Path>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = config_flag {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(xdg) = xdg_config_home {
+        return Ok(PathBuf::from(xdg).join("ck").join("config.toml"));
+    }
+    if let Some(home) = home {
+        return Ok(PathBuf::from(home)
+            .join(".config")
+            .join("ck")
+            .join("config.toml"));
+    }
+
+    Err("no home directory to find the client config; set CK_CONFIG".to_string())
+}
+
 #[derive(Default, Deserialize)]
 struct FileConfig {
     #[serde(default)]
@@ -275,5 +357,87 @@ mod tests {
             default_db_path(None, Some("/home")).unwrap(),
             PathBuf::from("/home/.local/share/ck/ck.db")
         );
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn load(
+        dir: &std::path::Path,
+        config: Option<PathBuf>,
+        ck_server: Option<&str>,
+        ck_token: Option<&str>,
+    ) -> Result<ClientConfig, String> {
+        let xdg_config = dir.join("config");
+        let home = dir.join("home");
+
+        load_client_config(ClientConfigInput {
+            config_path: config.as_deref(),
+            xdg_config_home: Some(xdg_config.to_str().unwrap()),
+            home: Some(home.to_str().unwrap()),
+            ck_server,
+            ck_token,
+        })
+    }
+
+    #[test]
+    fn client_env_overrides_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "server = \"http://file:1\"\ntoken = \"from-file\"\n").unwrap();
+
+        let config = load(
+            temp.path(),
+            Some(path),
+            Some("http://env:2"),
+            Some("from-env"),
+        )
+        .unwrap();
+
+        assert_eq!(config.server, "http://env:2");
+        assert_eq!(config.token, "from-env");
+    }
+
+    #[test]
+    fn client_requires_http_url() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let error = load(temp.path(), None, Some("https://host:1"), Some("token")).unwrap_err();
+
+        assert!(error.contains("must start with http://"), "{error}");
+    }
+
+    #[test]
+    fn client_missing_server_names_config_path() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let error = load(temp.path(), None, None, None).unwrap_err();
+
+        assert!(error.contains("no server configured"), "{error}");
+        assert!(
+            error.contains(
+                &temp
+                    .path()
+                    .join("config")
+                    .join("ck")
+                    .join("config.toml")
+                    .display()
+                    .to_string()
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn client_strips_trailing_slash() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let config = load(temp.path(), None, Some("http://host:7878/"), Some("token")).unwrap();
+
+        assert_eq!(config.server, "http://host:7878");
     }
 }

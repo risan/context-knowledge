@@ -1,10 +1,15 @@
+pub mod output;
 pub mod password;
+pub mod read_commands;
 pub mod server_commands;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+use crate::client::{Client, ClientError};
+use crate::config;
 
 #[derive(Parser)]
 #[command(name = "ck", version, about = "Context Knowledge")]
@@ -30,6 +35,34 @@ pub enum Command {
     Owner {
         #[command(subcommand)]
         command: OwnerCommand,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Search {
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long = "all-repos")]
+        all_repos: bool,
+        #[arg(long)]
+        history: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    Get {
+        id: String,
+        #[arg(long)]
+        version: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    Related {
+        id: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -82,6 +115,47 @@ impl Failure {
     }
 }
 
+pub fn client_from_env() -> Result<Client, Failure> {
+    let config_path = std::env::var_os("CK_CONFIG").map(PathBuf::from);
+    let xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let ck_server = std::env::var("CK_SERVER").ok();
+    let ck_token = std::env::var("CK_TOKEN").ok();
+
+    let config = config::load_client_config(config::ClientConfigInput {
+        config_path: config_path.as_deref(),
+        xdg_config_home: xdg_config_home.as_deref(),
+        home: home.as_deref(),
+        ck_server: ck_server.as_deref(),
+        ck_token: ck_token.as_deref(),
+    })
+    .map_err(Failure::error)?;
+
+    Ok(Client::new(config.server, config.token))
+}
+
+pub fn client_failure(error: ClientError, server: &str) -> Failure {
+    match error {
+        ClientError::Unreachable(cause) => Failure::error(cause),
+        ClientError::NotFound(message) => Failure::not_found(message),
+        ClientError::Conflict { message, .. } => {
+            Failure::error(format!("{message} (server {server})"))
+        }
+        ClientError::Rejected { status, message } => {
+            Failure::error(format!("{message} (server {server}, HTTP {status})"))
+        }
+    }
+}
+
+fn with_client<F>(work: F) -> Result<(), Failure>
+where
+    F: FnOnce(&Client) -> Result<(), Failure>,
+{
+    let client = client_from_env()?;
+
+    work(&client)
+}
+
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
 
@@ -100,6 +174,22 @@ pub fn run() -> ExitCode {
                 server_commands::owner_set_password(config, db)
             }
         },
+        Command::Status { json } => with_client(|client| read_commands::status(client, json)),
+        Command::Search {
+            query,
+            limit,
+            all_repos,
+            history,
+            json,
+        } => with_client(|client| {
+            read_commands::search(client, query, limit, all_repos, history, json)
+        }),
+        Command::Get { id, version, json } => {
+            with_client(|client| read_commands::get(client, &id, version, json))
+        }
+        Command::Related { id, json } => {
+            with_client(|client| read_commands::related(client, &id, json))
+        }
     };
 
     match result {

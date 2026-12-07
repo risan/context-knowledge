@@ -300,18 +300,47 @@ impl TestServer {
         );
     }
 
-    pub fn ck(&self, args: &[&str]) -> Output {
-        let mut command = ck_command(self.root());
-        command.args(args);
-
-        finish(command, "ck")
-    }
-
     pub fn ck_db(&self, args: &[&str]) -> Output {
         let mut command = ck_command(self.root());
         command.args(args).arg("--db").arg(&self.db);
 
         finish(command, "ck")
+    }
+
+    pub fn ck(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.ck_with(cwd, args, &[], None)
+    }
+
+    pub fn ck_with(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Output {
+        let mut command = ck_command(self.root());
+        command
+            .current_dir(cwd)
+            .args(args)
+            .env("CK_SERVER", &self.url)
+            .env("CK_TOKEN", &self.token);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+
+        finish_stdin(command, "ck", stdin)
+    }
+
+    pub fn ck_tty(&self, cwd: &Path, args: &[&str], typed: &[&str]) -> TtyRun {
+        let mut env = test_env(self.root());
+        env.push(("CK_SERVER".to_string(), self.url.clone()));
+        env.push(("CK_TOKEN".to_string(), self.token.clone()));
+        let refs: Vec<(&str, &str)> = env
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+
+        run_tty(ck_bin(), args, &refs, cwd, typed, 20)
     }
 
     pub fn ck_at(&self, cwd: &Path, args: &[&str]) -> Output {
@@ -357,8 +386,12 @@ fn raw_device_add(root: &Path, db: &Path, name: &str) -> String {
         .to_string()
 }
 
-fn finish(mut command: Command, label: &str) -> Output {
-    let finished = run_with_timeout(&mut command, 20);
+fn finish(command: Command, label: &str) -> Output {
+    finish_stdin(command, label, None)
+}
+
+fn finish_stdin(mut command: Command, label: &str, stdin: Option<&str>) -> Output {
+    let finished = run_with_timeout_stdin(&mut command, 20, stdin);
 
     assert!(
         !finished.timed_out,
@@ -593,4 +626,43 @@ pub fn run_tty(
         output,
         timed_out,
     }
+}
+
+pub fn git_repo(parent: &Path, name: &str, remote: Option<&str>) -> PathBuf {
+    let path = parent.join(name);
+    std::fs::create_dir_all(&path).expect("cannot create the git directory");
+
+    let mut init = base_command(parent, "git");
+    init.current_dir(&path).args(["init", "-q"]);
+    let finished = run_with_timeout(&mut init, 20);
+    assert!(
+        finished.output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&finished.output.stderr)
+    );
+
+    if let Some(remote) = remote {
+        let mut add = base_command(parent, "git");
+        add.current_dir(&path)
+            .args(["remote", "add", "origin", remote]);
+        let finished = run_with_timeout(&mut add, 20);
+        assert!(
+            finished.output.status.success(),
+            "git remote add failed: {}",
+            String::from_utf8_lossy(&finished.output.stderr)
+        );
+    }
+
+    path
+}
+
+pub fn free_port_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("cannot bind a free port");
+    let port = listener
+        .local_addr()
+        .expect("cannot read the free port")
+        .port();
+    drop(listener);
+
+    format!("http://127.0.0.1:{port}")
 }
