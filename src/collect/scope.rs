@@ -380,6 +380,39 @@ mod tests {
         BTreeSet::new()
     }
 
+    /// The production code runs `git` with the inherited environment, which
+    /// would read the developer's git configuration. A test that reaches it
+    /// runs again as a child test process whose environment holds only PATH, a
+    /// temporary HOME and `GIT_CONFIG_NOSYSTEM`. Returns true in that child.
+    fn in_clean_environment(test: &str) -> bool {
+        if std::env::var_os("CK_CLEAN_TEST").is_some() {
+            return true;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                format!("collect::scope::tests::{test}").as_str(),
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("CK_CLEAN_TEST", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{test} in a clean environment:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        false
+    }
+
     #[test]
     fn is_under_matches_whole_components() {
         assert!(is_under(Path::new("/tmp/x"), Path::new("/tmp")));
@@ -707,6 +740,10 @@ mod tests {
 
     #[test]
     fn repos_under_finds_every_repo_and_skips_dependency_trees() {
+        if !in_clean_environment("repos_under_finds_every_repo_and_skips_dependency_trees") {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let root = home.join("root");
@@ -756,6 +793,10 @@ mod tests {
 
     #[test]
     fn walk_stops_at_the_limit_with_an_error() {
+        if !in_clean_environment("walk_stops_at_the_limit_with_an_error") {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir_all(root.join("a/b")).unwrap();
@@ -871,6 +912,10 @@ mod tests {
 
     #[test]
     fn worktree_outside_include_root_has_the_repo_identity() {
+        if !in_clean_environment("worktree_outside_include_root_has_the_repo_identity") {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let code = home.join("code");
@@ -893,6 +938,10 @@ mod tests {
 
     #[test]
     fn deleted_worktree_uses_existing_ancestor_under_include_root() {
+        if !in_clean_environment("deleted_worktree_uses_existing_ancestor_under_include_root") {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let code = home.join("code");
@@ -917,6 +966,12 @@ mod tests {
 
     #[test]
     fn deleted_dir_outside_include_roots_gets_no_identity_even_inside_a_home_repo() {
+        if !in_clean_environment(
+            "deleted_dir_outside_include_roots_gets_no_identity_even_inside_a_home_repo",
+        ) {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         repo(home, ".", "git@github.com:acme/home.git");
@@ -934,6 +989,10 @@ mod tests {
 
     #[test]
     fn deleted_dir_under_an_include_root_ignores_a_repo_above_it() {
+        if !in_clean_environment("deleted_dir_under_an_include_root_ignores_a_repo_above_it") {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         repo(home, ".", "git@github.com:acme/home.git");
@@ -950,6 +1009,10 @@ mod tests {
 
     #[test]
     fn identity_falls_back_to_repo_hint() {
+        if !in_clean_environment("identity_falls_back_to_repo_hint") {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let plain = temp.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
@@ -964,6 +1027,10 @@ mod tests {
 
     #[test]
     fn repo_hint_is_never_shared_between_sessions_of_one_cwd() {
+        if !in_clean_environment("repo_hint_is_never_shared_between_sessions_of_one_cwd") {
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let deleted = temp.path().join("deleted-worktree");
         let cwd = deleted.to_str().unwrap();
