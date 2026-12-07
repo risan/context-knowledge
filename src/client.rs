@@ -70,6 +70,9 @@ impl Client {
         if query.history {
             params.push(("history", "true".to_string()));
         }
+        if query.semantic {
+            params.push(("semantic", "true".to_string()));
+        }
         if let Some(limit) = query.limit {
             params.push(("limit", limit.to_string()));
         }

@@ -16,13 +16,14 @@ pub struct SearchParams {
     pub limit: usize,
 }
 
-const REPO_BOOST: f64 = 1.5;
+pub(super) const REPO_BOOST: f64 = 1.5;
 const SNIPPET_CHARS: usize = 160;
-const FILTER: &str =
+pub(super) const FILTER: &str =
     "(r.scope = 'global' OR r.scope = ?2 OR ?3) AND (?4 OR r.status <> 'archived')";
-const SCOPE_RANK: &str = "CASE WHEN r.scope = ?2 THEN 0 WHEN r.scope = 'global' THEN 1 ELSE 2 END";
+pub(super) const SCOPE_RANK: &str =
+    "CASE WHEN r.scope = ?2 THEN 0 WHEN r.scope = 'global' THEN 1 ELSE 2 END";
 
-type RowTuple = (
+pub(super) type RowTuple = (
     String,
     i64,
     String,
@@ -35,7 +36,7 @@ type RowTuple = (
 );
 
 #[derive(Clone, Copy)]
-enum ExactGroup {
+pub(super) enum ExactGroup {
     Id,
     Title,
     Alias,
@@ -106,7 +107,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exact_group(
+    pub(super) fn exact_group(
         &self,
         group: ExactGroup,
         match_kind: MatchKind,
@@ -200,7 +201,7 @@ impl Store {
     }
 }
 
-fn row_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowTuple> {
+pub(super) fn row_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowTuple> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -214,7 +215,7 @@ fn row_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowTuple> {
     ))
 }
 
-fn build_hit(row: RowTuple, match_kind: MatchKind) -> Result<SearchHit, StoreError> {
+pub(super) fn build_hit(row: RowTuple, match_kind: MatchKind) -> Result<SearchHit, StoreError> {
     let (id, version, status, scope, kind, title, snippet, valid_from, valid_until) = row;
     let status = Status::parse(&status)
         .ok_or_else(|| StoreError::Data(format!("unknown record status {status:?}")))?;
@@ -233,7 +234,7 @@ fn build_hit(row: RowTuple, match_kind: MatchKind) -> Result<SearchHit, StoreErr
     })
 }
 
-fn clean_snippet(text: &str) -> String {
+pub(super) fn clean_snippet(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
 
     collapsed.chars().take(SNIPPET_CHARS).collect()

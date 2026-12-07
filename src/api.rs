@@ -90,6 +90,7 @@ pub enum MatchKind {
     Title,
     Alias,
     Keyword,
+    Semantic,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,6 +214,8 @@ pub struct SearchQuery {
     pub all_repos: bool,
     #[serde(default)]
     pub history: bool,
+    #[serde(default)]
+    pub semantic: bool,
     pub limit: Option<usize>,
 }
 
@@ -223,6 +226,19 @@ pub struct SearchResponse {
     pub all_repos: bool,
     pub history: bool,
     pub results: Vec<SearchHit>,
+    #[serde(default = "predates_hybrid")]
+    pub fallback: bool,
+    #[serde(default = "predates_hybrid_reason")]
+    pub fallback_reason: Option<String>,
+}
+
+// A new client reading an old server must report keyword fallback, not hybrid.
+fn predates_hybrid() -> bool {
+    true
+}
+
+fn predates_hybrid_reason() -> Option<String> {
+    Some("the server predates hybrid search".to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

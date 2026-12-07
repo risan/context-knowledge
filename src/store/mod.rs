@@ -1,4 +1,5 @@
 pub mod devices;
+pub mod hybrid;
 pub mod jobs;
 pub mod owner;
 pub mod portable;

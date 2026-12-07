@@ -161,10 +161,10 @@ pub async fn report_collect_run(
     Ok(Json(view))
 }
 
-pub async fn search(
-    State(state): State<AppState>,
-    Query(query): Query<SearchQuery>,
-) -> Result<Json<SearchResponse>, ApiError> {
+pub async fn search_response(
+    state: &AppState,
+    query: SearchQuery,
+) -> Result<SearchResponse, ApiError> {
     let text = query.q.trim().to_string();
     if text.is_empty() || text.chars().count() > 1000 {
         return Err(ApiError::invalid("query must be 1 to 1000 characters"));
@@ -190,15 +190,41 @@ pub async fn search(
         history: query.history,
         limit,
     };
-    let results = run_store(&state, move |store| store.search(&params)).await?;
+    let semantic = query.semantic;
+    let outcome = run_store(state, move |store| {
+        store.search_hybrid(&params, model::now())
+    })
+    .await?;
+    let fallback = outcome.fallback.is_some();
+    let results = outcome
+        .hits
+        .into_iter()
+        .map(|mut hit| {
+            // An older client cannot parse `semantic`; give it a kind it knows.
+            if !semantic && hit.match_kind == crate::api::MatchKind::Semantic {
+                hit.match_kind = crate::api::MatchKind::Keyword;
+            }
 
-    Ok(Json(SearchResponse {
+            hit
+        })
+        .collect();
+
+    Ok(SearchResponse {
         query: text,
         repo,
         all_repos: query.all_repos,
         history: query.history,
         results,
-    }))
+        fallback,
+        fallback_reason: outcome.fallback,
+    })
+}
+
+pub async fn search(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<SearchResponse>, ApiError> {
+    Ok(Json(search_response(&state, query).await?))
 }
 
 pub async fn add(

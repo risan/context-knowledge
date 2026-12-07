@@ -86,6 +86,11 @@ A refused HTTP request answers with:
 - `repo` — the current repository's identity, or `null` outside a repository.
 - `repo_note` — why there is no repository identity (`not a git repository`,
   `no git remote`, and so on), or `null`.
+- `fallback` — `true` when the answer came from keywords only, because the
+  embedding engine is off, missing, loading, indexing or failed.
+- `fallback_reason` — why the answer fell back, or `null` for a hybrid answer.
+  A server that predates hybrid search answers `true` and
+  `"the server predates hybrid search"`.
 - `results` — up to `--limit` hits (5 by default), best first.
 
 Each result:
@@ -96,7 +101,9 @@ Each result:
 - `scope` — `global` or a repository identity.
 - `kind`, `title` — the record's kind and title.
 - `snippet` — one line of the body, at most 160 characters.
-- `match` — `id`, `title`, `alias` or `keyword`.
+- `match` — `id`, `title`, `alias`, `keyword` or `semantic`. `semantic` marks a
+  hit only the vector side found, and is sent only to clients that ask with
+  `semantic=true`; other clients get `keyword`.
 - `valid_from`, `valid_until` — the validity window, or `null`.
 
 ## `ck get --json`

@@ -102,6 +102,7 @@ pub fn search(
         repo: context.identity,
         all_repos,
         history,
+        semantic: true,
         limit,
     };
     let response = client
