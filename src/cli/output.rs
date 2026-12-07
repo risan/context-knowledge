@@ -8,7 +8,7 @@ fn timestamp_text(timestamp: Timestamp) -> String {
     timestamp.to_string()
 }
 
-fn bound_text(timestamp: Timestamp) -> String {
+pub(crate) fn bound_text(timestamp: Timestamp) -> String {
     let zoned = timestamp.to_zoned_datetime(TimeZone::UTC);
     if zoned.hour() == 0
         && zoned.minute() == 0

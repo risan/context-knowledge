@@ -1,3 +1,4 @@
+pub mod edit;
 pub mod output;
 pub mod password;
 pub mod read_commands;
@@ -95,6 +96,9 @@ pub enum Command {
         #[arg(value_name = "type")]
         link_type: String,
         target: String,
+    },
+    Edit {
+        id: String,
     },
 }
 
@@ -253,6 +257,7 @@ pub fn run() -> ExitCode {
             link_type,
             target,
         } => with_client(|client| write_commands::link(client, &id, &link_type, &target)),
+        Command::Edit { id } => with_client(|client| edit::edit(client, &id)),
     };
 
     match result {
