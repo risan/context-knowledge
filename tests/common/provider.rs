@@ -211,7 +211,10 @@ fn serve(mut stream: std::net::TcpStream, state: &FakeState) {
                 if system.contains(&rule.needle) || user.contains(&rule.needle) {
                     answer = Some(match &rule.answer {
                         Answer::Content(content) => content.clone(),
-                        Answer::Dynamic(dynamic) => dynamic(&body["messages"][1]),
+                        Answer::Dynamic(dynamic) => {
+                            let parsed = serde_json::from_str(user).unwrap_or_else(|_| json!(user));
+                            dynamic(&parsed)
+                        }
                     });
                     break;
                 }
