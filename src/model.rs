@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::repo;
 
 pub const CONFLICTS_WITH: &str = "conflicts_with";
+pub const SUPERSEDES: &str = "supersedes";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

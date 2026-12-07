@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Author, Quote, RecordContent};
 
+pub mod merge;
 pub mod output;
 pub mod prompt;
 
@@ -76,7 +77,7 @@ pub struct Finding {
     pub confirmed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Target {
     Record(String),
     Finding(usize),
