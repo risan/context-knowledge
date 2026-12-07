@@ -196,29 +196,32 @@ fn read_text(
     }
 }
 
-fn scan_records(dir: &Path, problems: &mut Vec<Problem>) -> Vec<ScannedFile> {
+/// Returns the first file of each record ID, then every later file that
+/// repeats an ID (still link-checked, so every problem is listed).
+fn scan_records(dir: &Path, problems: &mut Vec<Problem>) -> (Vec<ScannedFile>, Vec<ScannedFile>) {
     let mut out = Vec::new();
+    let mut duplicates = Vec::new();
     let root = dir.join("records");
     let root_relative = PathBuf::from("records");
     match std::fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return out,
+        Err(error) if error.kind() == ErrorKind::NotFound => return (out, duplicates),
         Err(error) => {
             problems.push(Problem {
                 path: root_relative,
                 message: format!("cannot read the directory: {error}"),
             });
-            return out;
+            return (out, duplicates);
         }
         Ok(metadata) if metadata.file_type().is_symlink() => {
             problems.push(symbolic_link(root_relative));
-            return out;
+            return (out, duplicates);
         }
         Ok(metadata) if !metadata.file_type().is_dir() => {
             problems.push(Problem {
                 path: root_relative,
                 message: "records is not a directory".to_string(),
             });
-            return out;
+            return (out, duplicates);
         }
         Ok(_) => {}
     }
@@ -231,9 +234,10 @@ fn scan_records(dir: &Path, problems: &mut Vec<Problem>) -> Vec<ScannedFile> {
         problems,
         &mut first_paths,
         &mut out,
+        &mut duplicates,
     );
 
-    out
+    (out, duplicates)
 }
 
 fn scan_record_directory(
@@ -243,6 +247,7 @@ fn scan_record_directory(
     problems: &mut Vec<Problem>,
     first_paths: &mut HashMap<String, PathBuf>,
     out: &mut Vec<ScannedFile>,
+    duplicates: &mut Vec<ScannedFile>,
 ) {
     let name_attr = ".gitattributes";
     for (name, path, is_dir) in sorted_entries(dir, relative, problems) {
@@ -254,6 +259,7 @@ fn scan_record_directory(
                 problems,
                 first_paths,
                 out,
+                duplicates,
             );
             continue;
         }
@@ -300,6 +306,11 @@ fn scan_record_directory(
             problems.push(Problem {
                 path: relative.clone(),
                 message: format!("duplicate ID {}; also in {}", parsed.id, first.display()),
+            });
+            duplicates.push(ScannedFile {
+                path: relative,
+                parsed: Scanned::of(parsed),
+                digest,
             });
             continue;
         }
@@ -496,7 +507,7 @@ pub fn scan(dir: &Path) -> Result<Index, Vec<Problem>> {
         },
     }
 
-    let records = scan_records(dir, &mut problems);
+    let (records, duplicates) = scan_records(dir, &mut problems);
     let mut history = scan_history(dir, &mut problems);
     let record_ids: HashSet<String> = records
         .iter()
@@ -528,6 +539,10 @@ pub fn scan(dir: &Path) -> Result<Index, Vec<Problem>> {
             .filter(|version| *version < record.parsed.version)
             .collect();
         missing_versions(record, &earlier, &mut problems);
+    }
+
+    for duplicate in &duplicates {
+        check_links(duplicate, &record_ids, &mut problems);
     }
 
     for (id, files) in &history {
@@ -821,6 +836,47 @@ mod tests {
                 (
                     "records/global/notes.txt".to_string(),
                     "unexpected file".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_record_files_are_link_checked_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = export_dir(temp.path());
+        let id = "aaaaaaaaaa";
+        write_doc(
+            &dir,
+            PathBuf::from(format!("records/global/a-{id}.md")),
+            &record_doc(id, 1, true, Vec::new()),
+        );
+        write_doc(
+            &dir,
+            PathBuf::from(format!("records/global/b-{id}.md")),
+            &record_doc(
+                id,
+                1,
+                true,
+                vec![Link {
+                    link_type: "consumes".to_string(),
+                    target: "zzzzzzzzzz".to_string(),
+                }],
+            ),
+        );
+
+        let problems = scan(&dir).unwrap_err();
+
+        assert_eq!(
+            problem_pairs(&problems),
+            vec![
+                (
+                    format!("records/global/b-{id}.md"),
+                    format!("duplicate ID {id}; also in records/global/a-{id}.md")
+                ),
+                (
+                    format!("records/global/b-{id}.md"),
+                    "link target zzzzzzzzzz is not in the import".to_string()
                 ),
             ]
         );
