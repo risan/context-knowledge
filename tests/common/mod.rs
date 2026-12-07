@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod sessions;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -192,6 +194,7 @@ pub struct TestServer {
     url: String,
     port: u16,
     child: Child,
+    running: bool,
 }
 
 impl TestServer {
@@ -216,44 +219,7 @@ impl TestServer {
                 .expect("cannot set the owner password");
         }
 
-        let mut command = ck_command(temp.path());
-        command
-            .args(["serve", "--db"])
-            .arg(&db)
-            .args(["--listen", "127.0.0.1:0"])
-            .stderr(Stdio::null());
-        let mut child = spawn_in_new_session(&mut command, None);
-        let stdout = child.stdout.take().expect("server stdout");
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let url = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match receiver.recv_timeout(remaining) {
-                Ok(line) if line.starts_with("listening on ") => {
-                    break line["listening on ".len()..].trim().to_string();
-                }
-                Ok(_) => continue,
-                Err(_) => {
-                    kill_group(child.id());
-                    let _ = child.wait();
-                    panic!("the server did not report a listening address");
-                }
-            }
-        };
-        let port = url
-            .rsplit(':')
-            .next()
-            .and_then(|port| port.parse().ok())
-            .expect("a port in the server URL");
+        let (child, url, port) = spawn_server(temp.path(), &db);
 
         TestServer {
             temp,
@@ -262,7 +228,26 @@ impl TestServer {
             url,
             port,
             child,
+            running: true,
         }
+    }
+
+    pub fn stop(&mut self) {
+        if !self.running {
+            return;
+        }
+        kill_group(self.child.id());
+        let _ = self.child.wait();
+        self.running = false;
+    }
+
+    pub fn restart(&mut self) {
+        self.stop();
+        let (child, url, port) = spawn_server(self.temp.path(), &self.db);
+        self.child = child;
+        self.url = url;
+        self.port = port;
+        self.running = true;
     }
 
     pub fn url(&self) -> &str {
@@ -371,9 +356,51 @@ impl TestServer {
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        kill_group(self.child.id());
-        let _ = self.child.wait();
+        self.stop();
     }
+}
+
+fn spawn_server(root: &Path, db: &Path) -> (Child, String, u16) {
+    let mut command = ck_command(root);
+    command
+        .args(["serve", "--db"])
+        .arg(db)
+        .args(["--listen", "127.0.0.1:0"])
+        .stderr(Stdio::null());
+    let mut child = spawn_in_new_session(&mut command, None);
+    let stdout = child.stdout.take().expect("server stdout");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let url = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(line) if line.starts_with("listening on ") => {
+                break line["listening on ".len()..].trim().to_string();
+            }
+            Ok(_) => continue,
+            Err(_) => {
+                kill_group(child.id());
+                let _ = child.wait();
+                panic!("the server did not report a listening address");
+            }
+        }
+    };
+    let port = url
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("a port in the server URL");
+
+    (child, url, port)
 }
 
 fn raw_device_add(root: &Path, db: &Path, name: &str) -> String {

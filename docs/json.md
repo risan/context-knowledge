@@ -57,6 +57,10 @@ A refused HTTP request answers with:
       and `version`.
     - `errors` — up to 10 messages.
     - `next_run_at` — the next scheduled run, or `null` when setup never ran.
+  - `local_run` — the last run on this machine that the server has not
+    confirmed, or `null`. It has the run report's keys plus `delivery_error`
+    (why the report could not be posted, or `null`). A run's `result` is
+    `failed` when it stopped early, for example with the server unreachable.
 
 ## `ck search --json`
 

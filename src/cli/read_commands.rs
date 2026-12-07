@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use crate::api::SearchQuery;
+use crate::api::{CollectRunReport, SearchQuery};
 use crate::cli::output;
 use crate::cli::{Failure, client_failure};
 use crate::client::Client;
@@ -12,12 +12,26 @@ fn current_dir() -> Result<std::path::PathBuf, Failure> {
         .map_err(|error| Failure::error(format!("cannot read the current directory: {error}")))
 }
 
-pub fn status(client: &Client, json: bool) -> Result<(), Failure> {
+pub fn status(
+    client: &Client,
+    json: bool,
+    local_run: Option<(CollectRunReport, Option<String>)>,
+) -> Result<(), Failure> {
     let status = client
         .status()
         .map_err(|error| client_failure(error, client.base_url()))?;
 
     if json {
+        let mut collection = serde_json::to_value(&status.collection).expect("a JSON body");
+        collection["local_run"] = match &local_run {
+            Some((report, delivery_error)) => {
+                let mut value = serde_json::to_value(report).expect("a JSON body");
+                value["delivery_error"] = json!(delivery_error);
+
+                value
+            }
+            None => json!(null),
+        };
         let body = json!({
             "server": client.base_url(),
             "reachable": true,
@@ -25,7 +39,7 @@ pub fn status(client: &Client, json: bool) -> Result<(), Failure> {
             "client_version": env!("CARGO_PKG_VERSION"),
             "device": status.device,
             "records": status.records,
-            "collection": status.collection,
+            "collection": collection,
         });
         println!("{}", serde_json::to_string(&body).expect("a JSON body"));
 
@@ -40,6 +54,21 @@ pub fn status(client: &Client, json: bool) -> Result<(), Failure> {
         "{}",
         output::collection_text(&status.collection, crate::model::now())
     );
+    if let Some((report, delivery_error)) = local_run {
+        let mut line = format!(
+            "collect (this machine): last run {} {}",
+            report.finished_at,
+            report.result.as_str()
+        );
+        if let Some(error) = report.errors.first() {
+            line.push_str(&format!(": {error}"));
+        }
+        match delivery_error {
+            Some(error) => line.push_str(&format!("; not reported to the server: {error}")),
+            None => line.push_str("; not reported to the server"),
+        }
+        println!("{line}");
+    }
 
     Ok(())
 }
