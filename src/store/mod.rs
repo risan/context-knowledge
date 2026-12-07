@@ -1,3 +1,4 @@
+pub mod devices;
 pub mod records;
 pub mod schema;
 pub mod search;
