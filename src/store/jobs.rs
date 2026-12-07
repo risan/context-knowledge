@@ -552,6 +552,10 @@ fn set_failed(
     };
     let error = cut_error(error);
     conn.execute(
+        "UPDATE job_failure_events SET count = count + 1 WHERE id = 1",
+        [],
+    )?;
+    conn.execute(
         "UPDATE jobs SET state = 'failed', failures = ?2, last_error = ?3, retry_at = ?4,
          lease = NULL, lease_expires_at = NULL, updated_at = ?5 WHERE id = ?1",
         params![
@@ -1471,6 +1475,11 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
 
+        let failure_events: i64 = self.conn.query_row(
+            "SELECT count FROM job_failure_events WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
         let mut status = JobsStatus {
             counts,
             waiting_sessions,
@@ -1479,6 +1488,7 @@ impl Store {
                 rejected: findings.1,
                 invalid: findings.2,
             },
+            failure_events,
             pending: Vec::new(),
             running: Vec::new(),
             failed: Vec::new(),
@@ -3729,6 +3739,101 @@ mod tests {
         assert_eq!(outcome.state, JobState::Done, "{:?}", outcome.message);
         let records = all_records(&store);
         assert_eq!(records.len(), 3);
+    }
+
+    fn failure_events(store: &Store) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT count FROM job_failure_events WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn long_finding() -> Value {
+        finding_json(
+            "fact",
+            "judge budget notes",
+            "judge budget notes",
+            json!([quote_json(0, "one", true)]),
+        )
+    }
+
+    #[test]
+    fn failure_events_survive_retry_and_success() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        let offers = offers(&[("fake", 100_000)]);
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let outcome = submit_at(&mut store, &step, "not json", &settings, at(T3));
+        assert_eq!(outcome.state, JobState::Failed);
+        assert_eq!(failure_events(&store), 1);
+
+        store
+            .job_tick(&settings, at(T3) + SignedDuration::from_hours(1))
+            .unwrap();
+        let step = claim_at(
+            &mut store,
+            &settings,
+            &offers,
+            at(T3) + SignedDuration::from_hours(1),
+        )
+        .unwrap();
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3) + SignedDuration::from_hours(1),
+        );
+        assert_eq!(outcome.state, JobState::Done, "{:?}", outcome.message);
+        assert_eq!(failure_events(&store), 1);
+    }
+
+    #[test]
+    fn claim_time_failure_counts_an_event() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        seed_record(
+            &mut store,
+            "judge budget notes",
+            &"judge budget notes ".repeat(4_000),
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let extract_offers = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &extract_offers, at(T3)).unwrap();
+        let output = extract_json("s", json!([long_finding()]));
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T3));
+        assert_eq!(outcome.step, "judge", "{:?}", outcome.message);
+        assert_eq!(failure_events(&store), 0);
+
+        let small = offers(&[("fake", 32_000)]);
+        let claimed = claim_at(&mut store, &settings, &small, at(T3));
+
+        assert!(claimed.is_none());
+        assert_eq!(failure_events(&store), 1);
+    }
+
+    #[test]
+    fn failure_event_rolls_back_with_its_transaction() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let transaction = store.conn.unchecked_transaction().unwrap();
+        let mut row = load_job(&transaction, 1).unwrap().unwrap();
+        set_failed(&transaction, &mut row, "boom", at(T3)).unwrap();
+        transaction.rollback().unwrap();
+
+        assert_eq!(failure_events(&store), 0);
     }
 
     #[test]

@@ -858,6 +858,7 @@ mod tests {
                 rejected: 2,
                 invalid: 1,
             },
+            failure_events: 0,
             pending: vec![pending],
             running: vec![running],
             failed: vec![failed_retry, failed_manual],

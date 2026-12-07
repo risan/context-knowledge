@@ -137,6 +137,18 @@ pub struct Fixture {
 }
 
 pub fn load_fixture(store: &mut Store) -> Result<Fixture, String> {
+    let (fixture, histories) = fixture_histories()?;
+    store
+        .import_histories(histories.into_iter().map(Ok), false)
+        .map_err(|error| match error {
+            ImportError::Store(store_error) => store_error.to_string(),
+            other => other.to_string(),
+        })?;
+
+    Ok(fixture)
+}
+
+pub fn fixture_histories() -> Result<(Fixture, Vec<RecordHistory>), String> {
     let file: FixtureFile =
         toml::from_str(FIXTURE).map_err(|error| format!("invalid fixture.toml: {error}"))?;
     let now = parse_time(&file.now, "fixture now")?;
@@ -199,7 +211,7 @@ pub fn load_fixture(store: &mut Store) -> Result<Fixture, String> {
         {
             return Err(format!("fixture record {} is not unique", record.id));
         }
-        histories.push(Ok(RecordHistory {
+        histories.push(RecordHistory {
             id: record.id.clone(),
             created_at,
             versions: vec![StoredRecord {
@@ -215,16 +227,9 @@ pub fn load_fixture(store: &mut Store) -> Result<Fixture, String> {
                     restored_from: None,
                 },
             }],
-        }));
+        });
     }
-    store
-        .import_histories(histories, false)
-        .map_err(|error| match error {
-            ImportError::Store(store_error) => store_error.to_string(),
-            other => other.to_string(),
-        })?;
-
-    Ok(fixture)
+    Ok((fixture, histories))
 }
 
 pub fn questions() -> Result<QuestionSet, String> {

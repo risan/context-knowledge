@@ -148,6 +148,30 @@ pub enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    Bench {
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BenchCommand {
+    Prepare {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        listen: String,
+        #[arg(long, default_value_t = 50_000)]
+        records: usize,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Run {
+        #[arg(long, default_value_t = 200)]
+        searches: usize,
+        #[arg(long, default_value_t = 2)]
+        step_secs: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -358,6 +382,18 @@ pub fn run() -> ExitCode {
             ModelCommand::Install { from, config } => eval_commands::model_install(from, config),
         },
         Command::Eval { config } => eval_commands::eval(config),
+        Command::Bench { command } => match command {
+            BenchCommand::Prepare {
+                dir,
+                listen,
+                records,
+                config,
+            } => eval_commands::bench_prepare(&dir, &listen, records, config),
+            BenchCommand::Run {
+                searches,
+                step_secs,
+            } => eval_commands::bench_run(searches, step_secs),
+        },
     };
 
     match result {

@@ -51,6 +51,11 @@ impl Client {
         }
     }
 
+    /// A second client for the same server and token, for a worker thread.
+    pub fn duplicate(&self) -> Client {
+        Client::new(self.server.clone(), self.token.clone())
+    }
+
     pub fn base_url(&self) -> &str {
         &self.server
     }

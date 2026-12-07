@@ -1,0 +1,1176 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use jiff::{SignedDuration, Timestamp};
+use serde_json::Value;
+
+use crate::api::{ClaimRequest, ProviderOffer, StepOutcome, StepResult};
+use crate::client::{Client, ClientError};
+use crate::config::{EmbeddingConfig, EmbeddingModel};
+use crate::embedding::static_model::STATIC_MULTILINGUAL;
+use crate::eval;
+use crate::model::{Action, Change, Harness, RecordContent, RecordState, Source, Turn};
+use crate::store::portable::RecordHistory;
+use crate::store::sessions::SessionMeta;
+use crate::store::{Store, StoredRecord};
+
+pub const R8_RECORDS: i64 = 50_000;
+pub const R8_SEARCHES: usize = 200;
+const R8_PEAK_BYTES: u64 = 300 * 1024 * 1024;
+const R8_P95_MS: f64 = 100.0;
+
+#[derive(Debug)]
+pub struct Prepared {
+    pub db: PathBuf,
+    pub config: PathBuf,
+    pub token: String,
+}
+
+pub fn prepare(
+    dir: &Path,
+    listen: &str,
+    records: usize,
+    embedding: &EmbeddingConfig,
+    report: &mut dyn FnMut(String),
+) -> Result<Prepared, String> {
+    let db = dir.join("ck.db");
+    if db.exists() {
+        return Err(format!(
+            "{} exists; ck bench prepare builds a new bench store",
+            db.display()
+        ));
+    }
+    let address: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|_| format!("invalid listen address {listen:?}: expected ip:port"))?;
+    crate::config::check_listen_address(&address)?;
+
+    let (fixture, fixture_histories) = eval::fixture_histories()?;
+    if records < fixture.records.len() {
+        return Err(format!(
+            "{records} records is fewer than the fixture's {}",
+            fixture.records.len()
+        ));
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    let mut store =
+        Store::open(&db).map_err(|error| format!("cannot open the bench store: {error}"))?;
+    let questions = eval::questions()?;
+    let filler = Filler::new(
+        records - fixture.records.len(),
+        &fixture,
+        &questions,
+        Timestamp::now(),
+    );
+    let histories = fixture_histories.into_iter().map(Ok).chain(filler.map(Ok));
+    store
+        .import_histories(histories, false)
+        .map_err(|error| error.to_string())?;
+    let token = store
+        .add_device("bench")
+        .map_err(|error| format!("cannot add the bench device: {error}"))?;
+
+    let now = Timestamp::now();
+    let meta = SessionMeta {
+        harness: Harness::Claude,
+        native_id: "ck-bench".to_string(),
+        parent: None,
+        cwd: "/ck-bench".to_string(),
+        repo: None,
+        started_at: now - SignedDuration::from_hours(2),
+    };
+    let turns = bench_turns(now - SignedDuration::from_hours(2), &questions);
+    store
+        .append_turns(
+            "bench",
+            &meta,
+            0,
+            &turns,
+            now - SignedDuration::from_hours(1),
+        )
+        .map_err(|error| format!("cannot append the bench session: {error}"))?;
+
+    let config = dir.join("server.toml");
+    std::fs::write(&config, bench_config(&db, listen, embedding))
+        .map_err(|error| format!("cannot write {}: {error}", config.display()))?;
+
+    report(format!(
+        "prepared {records} records, 1 session (400 turns) in {}",
+        dir.display()
+    ));
+    report(format!("device token: {token}"));
+    report(format!("next: ck serve --config {}", config.display()));
+    report(format!(
+        "then on a client: CK_SERVER=http://{listen} CK_TOKEN=<token> ck bench run"
+    ));
+
+    Ok(Prepared { db, config, token })
+}
+
+fn bench_config(db: &Path, listen: &str, embedding: &EmbeddingConfig) -> String {
+    let mut text = format!(
+        "listen = [\"{listen}\"]\ndb = \"{}\"\n\n[jobs]\nsettle_minutes = 0\npoll_secs = 1\n\n[embedding]\nmodel = \"{}\"\n",
+        db.display(),
+        embedding.model.name()
+    );
+    match &embedding.model {
+        EmbeddingModel::TestHash { concepts } => {
+            if !concepts.is_empty() {
+                let groups: Vec<String> = concepts
+                    .iter()
+                    .map(|group| {
+                        format!(
+                            "[{}]",
+                            group
+                                .iter()
+                                .map(|word| format!("{word:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+                    .collect();
+                text.push_str(&format!("concepts = [{}]\n", groups.join(", ")));
+            }
+        }
+        EmbeddingModel::StaticMultilingual => {
+            text.push_str(&format!(
+                "dir = {:?}\n",
+                embedding.dir.display().to_string()
+            ));
+        }
+        EmbeddingModel::None => {}
+    }
+    text
+}
+
+fn bench_turns(started_at: Timestamp, questions: &eval::QuestionSet) -> Vec<Turn> {
+    let words: Vec<String> = questions
+        .questions
+        .iter()
+        .flat_map(|question| question.text.split_whitespace().map(str::to_string))
+        .collect();
+    let mut turns = Vec::with_capacity(400);
+    for index in 0..400 {
+        let mut text = String::new();
+        while text.len() < 1_200 {
+            for word in words.iter().cycle().skip(index * 7) {
+                if text.len() >= 1_200 + (index % 600) {
+                    break;
+                }
+                text.push_str(word);
+                text.push(' ');
+            }
+        }
+        turns.push(Turn {
+            author: if index % 2 == 0 {
+                crate::model::Author::User
+            } else {
+                crate::model::Author::Assistant
+            },
+            at: Some(started_at + SignedDuration::from_secs(index as i64 * 10)),
+            text: text.trim_end().to_string(),
+        });
+    }
+
+    turns
+}
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> SplitMix64 {
+        SplitMix64 { state: seed }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    fn range(&mut self, low: u64, high: u64) -> u64 {
+        low + self.below(high - low + 1)
+    }
+}
+
+struct Filler {
+    remaining: usize,
+    rng: SplitMix64,
+    vocab: Vec<String>,
+    cumulative: Vec<f64>,
+    used_ids: std::collections::HashSet<String>,
+    now: Timestamp,
+}
+
+impl Filler {
+    fn new(
+        count: usize,
+        fixture: &eval::Fixture,
+        questions: &eval::QuestionSet,
+        now: Timestamp,
+    ) -> Filler {
+        let mut words = BTreeSet::new();
+        for question in &questions.questions {
+            for word in question
+                .text
+                .split(|character: char| !character.is_alphanumeric())
+            {
+                if !word.is_empty() {
+                    words.insert(word.to_lowercase());
+                }
+            }
+        }
+        let mut rng = SplitMix64::new(42);
+        let syllables = [
+            "ka", "lo", "mi", "ra", "ten", "vor", "sil", "dan", "pol", "qui", "ber", "sor", "tal",
+            "nov", "gis", "mar", "hel", "ron", "tav", "zen", "cal", "dor", "fin", "gar", "hul",
+            "jom", "kel", "lus", "mel", "nur", "pel", "rin", "sab", "tor", "vul", "wer", "yan",
+            "zil", "orn", "eth",
+        ];
+        let mut pseudo = BTreeSet::new();
+        while pseudo.len() < 20_000 {
+            let parts = rng.range(2, 4);
+            let mut word = String::new();
+            for _ in 0..parts {
+                word.push_str(syllables[rng.below(syllables.len() as u64) as usize]);
+            }
+            pseudo.insert(word);
+        }
+        let function = [
+            "the", "a", "of", "to", "and", "in", "is", "it", "for", "on", "with", "as", "at", "by",
+            "from", "that", "this", "be", "are", "was", "or", "an", "not", "we", "you", "they",
+            "can", "will", "all", "but",
+        ];
+        let mut vocab: Vec<String> = function.iter().map(|word| word.to_string()).collect();
+        let mut rest: Vec<String> = words.into_iter().collect();
+        rest.extend(pseudo);
+        for index in (1..rest.len()).rev() {
+            let swap = rng.below(index as u64 + 1) as usize;
+            rest.swap(index, swap);
+        }
+        vocab.extend(rest);
+        let mut cumulative = Vec::with_capacity(vocab.len());
+        let mut total = 0.0;
+        for rank in 0..vocab.len() {
+            total += 1.0 / ((rank + 1) as f64).powf(1.07);
+            cumulative.push(total);
+        }
+
+        Filler {
+            remaining: count,
+            rng,
+            vocab,
+            cumulative,
+            used_ids: fixture.records.keys().cloned().collect(),
+            now,
+        }
+    }
+
+    fn word(&mut self) -> String {
+        let target = self.rng.next() as f64 / u64::MAX as f64 * self.cumulative.last().unwrap();
+        let index = self
+            .cumulative
+            .partition_point(|weight| *weight < target)
+            .min(self.vocab.len() - 1);
+
+        self.vocab[index].clone()
+    }
+
+    fn body(&mut self) -> String {
+        let target = self.rng.range(200, 2_000) as usize;
+        let mut body = String::new();
+        while body.len() < target {
+            let words = self.rng.range(6, 18);
+            for _ in 0..words {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(&self.word());
+            }
+            body.push_str(". ");
+        }
+
+        body.truncate(target.min(body.len()));
+        while !body.ends_with(|character: char| character.is_whitespace() || character == '.') {
+            body.pop();
+        }
+        while body.len() < 200 {
+            body.push_str(" filler");
+        }
+
+        body
+    }
+
+    fn id(&mut self) -> String {
+        loop {
+            let id = crate::ids::new_id();
+            if self.used_ids.insert(id.clone()) {
+                return id;
+            }
+        }
+    }
+}
+
+impl Iterator for Filler {
+    type Item = RecordHistory;
+
+    fn next(&mut self) -> Option<RecordHistory> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let id = self.id();
+        let mut title_words = Vec::new();
+        for _ in 0..self.rng.range(3, 8) {
+            title_words.push(self.word());
+        }
+        let title = title_words.join(" ");
+        let body = self.body();
+        let scope = if self.rng.below(100) < 70 {
+            "global".to_string()
+        } else {
+            format!("github.com/bench/repo{}", self.rng.range(1, 5))
+        };
+        let roll = self.rng.below(100);
+        let status = if roll < 80 {
+            crate::model::Status::Unverified
+        } else if roll < 92 {
+            crate::model::Status::Confirmed
+        } else if roll < 97 {
+            crate::model::Status::Outdated
+        } else {
+            crate::model::Status::Archived
+        };
+        let aliases = if self.rng.below(100) < 20 {
+            vec![self.word()]
+        } else {
+            Vec::new()
+        };
+        let content = RecordContent {
+            kind: "fact".to_string(),
+            title,
+            body,
+            aliases,
+            scope,
+            valid_from: None,
+            valid_until: None,
+        }
+        .normalize()
+        .expect("generated filler is valid");
+        let created_at =
+            self.now - SignedDuration::from_secs(self.rng.below(365 * 24 * 60 * 60) as i64);
+        let state = RecordState {
+            content,
+            status,
+            sources: vec![Source::Owner {
+                note: Some("ck bench filler".to_string()),
+                added_at: created_at,
+            }],
+            links: Vec::new(),
+        };
+
+        Some(RecordHistory {
+            id: id.clone(),
+            created_at,
+            versions: vec![StoredRecord {
+                id,
+                version: 1,
+                current_version: 1,
+                state,
+                created_at,
+                updated_at: created_at,
+                change: Change {
+                    action: Action::Add,
+                    device: None,
+                    restored_from: None,
+                },
+            }],
+        })
+    }
+}
+
+pub struct ScopeDirs {
+    root: PathBuf,
+    dirs: BTreeMap<Option<String>, PathBuf>,
+}
+
+impl ScopeDirs {
+    pub fn create(repos: &BTreeSet<Option<String>>) -> Result<ScopeDirs, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("ck-bench-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&root)
+            .map_err(|error| format!("cannot create {}: {error}", root.display()))?;
+        let mut dirs = BTreeMap::new();
+        for (index, repo) in repos.iter().enumerate() {
+            let dir = match repo {
+                Some(_) => root.join(index.to_string()),
+                None => root.join("global"),
+            };
+            std::fs::create_dir(&dir)
+                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+            git(&dir, &["init", "-q"])?;
+            if let Some(repo) = repo {
+                git(
+                    &dir,
+                    &["remote", "add", "origin", &format!("https://{repo}.git")],
+                )?;
+            }
+            let detected = detect_identity(&dir)?;
+            if &detected != repo {
+                return Err(format!(
+                    "bench scope dir {} resolves to {}, expected {}",
+                    dir.display(),
+                    detected.as_deref().unwrap_or("no repo"),
+                    repo.as_deref().unwrap_or("no repo")
+                ));
+            }
+            dirs.insert(repo.clone(), dir);
+        }
+
+        Ok(ScopeDirs { root, dirs })
+    }
+
+    pub fn dir(&self, repo: &Option<String>) -> &Path {
+        &self.dirs[repo]
+    }
+}
+
+impl Drop for ScopeDirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<(), String> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(())
+}
+
+fn detect_identity(dir: &Path) -> Result<Option<String>, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "-v"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(rest) = fields.next() else {
+            continue;
+        };
+        if name != "origin" || !rest.trim_end().ends_with("(fetch)") {
+            continue;
+        }
+        let url = rest.trim_end().trim_end_matches("(fetch)").trim();
+
+        return Ok(crate::repo::normalize_remote(url));
+    }
+
+    Ok(None)
+}
+
+#[derive(Default)]
+pub struct WorkerTally {
+    pub steps: usize,
+    pub errors: usize,
+    pub first_error: Option<String>,
+}
+
+pub fn tally(tally: &mut WorkerTally, result: Result<StepOutcome, ClientError>, measuring: bool) {
+    if !measuring {
+        return;
+    }
+    match result {
+        Ok(outcome) if outcome.state != crate::api::JobState::Failed => tally.steps += 1,
+        Ok(outcome) => {
+            tally.errors += 1;
+            tally
+                .first_error
+                .get_or_insert_with(|| format!("job {} failed: {}", outcome.job, outcome.message));
+        }
+        Err(error) => {
+            tally.errors += 1;
+            tally
+                .first_error
+                .get_or_insert_with(|| format!("{error:?}"));
+        }
+    }
+}
+
+pub struct BenchReport {
+    pub searches: usize,
+    pub errors: usize,
+    pub first_error: Option<String>,
+    pub empty: usize,
+    pub fallbacks: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub max_ms: f64,
+    pub rss_bytes: u64,
+    pub peak_rss_bytes: u64,
+    pub records: i64,
+    pub model: String,
+    pub steps: usize,
+    pub worker_errors: usize,
+    pub first_worker_error: Option<String>,
+    pub job_active: bool,
+    pub jobs_failed: i64,
+}
+
+pub fn percentiles(mut values: Vec<f64>) -> (f64, f64, f64) {
+    values.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+    let nearest = |fraction: f64| -> f64 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        let index = ((fraction * values.len() as f64).ceil() as usize).saturating_sub(1);
+
+        values[index.min(values.len() - 1)]
+    };
+
+    (
+        nearest(0.5),
+        nearest(0.95),
+        values.last().copied().unwrap_or(0.0),
+    )
+}
+
+pub fn run(
+    client: &Client,
+    searches: usize,
+    step: Duration,
+    report: &mut dyn FnMut(String),
+) -> Result<BenchReport, String> {
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let status = loop {
+        let status = client.status().map_err(|error| format!("{error:?}"))?;
+        let Some(embedding) = &status.embedding else {
+            return Err("the server predates hybrid search".to_string());
+        };
+        match embedding.state {
+            crate::api::EmbeddingState::Ready if embedding.pending == 0 => break status,
+            crate::api::EmbeddingState::Disabled
+            | crate::api::EmbeddingState::Missing
+            | crate::api::EmbeddingState::Failed => {
+                return Err(format!(
+                    "embedding is not ready: {} ({})",
+                    embedding.state.as_str(),
+                    embedding.error.clone().unwrap_or_default()
+                ));
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err("embedding did not become ready within 600 s".to_string());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+
+    let job_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = client.status().map_err(|error| format!("{error:?}"))?;
+        if status.jobs.counts.pending + status.jobs.counts.running >= 1 {
+            break;
+        }
+        if Instant::now() >= job_deadline {
+            return Err("no extraction job is waiting; run ck bench prepare".to_string());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let failure_events_before = status.jobs.failure_events;
+
+    let questions = eval::questions()?;
+    if questions.questions.is_empty() {
+        return Err("the eval question set is empty".to_string());
+    }
+    let search_list: Vec<eval::Question> = (0..searches)
+        .map(|index| questions.questions[index % questions.questions.len()].clone())
+        .collect();
+    let repos: BTreeSet<Option<String>> = search_list
+        .iter()
+        .map(|question| question.repo.clone())
+        .collect();
+    let scope_dirs = ScopeDirs::create(&repos)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let measuring = Arc::new(AtomicBool::new(false));
+    let claimed = Arc::new(AtomicBool::new(false));
+    let worker_steps = Arc::new(AtomicUsize::new(0));
+    let worker_errors = Arc::new(AtomicUsize::new(0));
+    let first_worker_error = Arc::new(std::sync::Mutex::new(None));
+    let worker = {
+        let client = client.duplicate();
+        let stop = Arc::clone(&stop);
+        let measuring = Arc::clone(&measuring);
+        let claimed = Arc::clone(&claimed);
+        let steps = Arc::clone(&worker_steps);
+        let errors = Arc::clone(&worker_errors);
+        let first_error = Arc::clone(&first_worker_error);
+        std::thread::spawn(move || {
+            let mut worker_tally = WorkerTally::default();
+            while !stop.load(Ordering::SeqCst) {
+                let request = ClaimRequest {
+                    providers: vec![ProviderOffer {
+                        name: "bench".to_string(),
+                        max_input_chars: 32_000,
+                    }],
+                };
+                match client.claim_step(&request) {
+                    Ok(response) => {
+                        let Some(claimed_step) = response.step else {
+                            sleep_slices(&stop, 200);
+                            continue;
+                        };
+                        claimed.store(true, Ordering::SeqCst);
+                        let mut slices = step.as_millis() / 100;
+                        while slices > 0 && !stop.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(100));
+                            slices -= 1;
+                        }
+                        let output = if claimed_step.step == "extract" {
+                            "{\"summary\":\"ck bench extraction step\",\"findings\":[]}"
+                        } else {
+                            "{\"decisions\":[]}"
+                        };
+                        let result = client.submit_step(
+                            claimed_step.job,
+                            &StepResult {
+                                lease: claimed_step.lease,
+                                output: output.to_string(),
+                            },
+                        );
+                        tally(&mut worker_tally, result, measuring.load(Ordering::SeqCst));
+                        steps.store(worker_tally.steps, Ordering::SeqCst);
+                        errors.store(worker_tally.errors, Ordering::SeqCst);
+                        if let Some(first) = &worker_tally.first_error {
+                            let mut slot = first_error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slot.get_or_insert_with(|| first.clone());
+                        }
+                    }
+                    Err(error) => {
+                        if measuring.load(Ordering::SeqCst) {
+                            worker_tally.errors += 1;
+                            worker_tally
+                                .first_error
+                                .get_or_insert_with(|| format!("{error:?}"));
+                            errors.store(worker_tally.errors, Ordering::SeqCst);
+                            if let Some(first) = &worker_tally.first_error {
+                                let mut slot = first_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                slot.get_or_insert_with(|| first.clone());
+                            }
+                        }
+                        sleep_slices(&stop, 200);
+                    }
+                }
+            }
+        })
+    };
+
+    let claim_deadline = Instant::now() + Duration::from_secs(30);
+    while !claimed.load(Ordering::SeqCst) {
+        if Instant::now() >= claim_deadline {
+            stop.store(true, Ordering::SeqCst);
+            let _ = worker.join();
+
+            return Err("the bench worker could not claim an extraction step".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    measuring.store(true, Ordering::SeqCst);
+
+    let exe = std::env::current_exe().map_err(|error| format!("cannot find ck: {error}"))?;
+    let mut times = Vec::with_capacity(search_list.len());
+    let mut errors = 0;
+    let mut first_error = None;
+    let mut empty = 0;
+    let mut fallbacks = 0;
+    for question in &search_list {
+        let start = Instant::now();
+        let output = Command::new(&exe)
+            .current_dir(scope_dirs.dir(&question.repo))
+            .args(["search", "--json", "--", &question.text])
+            .stdin(Stdio::null())
+            .output();
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        times.push(elapsed);
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                errors += 1;
+                first_error.get_or_insert_with(|| format!("cannot run ck search: {error}"));
+                continue;
+            }
+        };
+        let code = output.status.code().unwrap_or(-1);
+        if code == 1 {
+            empty += 1;
+        } else if code != 0 {
+            errors += 1;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            first_error.get_or_insert_with(|| {
+                stderr
+                    .lines()
+                    .next()
+                    .unwrap_or("ck search failed")
+                    .to_string()
+            });
+            continue;
+        }
+        let body: Value = match serde_json::from_slice(&output.stdout) {
+            Ok(body) => body,
+            Err(error) => {
+                errors += 1;
+                first_error.get_or_insert_with(|| format!("not a JSON search answer: {error}"));
+                continue;
+            }
+        };
+        if body["repo"].as_str() != question.repo.as_deref() {
+            errors += 1;
+            first_error.get_or_insert_with(|| {
+                format!(
+                    "search ran in scope {:?}, expected {:?}",
+                    body["repo"], question.repo
+                )
+            });
+            continue;
+        }
+        if body["fallback"] == true {
+            fallbacks += 1;
+        }
+    }
+    measuring.store(false, Ordering::SeqCst);
+
+    let status = client.status().map_err(|error| format!("{error:?}"))?;
+    let job_active = status.jobs.counts.pending + status.jobs.counts.running >= 1;
+    let jobs_failed = status.jobs.failure_events - failure_events_before;
+    let records = status.records.total;
+    let model = status
+        .embedding
+        .as_ref()
+        .map(|embedding| embedding.model.clone())
+        .unwrap_or_default();
+    let process = status.process.clone().unwrap_or(crate::api::ProcessStatus {
+        rss_bytes: 0,
+        peak_rss_bytes: 0,
+    });
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = worker.join();
+    let steps = worker_steps.load(Ordering::SeqCst);
+    let worker_errors = worker_errors.load(Ordering::SeqCst);
+    let first_worker_error = first_worker_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (p50_ms, p95_ms, max_ms) = percentiles(times);
+    report(format!(
+        "searches: {searches} ({errors} errors, {empty} without results, {fallbacks} keyword fallbacks); p50 {p50_ms:.1} ms, p95 {p95_ms:.1} ms, max {max_ms:.1} ms"
+    ));
+
+    Ok(BenchReport {
+        searches,
+        errors,
+        first_error,
+        empty,
+        fallbacks,
+        p50_ms,
+        p95_ms,
+        max_ms,
+        rss_bytes: process.rss_bytes,
+        peak_rss_bytes: process.peak_rss_bytes,
+        records,
+        model,
+        steps,
+        worker_errors,
+        first_worker_error,
+        job_active,
+        jobs_failed,
+    })
+}
+
+fn sleep_slices(stop: &AtomicBool, millis: u64) {
+    let slices = millis.div_ceil(100);
+    for _ in 0..slices {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn r8_shortfalls(report: &BenchReport) -> Vec<String> {
+    let mut shortfalls = Vec::new();
+    if report.records < R8_RECORDS {
+        shortfalls.push(format!(
+            "the store has {} records; R8 needs {R8_RECORDS}",
+            report.records
+        ));
+    }
+    if report.searches < R8_SEARCHES {
+        shortfalls.push(format!(
+            "{} searches; R8 needs {R8_SEARCHES}",
+            report.searches
+        ));
+    }
+    let pinned = format!(
+        "{}@{}/{}",
+        STATIC_MULTILINGUAL.name,
+        &STATIC_MULTILINGUAL.revision[..7],
+        STATIC_MULTILINGUAL.dims
+    );
+    if report.model != pinned {
+        shortfalls.push(format!("model {} is not the pinned {pinned}", report.model));
+    }
+    if report.errors > 0 {
+        shortfalls.push(format!(
+            "{} searches failed: {}",
+            report.errors,
+            report.first_error.clone().unwrap_or_default()
+        ));
+    }
+    if report.fallbacks > 0 {
+        shortfalls.push(format!(
+            "{} searches fell back to keywords",
+            report.fallbacks
+        ));
+    }
+    if report.worker_errors > 0 {
+        shortfalls.push(format!(
+            "the extraction worker had {} errors: {}",
+            report.worker_errors,
+            report.first_worker_error.clone().unwrap_or_default()
+        ));
+    }
+    if report.steps == 0 {
+        shortfalls.push("no extraction step was submitted during the searches".to_string());
+    }
+    if report.jobs_failed > 0 {
+        shortfalls.push(format!(
+            "{} extraction jobs failed during the run",
+            report.jobs_failed
+        ));
+    }
+    if !report.job_active {
+        shortfalls
+            .push("no extraction job was pending or running when the searches ended".to_string());
+    }
+
+    shortfalls
+}
+
+pub fn target_met(report: &BenchReport) -> bool {
+    report.p95_ms < R8_P95_MS && report.peak_rss_bytes < R8_PEAK_BYTES
+}
+
+pub fn render(report: &BenchReport) -> String {
+    let mut text = format!(
+        "searches: {} ({} errors, {} without results, {} keyword fallbacks); p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms\n",
+        report.searches,
+        report.errors,
+        report.empty,
+        report.fallbacks,
+        report.p50_ms,
+        report.p95_ms,
+        report.max_ms
+    );
+    text.push_str(&format!(
+        "server memory: {:.1} MB resident, peak {:.1} MB\n",
+        report.rss_bytes as f64 / (1024.0 * 1024.0),
+        report.peak_rss_bytes as f64 / (1024.0 * 1024.0)
+    ));
+    text.push_str(&format!(
+        "store: {} records; embedding {} ready\n",
+        report.records, report.model
+    ));
+    text.push_str(&format!(
+        "extraction: {} steps during the searches ({} worker errors); job running at the end: {}; failed jobs: {}\n",
+        report.steps,
+        report.worker_errors,
+        if report.job_active { "yes" } else { "no" },
+        report.jobs_failed
+    ));
+    text.push_str(&format!(
+        "target (p95 < 100 ms, peak resident < 300 MB): {}\n",
+        if target_met(report) { "met" } else { "not met" }
+    ));
+    let shortfalls = r8_shortfalls(report);
+    if shortfalls.is_empty() {
+        text.push_str("R8 conditions: met\n");
+    } else {
+        text.push_str(&format!(
+            "R8 conditions: not met: {}\n",
+            shortfalls.join("; ")
+        ));
+    }
+
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{EmbeddingStatus, StepOutcome};
+    use crate::client::ClientError;
+
+    #[test]
+    fn percentiles_use_the_nearest_rank() {
+        let values: Vec<f64> = (1..=10).map(|value| value as f64).collect();
+        let (p50, p95, max) = percentiles(values);
+
+        assert_eq!(p50, 5.0);
+        assert_eq!(p95, 10.0);
+        assert_eq!(max, 10.0);
+
+        let values: Vec<f64> = (1..=200).map(|value| value as f64).collect();
+        let (p50, p95, _) = percentiles(values);
+        assert_eq!(p50, 100.0);
+        assert_eq!(p95, 190.0);
+    }
+
+    #[test]
+    fn filler_is_deterministic_and_bounded() {
+        let (fixture, _) = eval::fixture_histories().unwrap();
+        let questions = eval::questions().unwrap();
+        let now = Timestamp::now();
+        let mut first = Filler::new(2_000, &fixture, &questions, now);
+        let mut second = Filler::new(2_000, &fixture, &questions, now);
+        let mut global = 0;
+        let mut unverified = 0;
+        let mut total = 0;
+        for _ in 0..2_000 {
+            let left = first.next().unwrap();
+            let right = second.next().unwrap();
+            let left_state = &left.versions[0].state;
+            let right_state = &right.versions[0].state;
+            assert_eq!(left_state.content.title, right_state.content.title);
+            let body = left_state.content.body.len();
+            assert!((200..=2_000).contains(&body), "{body}");
+            assert!(!left_state.content.title.is_empty());
+            total += 1;
+            if left_state.content.scope == "global" {
+                global += 1;
+            }
+            if left_state.status == crate::model::Status::Unverified {
+                unverified += 1;
+            }
+        }
+        let global_share = global as f64 / total as f64;
+        let unverified_share = unverified as f64 / total as f64;
+        assert!((global_share - 0.70).abs() < 0.03, "{global_share}");
+        assert!((unverified_share - 0.80).abs() < 0.03, "{unverified_share}");
+    }
+
+    #[test]
+    fn prepare_refuses_an_existing_store() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("ck.db"), "existing").unwrap();
+        let config = EmbeddingConfig {
+            model: EmbeddingModel::TestHash {
+                concepts: Vec::new(),
+            },
+            dir: PathBuf::from("/nonexistent"),
+        };
+
+        let error = prepare(temp.path(), "127.0.0.1:7979", 300, &config, &mut |_| {}).unwrap_err();
+
+        assert!(error.contains("exists"), "{error}");
+        assert!(error.contains("ck bench prepare"), "{error}");
+    }
+
+    #[test]
+    fn scope_dirs_resolve_each_question_repo() {
+        let mut repos = BTreeSet::new();
+        repos.insert(None);
+        repos.insert(Some("github.com/acme/widgets".to_string()));
+        repos.insert(Some("github.com/acme/billing".to_string()));
+
+        let dirs = ScopeDirs::create(&repos).unwrap();
+
+        for repo in &repos {
+            assert_eq!(&detect_identity(dirs.dir(repo)).unwrap(), repo);
+        }
+        let root = dirs.root.clone();
+        assert!(root.exists());
+        drop(dirs);
+        assert!(!root.exists());
+    }
+
+    fn sample_report() -> BenchReport {
+        BenchReport {
+            searches: 200,
+            errors: 0,
+            first_error: None,
+            empty: 0,
+            fallbacks: 0,
+            p50_ms: 20.0,
+            p95_ms: 50.0,
+            max_ms: 80.0,
+            rss_bytes: 100 * 1024 * 1024,
+            peak_rss_bytes: 150 * 1024 * 1024,
+            records: 50_000,
+            model: format!(
+                "{}@{}/{}",
+                STATIC_MULTILINGUAL.name,
+                &STATIC_MULTILINGUAL.revision[..7],
+                STATIC_MULTILINGUAL.dims
+            ),
+            steps: 5,
+            worker_errors: 0,
+            first_worker_error: None,
+            job_active: true,
+            jobs_failed: 0,
+        }
+    }
+
+    #[test]
+    fn r8_shortfalls_list_each_unmet_condition() {
+        assert!(r8_shortfalls(&sample_report()).is_empty());
+
+        let mut report = sample_report();
+        report.records = 49_999;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+        assert!(r8_shortfalls(&report)[0].contains("49999"));
+
+        let mut report = sample_report();
+        report.searches = 199;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.model = "test-hash/0".to_string();
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.errors = 1;
+        report.first_error = Some("boom".to_string());
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.fallbacks = 2;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.worker_errors = 1;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.steps = 0;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.jobs_failed = 1;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.job_active = false;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+    }
+
+    #[test]
+    fn target_met_checks_p95_and_peak() {
+        let mut report = sample_report();
+        report.p95_ms = 99.9;
+        report.peak_rss_bytes = R8_PEAK_BYTES - 1;
+        assert!(target_met(&report));
+        report.p95_ms = 100.0;
+        assert!(!target_met(&report));
+        report.p95_ms = 50.0;
+        report.peak_rss_bytes = R8_PEAK_BYTES;
+        assert!(!target_met(&report));
+    }
+
+    #[test]
+    fn failed_submit_blocks_certification() {
+        let mut tally = WorkerTally::default();
+        let outcome = StepOutcome {
+            job: 1,
+            state: crate::api::JobState::Failed,
+            step: "extract".to_string(),
+            message: "invalid model output".to_string(),
+        };
+        super::tally(&mut tally, Ok(outcome), true);
+        assert_eq!(tally.steps, 0);
+        assert_eq!(tally.errors, 1);
+        assert!(tally.first_error.unwrap().contains("job 1 failed"));
+
+        let mut tally = WorkerTally::default();
+        super::tally(
+            &mut tally,
+            Err(ClientError::Unreachable("down".to_string())),
+            true,
+        );
+        assert_eq!(tally.steps, 0);
+        assert_eq!(tally.errors, 1);
+
+        let mut tally = WorkerTally::default();
+        super::tally(
+            &mut tally,
+            Ok(StepOutcome {
+                job: 1,
+                state: crate::api::JobState::Done,
+                step: "extract".to_string(),
+                message: String::new(),
+            }),
+            false,
+        );
+        assert_eq!(tally.steps, 0);
+
+        let mut report = sample_report();
+        report.worker_errors = 1;
+        assert!(!r8_shortfalls(&report).is_empty());
+        let mut report = sample_report();
+        report.jobs_failed = 1;
+        assert!(!r8_shortfalls(&report).is_empty());
+        let _ = EmbeddingStatus {
+            model: String::new(),
+            state: crate::api::EmbeddingState::Ready,
+            error: None,
+            dims: None,
+            indexed: 0,
+            pending: 0,
+        };
+    }
+}

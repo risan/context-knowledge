@@ -63,8 +63,10 @@ A refused HTTP request answers with:
     (why the report could not be posted, or `null`). A run's `result` is
     `failed` when it stopped early, for example with the server unreachable.
 - `jobs` — the job queue: `counts` (`pending`, `running`, `failed`, `done`),
-  `waiting_sessions` (sessions with unextracted turns and no open job), and
-  `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs. The
+  `waiting_sessions` (sessions with unextracted turns and no open job),
+  `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs, and
+  `failure_events` (every job failure since the store was created; unlike a
+  job's `failures`, it never resets). The
   `pending`, `running` and `failed` arrays hold `JobView` objects, described
   under `Job API`.
 - `embedding` — the embedding engine: `model` (the installed model's id, or the

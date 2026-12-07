@@ -455,6 +455,53 @@ fn spawn_server(root: &Path, db: &Path) -> (Child, String, u16) {
     (child, url, port)
 }
 
+pub struct ServeProcess {
+    child: Child,
+    pub url: String,
+}
+
+impl Drop for ServeProcess {
+    fn drop(&mut self) {
+        kill_group(self.child.id());
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs `ck serve` with `args` and waits for its listening line.
+pub fn spawn_serve(root: &Path, args: &[&str]) -> ServeProcess {
+    let mut command = ck_command(root);
+    command.args(["serve"]).args(args).stderr(Stdio::null());
+    let mut child = spawn_in_new_session(&mut command, None);
+    let stdout = child.stdout.take().expect("server stdout");
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let url = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(line) if line.starts_with("listening on ") => {
+                break line["listening on ".len()..].trim().to_string();
+            }
+            Ok(_) => continue,
+            Err(_) => {
+                kill_group(child.id());
+                let _ = child.wait();
+                panic!("the server did not report a listening address");
+            }
+        }
+    };
+
+    ServeProcess { child, url }
+}
+
 fn raw_device_add(root: &Path, db: &Path, name: &str) -> String {
     let mut command = ck_command(root);
     command.args(["device", "add", name, "--db"]).arg(db);

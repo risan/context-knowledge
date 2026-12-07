@@ -535,6 +535,8 @@ pub struct JobsStatus {
     pub counts: JobCounts,
     pub waiting_sessions: i64,
     pub findings: FindingCounts,
+    #[serde(default)]
+    pub failure_events: i64,
     pub pending: Vec<JobView>,
     pub running: Vec<JobView>,
     pub failed: Vec<JobView>,

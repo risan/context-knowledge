@@ -94,3 +94,38 @@ pub fn eval(config_flag: Option<PathBuf>) -> Result<(), Failure> {
         message: "the eval gate failed".to_string(),
     })
 }
+
+pub fn bench_prepare(
+    dir: &Path,
+    listen: &str,
+    records: usize,
+    config_flag: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let config = embedding_config(config_flag.as_deref())?;
+    crate::bench::prepare(dir, listen, records, &config, &mut |line| {
+        println!("{line}")
+    })
+    .map_err(Failure::error)?;
+
+    Ok(())
+}
+
+pub fn bench_run(searches: usize, step_secs: u64) -> Result<(), Failure> {
+    let client = crate::cli::client_from_env()?;
+    let report = crate::bench::run(
+        &client,
+        searches,
+        std::time::Duration::from_secs(step_secs),
+        &mut |line| println!("{line}"),
+    )
+    .map_err(Failure::error)?;
+    print!("{}", crate::bench::render(&report));
+    if crate::bench::target_met(&report) && crate::bench::r8_shortfalls(&report).is_empty() {
+        return Ok(());
+    }
+
+    Err(Failure {
+        code: 1,
+        message: "the R8 target was not met".to_string(),
+    })
+}
