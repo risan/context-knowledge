@@ -4,14 +4,16 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 
 use crate::api::{
-    ConfirmRequest, EditRequest, LinkRequest, RecordView, RelatedResponse, RestoreRequest,
-    SearchQuery, SearchResponse, StatusResponse, WriteResponse,
+    CollectRunReport, CollectRunView, ConfirmRequest, EditRequest, LinkRequest, RecordView,
+    RelatedResponse, RestoreRequest, SearchQuery, SearchResponse, SessionListQuery,
+    SessionListResponse, SessionUpload, StatusResponse, UploadResponse, WriteResponse,
 };
 use crate::model::{self, Action, Change, Link, RecordState, validate_link_type};
 use crate::repo;
 use crate::server::{ApiError, AppState, Device, run_store};
 use crate::store::StoreError;
 use crate::store::search::SearchParams;
+use crate::store::sessions::SessionMeta;
 
 fn bad_request(error: String) -> ApiError {
     ApiError::invalid(error)
@@ -22,12 +24,128 @@ pub async fn status(
     Extension(device): Extension<Device>,
 ) -> Result<Json<StatusResponse>, ApiError> {
     let records = run_store(&state, move |store| store.counts()).await?;
+    let sessions = run_store(&state, move |store| store.session_counts()).await?;
+    let runs = run_store(&state, move |store| store.collect_runs()).await?;
 
     Ok(Json(StatusResponse {
         server_version: env!("CARGO_PKG_VERSION").to_string(),
         device: device.name,
         records,
+        collection: crate::api::CollectionStatus { sessions, runs },
     }))
+}
+
+fn check_chars(value: &str, field: &str, limit: usize) -> Result<(), ApiError> {
+    let length = value.chars().count();
+    if length == 0 || length > limit || value.contains(char::is_control) {
+        return Err(ApiError::invalid(format!(
+            "{field} must be 1 to {limit} characters without control characters"
+        )));
+    }
+
+    Ok(())
+}
+
+fn check_bytes(value: &str, field: &str, limit: usize) -> Result<(), ApiError> {
+    let length = value.len();
+    if length == 0 || length > limit || value.contains(char::is_control) {
+        return Err(ApiError::invalid(format!(
+            "{field} must be 1 to {limit} bytes without control characters"
+        )));
+    }
+
+    Ok(())
+}
+
+pub async fn upload_session(
+    State(state): State<AppState>,
+    Extension(device): Extension<Device>,
+    Json(upload): Json<SessionUpload>,
+) -> Result<Json<UploadResponse>, ApiError> {
+    check_chars(&upload.session, "session", 300)?;
+    if let Some(parent) = &upload.parent {
+        check_chars(parent, "parent", 300)?;
+    }
+    check_bytes(&upload.cwd, "cwd", 4096)?;
+    let repo = match &upload.repo {
+        Some(repo) => Some(
+            repo::canonical_identity(repo)
+                .ok_or_else(|| ApiError::invalid(format!("repo {repo} is not a repo identity")))?,
+        ),
+        None => None,
+    };
+    if upload.first_turn < 0 {
+        return Err(ApiError::invalid("first_turn must not be negative"));
+    }
+    if upload.turns.len() > 1000 {
+        return Err(ApiError::invalid("at most 1000 turns per upload"));
+    }
+    for turn in &upload.turns {
+        if turn.text.len() > 70_000 {
+            return Err(ApiError::invalid("turn text must be at most 70000 bytes"));
+        }
+    }
+
+    let meta = SessionMeta {
+        harness: upload.harness,
+        native_id: upload.session,
+        parent: upload.parent,
+        cwd: upload.cwd,
+        repo,
+        started_at: upload.started_at,
+    };
+    let name = device.name;
+    let response = run_store(&state, move |store| {
+        store.append_turns(&name, &meta, upload.first_turn, &upload.turns, model::now())
+    })
+    .await?;
+
+    Ok(Json(response))
+}
+
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<SessionListQuery>,
+) -> Result<Json<SessionListResponse>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(ApiError::invalid("limit must be 1 to 500"));
+    }
+    let pending = query.pending;
+    let sessions = run_store(&state, move |store| store.list_sessions(pending, limit)).await?;
+
+    Ok(Json(SessionListResponse { sessions }))
+}
+
+pub async fn report_collect_run(
+    State(state): State<AppState>,
+    Extension(device): Extension<Device>,
+    Json(report): Json<CollectRunReport>,
+) -> Result<Json<CollectRunView>, ApiError> {
+    if report.harnesses.len() > 4 {
+        return Err(ApiError::invalid("at most 4 harness reports"));
+    }
+    if report.unknown_format_sessions.len() > 20 {
+        return Err(ApiError::invalid("at most 20 unknown-format sessions"));
+    }
+    if report.errors.len() > 10 {
+        return Err(ApiError::invalid("at most 10 errors"));
+    }
+    for error in &report.errors {
+        if error.chars().count() > 500 {
+            return Err(ApiError::invalid(
+                "each error must be at most 500 characters",
+            ));
+        }
+    }
+
+    let name = device.name;
+    let view = run_store(&state, move |store| {
+        store.record_collect_run(&name, &report, model::now())
+    })
+    .await?;
+
+    Ok(Json(view))
 }
 
 pub async fn search(

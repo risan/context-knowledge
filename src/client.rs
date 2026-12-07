@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use crate::api::{
-    ConfirmRequest, EditRequest, ErrorBody, LinkRequest, RecordView, RelatedResponse,
-    RestoreRequest, SearchQuery, SearchResponse, StatusResponse, WriteResponse,
+    CollectRunReport, CollectRunView, ConfirmRequest, EditRequest, ErrorBody, LinkRequest,
+    RecordView, RelatedResponse, RestoreRequest, SearchQuery, SearchResponse, SessionListResponse,
+    SessionUpload, StatusResponse, UploadResponse, WriteResponse,
 };
 use crate::model::RecordContent;
 
@@ -112,6 +113,30 @@ impl Client {
 
     pub fn link(&self, id: &str, request: &LinkRequest) -> Result<WriteResponse, ClientError> {
         self.read_json(self.post(&format!("/api/v1/records/{id}/links"), request)?)
+    }
+
+    pub fn upload_session(&self, upload: &SessionUpload) -> Result<UploadResponse, ClientError> {
+        self.read_json(self.post("/api/v1/sessions", upload)?)
+    }
+
+    pub fn list_sessions(
+        &self,
+        pending: bool,
+        limit: Option<usize>,
+    ) -> Result<SessionListResponse, ClientError> {
+        let mut params = vec![("pending", pending.to_string())];
+        if let Some(limit) = limit {
+            params.push(("limit", limit.to_string()));
+        }
+
+        self.read_json(self.get("/api/v1/sessions", &params)?)
+    }
+
+    pub fn report_collect_run(
+        &self,
+        report: &CollectRunReport,
+    ) -> Result<CollectRunView, ClientError> {
+        self.read_json(self.post("/api/v1/collect/runs", report)?)
     }
 
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, ClientError> {

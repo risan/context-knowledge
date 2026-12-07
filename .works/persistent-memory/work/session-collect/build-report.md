@@ -7,5 +7,7 @@ Builder: DeepSeek V4.1 Flash (DeepSeek worker)
 Tests: `cargo test -j 2 -- --test-threads=2` → pending
 
 ## Steps
+- S1 — 7817bce — Server schema and session store (model Harness/Turn, migration 2, store/sessions.rs)
+- S2 — pending — Session routes, client methods and status collection section
 
 ## Deviations

@@ -155,6 +155,8 @@ pub async fn require_device(
     Ok(next.run(request).await)
 }
 
+pub const SESSION_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/status", get(routes::status))
@@ -166,6 +168,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/records/{id}/related", get(routes::related))
         .route("/api/v1/records/{id}/confirm", post(routes::confirm))
         .route("/api/v1/records/{id}/restore", post(routes::restore))
+        .route(
+            "/api/v1/sessions",
+            post(routes::upload_session)
+                .layer(axum::extract::DefaultBodyLimit::max(SESSION_BODY_LIMIT)),
+        )
+        .route("/api/v1/sessions", get(routes::list_sessions))
+        .route("/api/v1/collect/runs", post(routes::report_collect_run))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_device,

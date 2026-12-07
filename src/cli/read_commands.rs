@@ -25,6 +25,7 @@ pub fn status(client: &Client, json: bool) -> Result<(), Failure> {
             "client_version": env!("CARGO_PKG_VERSION"),
             "device": status.device,
             "records": status.records,
+            "collection": status.collection,
         });
         println!("{}", serde_json::to_string(&body).expect("a JSON body"));
 
@@ -34,6 +35,10 @@ pub fn status(client: &Client, json: bool) -> Result<(), Failure> {
     println!(
         "{}",
         output::status_text(client.base_url(), &status, env!("CARGO_PKG_VERSION"))
+    );
+    print!(
+        "{}",
+        output::collection_text(&status.collection, crate::model::now())
     );
 
     Ok(())

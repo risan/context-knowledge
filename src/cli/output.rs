@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use crate::api::{Direction, RecordView, RelatedItem, SearchHit, StatusResponse};
+use crate::api::{CollectionStatus, Direction, RecordView, RelatedItem, SearchHit, StatusResponse};
 use crate::model::{Author, Source, Status};
 
 fn timestamp_text(timestamp: Timestamp) -> String {
@@ -273,14 +273,72 @@ pub fn status_text(server: &str, status: &StatusResponse, client_version: &str) 
     )
 }
 
+pub fn collection_text(status: &CollectionStatus, now: Timestamp) -> String {
+    let counts = &status.sessions;
+    let mut text = format!(
+        "sessions: {} total; claude {}, codex {}, omp {}, opencode {}\n",
+        counts.total, counts.claude, counts.codex, counts.omp, counts.opencode
+    );
+    if status.runs.is_empty() {
+        text.push_str("collect: no runs yet\n");
+
+        return text;
+    }
+
+    for run in &status.runs {
+        let report = &run.report;
+        let sessions: i64 = report
+            .harnesses
+            .iter()
+            .map(|harness| harness.sessions)
+            .sum();
+        let turns: i64 = report.harnesses.iter().map(|harness| harness.turns).sum();
+        let mut next_run = match report.next_run_at {
+            Some(next) => {
+                let mut next_run = format!("next run {next}");
+                if now.as_second() > next.as_second() + 300 {
+                    next_run.push_str(" (overdue)");
+                }
+
+                next_run
+            }
+            None => "next run not scheduled".to_string(),
+        };
+        next_run.shrink_to_fit();
+        next_run.shrink_to_fit();
+
+        text.push_str(&format!(
+            "collect {}: last run {} {}, {sessions} sessions, {turns} turns; {next_run}\n",
+            run.device,
+            report.finished_at,
+            report.result.as_str()
+        ));
+        for harness in &report.harnesses {
+            if harness.unknown_format > 0 {
+                text.push_str(&format!(
+                    "  unknown format: {} {} sessions\n",
+                    harness.harness.as_str(),
+                    harness.unknown_format
+                ));
+            }
+        }
+        for error in report.errors.iter().take(3) {
+            text.push_str(&format!("  error: {error}\n"));
+        }
+    }
+
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::Timestamp;
 
     use super::*;
     use crate::api::{
-        ConflictSide, Direction, LinkView, RecordCounts, RecordView, RelatedItem, SearchHit,
-        StatusResponse, UpdatedBy,
+        CollectRunReport, CollectRunView, CollectionStatus, ConflictSide, Direction,
+        HarnessRunReport, LinkView, RecordCounts, RecordView, RelatedItem, RunResult, SearchHit,
+        SessionCounts, SkipCounts, StatusResponse, UpdatedBy,
     };
     use crate::model::{Author, Quote, Source, Status};
 
@@ -529,6 +587,7 @@ mod tests {
                 conflict: 0,
                 archived: 0,
             },
+            collection: CollectionStatus::default(),
         };
 
         let text = status_text("http://127.0.0.1:7878", &response, "0.1.0");
@@ -543,5 +602,117 @@ mod tests {
         assert!(text.contains(
             "records: 4 total; unverified 1, confirmed 2, outdated 1, conflict 0, archived 0"
         ));
+    }
+
+    fn harness_report(
+        harness: crate::model::Harness,
+        sessions: i64,
+        turns: i64,
+        unknown_format: i64,
+    ) -> HarnessRunReport {
+        HarnessRunReport {
+            harness,
+            installed: true,
+            sessions,
+            turns,
+            malformed: 0,
+            unknown_format,
+            error: None,
+        }
+    }
+
+    fn run(
+        device: &str,
+        finished_at: &str,
+        result: RunResult,
+        next_run_at: Option<&str>,
+        harnesses: Vec<HarnessRunReport>,
+        errors: Vec<&str>,
+    ) -> CollectRunView {
+        CollectRunView {
+            device: device.to_string(),
+            received_at: ts("2026-12-08T10:02:00Z"),
+            report: CollectRunReport {
+                started_at: ts("2026-12-08T10:00:00Z"),
+                finished_at: ts(finished_at),
+                history: false,
+                result,
+                harnesses,
+                skipped: SkipCounts::default(),
+                unknown_format_sessions: Vec::new(),
+                errors: errors.into_iter().map(str::to_string).collect(),
+                next_run_at: next_run_at.map(ts),
+            },
+        }
+    }
+
+    #[test]
+    fn collection_text_lists_sessions_and_runs() {
+        let status = CollectionStatus {
+            sessions: SessionCounts {
+                total: 3,
+                claude: 2,
+                codex: 1,
+                omp: 0,
+                opencode: 0,
+            },
+            runs: vec![run(
+                "laptop",
+                "2026-12-08T10:01:00Z",
+                RunResult::Partial,
+                Some("2026-12-08T10:15:00Z"),
+                vec![
+                    harness_report(crate::model::Harness::Claude, 2, 7, 1),
+                    harness_report(crate::model::Harness::Codex, 1, 2, 0),
+                ],
+                vec!["claude s9: bad record"],
+            )],
+        };
+
+        let text = collection_text(&status, ts("2026-12-08T10:20:01Z"));
+
+        assert_eq!(
+            text,
+            "sessions: 3 total; claude 2, codex 1, omp 0, opencode 0\n\
+             collect laptop: last run 2026-12-08T10:01:00Z partial, 3 sessions, 9 turns; \
+             next run 2026-12-08T10:15:00Z (overdue)\n\
+             \x20 unknown format: claude 1 sessions\n\
+             \x20 error: claude s9: bad record\n"
+        );
+    }
+
+    #[test]
+    fn collection_text_marks_overdue_and_unscheduled() {
+        let next = "2026-12-08T10:15:00Z";
+        let status = |now: &str, next_run_at: Option<&str>| {
+            collection_text(
+                &CollectionStatus {
+                    sessions: SessionCounts::default(),
+                    runs: vec![run(
+                        "laptop",
+                        "2026-12-08T10:01:00Z",
+                        RunResult::Ok,
+                        next_run_at,
+                        vec![harness_report(crate::model::Harness::Claude, 0, 0, 0)],
+                        Vec::new(),
+                    )],
+                },
+                ts(now),
+            )
+        };
+
+        assert!(status("2026-12-08T10:21:00Z", Some(next)).contains(" (overdue)"));
+        assert!(!status("2026-12-08T10:19:00Z", Some(next)).contains(" (overdue)"));
+        assert!(status("2026-12-08T10:21:00Z", None).contains("next run not scheduled"));
+    }
+
+    #[test]
+    fn collection_text_without_runs() {
+        let text = collection_text(&CollectionStatus::default(), ts("2026-12-08T10:00:00Z"));
+
+        assert_eq!(
+            text,
+            "sessions: 0 total; claude 0, codex 0, omp 0, opencode 0\ncollect: no runs yet\n"
+        );
     }
 }

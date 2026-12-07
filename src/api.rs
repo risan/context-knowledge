@@ -1,7 +1,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Harness, RecordContent, Source, Status};
+use crate::model::{Harness, RecordContent, Source, Status, Turn};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatedBy {
@@ -155,6 +155,8 @@ pub struct StatusResponse {
     pub server_version: String,
     pub device: String,
     pub records: RecordCounts,
+    #[serde(default)]
+    pub collection: CollectionStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -266,4 +268,44 @@ pub struct SessionCounts {
     pub codex: i64,
     pub omp: i64,
     pub opencode: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionStatus {
+    pub sessions: SessionCounts,
+    pub runs: Vec<CollectRunView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUpload {
+    pub harness: Harness,
+    pub session: String,
+    pub parent: Option<String>,
+    pub cwd: String,
+    pub repo: Option<String>,
+    pub started_at: Timestamp,
+    pub first_turn: i64,
+    pub turns: Vec<Turn>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListQuery {
+    #[serde(default)]
+    pub pending: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionSummary>,
+}
+
+impl RunResult {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RunResult::Ok => "ok",
+            RunResult::Partial => "partial",
+            RunResult::Failed => "failed",
+        }
+    }
 }

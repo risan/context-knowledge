@@ -33,7 +33,7 @@ A refused HTTP request answers with:
 ## `ck status --json`
 
 ```json
-{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0}}
+{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]}}
 ```
 
 - `server` — the configured server URL.
@@ -42,6 +42,21 @@ A refused HTTP request answers with:
 - `device` — the calling device's name.
 - `records` — counts: `total`, `unverified`, `confirmed`, `outdated`, `conflict`,
   `archived`.
+- `collection` — the collected sessions and the latest run per device:
+  - `sessions` — counts: `total`, `claude`, `codex`, `omp`, `opencode`.
+  - `runs` — one entry per device that ran `ck collect`, ordered by device.
+    - `device` — the device that ran it; `received_at` — when the server stored it.
+    - `started_at`, `finished_at` — the run's window; `history` — whether the run
+      used `--history`.
+    - `result` — `ok`, `partial` or `failed`.
+    - `harnesses` — one entry per harness: `harness`, `installed`, `sessions`,
+      `turns`, `malformed`, `unknown_format` and `error` (or `null`).
+    - `skipped` — the skipped session counts: `own_job`, `excluded`,
+      `outside_include`, `before_setup`, `unresolved_parent`.
+    - `unknown_format_sessions` — up to 20 samples, each `harness`, `session`
+      and `version`.
+    - `errors` — up to 10 messages.
+    - `next_run_at` — the next scheduled run, or `null` when setup never ran.
 
 ## `ck search --json`
 
@@ -128,3 +143,22 @@ The HTTP API's write routes answer with `{"changed":true,"record":{...}}` where
 `record` is the `ck get --json` shape and `changed` is `false` for a request
 that changed nothing. `ck add`, `ck link`, `ck confirm` and `ck restore` print
 the text form instead; use `ck get --json` to read the record back.
+
+## Session upload API (HTTP only)
+
+The collector uploads sessions over three routes; they have no CLI form and
+sit behind the same device-token check as every other route.
+
+- `POST /api/v1/sessions` takes a `SessionUpload`:
+  `{"harness":"claude","session":"<native id>","parent":null,"cwd":"/work/repo","repo":"github.com/acme/widgets","started_at":"2026-12-08T10:00:00Z","first_turn":0,"turns":[{"author":"user","at":"2026-12-08T10:00:01Z","text":"hi"}]}`
+  and answers `{"turn_count":2,"accepted":2}`.
+- `GET /api/v1/sessions?pending=true&limit=100` lists `{"sessions":[...]}`
+  with each session's `harness`, `session`, `parent`, `device`, `cwd`, `repo`,
+  `started_at`, `turn_count`, `extracted_turns` and `updated_at`.
+- `POST /api/v1/collect/runs` takes a run report (the `runs` entry shape above
+  without `device` and `received_at`) and answers the stored view.
+
+`turn_count` is the session's accepted turn count on the server. The upload
+stores only the turns at or past `first_turn` that the server does not already
+have, and never rewrites a turn it holds; a resend therefore stores nothing
+twice, and the client advances its local position only from `turn_count`.
