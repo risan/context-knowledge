@@ -231,6 +231,13 @@ pub fn plan(
             }
             _ => None,
         };
+        // C6 rule 7: a record the caller did not load is treated as `New`.
+        let missing = matches!(&target, Some(reference @ RecordRef::Existing(_)) if !working.contains_key(reference));
+        let decision = if missing {
+            Some(&Decision::New)
+        } else {
+            decision
+        };
         let stale = match decision {
             Some(Decision::Same(_)) | Some(Decision::Changed(_)) => target
                 .as_ref()
@@ -501,6 +508,28 @@ mod tests {
         records: &BTreeMap<String, StoredRecord>,
     ) -> MergePlan {
         plan(findings, decisions, records, session(), ts(T2))
+    }
+
+    #[test]
+    fn unloaded_record_target_is_new() {
+        let records = store_map(Vec::new());
+        let findings = vec![
+            finding("Port", "8000", T1, true),
+            finding("Cache", "redis", T1, false),
+        ];
+        let decisions = vec![
+            Decision::Same(Target::Record("gone".to_string())),
+            Decision::Changed(Target::Record("gone".to_string())),
+        ];
+
+        let plan = run(&findings, &decisions, &records);
+
+        assert_eq!(plan.creates.len(), 2);
+        assert_eq!(plan.creates[0].status, Status::Confirmed);
+        assert_eq!(plan.creates[1].status, Status::Unverified);
+        assert!(plan.updates.is_empty());
+        assert!(plan.links.is_empty());
+        assert_eq!(plan.stats.new, 2);
     }
 
     fn session_quotes(state: &RecordState) -> Vec<Quote> {
