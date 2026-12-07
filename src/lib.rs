@@ -1,6 +1,7 @@
 pub mod api;
 pub mod cli;
 pub mod client;
+pub mod collect;
 pub mod config;
 pub mod ids;
 pub mod model;

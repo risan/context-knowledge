@@ -8,6 +8,7 @@ Tests: `cargo test -j 2 -- --test-threads=2` → pending
 
 ## Steps
 - S1 — 7817bce — Server schema and session store (model Harness/Turn, migration 2, store/sessions.rs)
-- S2 — pending — Session routes, client methods and status collection section
+- S2 — d64fabf — Session routes, client methods and status collection section
+- S3 — pending — Privacy filter (private blocks, private keys, secret redaction, lossless split)
 
 ## Deviations
