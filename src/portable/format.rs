@@ -20,8 +20,8 @@ struct Marker {
 }
 
 pub fn parse_marker(text: &str) -> Result<(), String> {
-    let marker: Marker =
-        toml::from_str(text).map_err(|error| format!("invalid export marker: {error}"))?;
+    let marker: Marker = toml::from_str(text)
+        .map_err(|error| format!("invalid export marker: {}", error.message()))?;
     if marker.format != 1 {
         return Err(format!("unsupported export format {}", marker.format));
     }
