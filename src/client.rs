@@ -153,10 +153,12 @@ impl Client {
             ))
         })?;
         let status = response.status().as_u16();
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| ClientError::Unreachable(error.to_string()))?;
+        let text = response.body_mut().read_to_string().map_err(|error| {
+            ClientError::Unreachable(format!(
+                "cannot read the response from ck server at {}: {error}",
+                self.server
+            ))
+        })?;
         if (200..300).contains(&status) {
             return Ok(text);
         }

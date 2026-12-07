@@ -192,6 +192,17 @@ where
     work(&client)
 }
 
+// Errors are one line on stderr (D22), even when a TOML parser or the server
+// returns a multi-line message.
+fn one_line(message: &str) -> String {
+    message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
 
@@ -263,7 +274,7 @@ pub fn run() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("ck: {}", failure.message);
+            eprintln!("ck: {}", one_line(&failure.message));
 
             ExitCode::from(failure.code)
         }
