@@ -472,6 +472,21 @@ fn provider_that_closes_its_pipes_cannot_outlive_the_deadline() {
 }
 
 #[test]
+fn codex_answer_over_8_mib_is_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let codex_home = home.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+    let stub = StubCli::install(&home.path().join("bin"), "codex");
+    stub.respond(&"a".repeat(9 * 1024 * 1024));
+    let provider = cli_provider(ProviderKind::Codex, &stub, Some(codex_home));
+
+    let error = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap_err();
+
+    assert!(error.contains("larger than 8 MiB"), "{error}");
+}
+
+#[test]
 fn cli_output_over_8_mib_is_an_error() {
     let home = tempfile::tempdir().unwrap();
     let stub = StubCli::install(&home.path().join("bin"), "claude");

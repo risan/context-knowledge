@@ -316,8 +316,16 @@ fn claude_output(stdout: &[u8]) -> Result<String, String> {
 }
 
 fn codex_output(dir: &Path) -> Result<String, String> {
-    let answer = std::fs::read_to_string(dir.join("answer.txt"))
+    let file = std::fs::File::open(dir.join("answer.txt"))
         .map_err(|_| "codex wrote no answer".to_string())?;
+    let mut bytes = Vec::new();
+    file.take(CLI_OUTPUT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "codex wrote no answer".to_string())?;
+    if bytes.len() as u64 > CLI_OUTPUT_LIMIT {
+        return Err("output larger than 8 MiB".to_string());
+    }
+    let answer = String::from_utf8(bytes).map_err(|_| "codex answer is not UTF-8".to_string())?;
     let answer = answer.trim().to_string();
     if answer.is_empty() {
         return Err("codex wrote no answer".to_string());
