@@ -69,7 +69,8 @@ pub fn candidates(
                AND (r.title_norm = ?2
                     OR EXISTS (SELECT 1 FROM record_aliases a
                                WHERE a.record_id = r.id AND a.alias_norm = ?2))
-             ORDER BY r.updated_at DESC"
+             ORDER BY r.updated_at DESC
+             LIMIT 64"
         ))?;
         let rows = statement.query_map(params![scope, key], |row| row.get::<_, String>(0))?;
         for row in rows {

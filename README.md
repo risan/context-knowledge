@@ -176,6 +176,146 @@ when the server is unreachable, a session was refused or a harness failed, or
 the run report cannot be posted; nothing is lost and the next run delivers.
 `ck setup` exits `2` on any failure, and earlier steps stay done.
 
+## Extraction
+
+The server turns collected sessions into knowledge. Once a session has settled,
+it enqueues one extraction job for its unextracted turns; a worker runs the job
+through a provider and the server applies the result in one transaction: a
+session summary plus findings whose quotes must appear in the session's turns.
+
+A job moves through `pending`, `running`, `done` and `failed`; a crashed or
+timed-out worker's lease expires and the job returns to `pending`. `ck status`
+shows the queue and the findings counters:
+
+```
+jobs: 2 pending, 1 running, 0 failed, 3 done; 0 sessions settling
+findings: 7 accepted, 1 rejected (quote not found), 0 invalid
+  running 4 extraction claude ses_1 extract on @server (deepseek)
+  pending 5 extraction codex ses_2 judge since 2026-12-08T10:00:00Z (provider deepseek)
+```
+
+- A failed job shows its error and either `retry at <time>` or
+  `ck jobs retry <id>` once automatic retries are exhausted. Automatic retries
+  run 1, 4, 16, 64 and 256 minutes after consecutive failures 1–5; after the
+  sixth only `ck jobs retry <id>` runs it again.
+- Invalid model output, provider errors and timeouts mark the job `failed`;
+  nothing is half-written, and a retry resumes at the failed step.
+- `settle_minutes` (default 30) delays a session until its last upload is that
+  old, so a live session is extracted once rather than piece by piece. Appended
+  turns wait for the earlier range, then update the same summary.
+- The server deletes each uploaded turn 30 days after the extraction that
+  processed it. Later turns do not extend older turns' retention; summaries and
+  findings keep their quoted lines.
+
+## Providers
+
+A provider is one way to run a step: an OpenAI-compatible HTTP endpoint or a
+locally installed `claude` or `codex` CLI in headless mode. The server's
+`~/.config/ck/server.toml` holds the built-in worker's HTTP providers and the
+job settings:
+
+```toml
+[providers.deepseek]
+kind = "deepseek"                 # deepseek | opencode-go (server); plus claude | codex (client)
+api_key = "sk-..."
+# model = "deepseek-flash"        # defaults per kind, below
+# base_url = "https://api.deepseek.com"
+# json_mode = true
+# max_output_tokens = 16384       # never sent when unset
+# max_input_chars = 150000        # 32000 to 1000000
+
+[jobs]
+# extraction = "deepseek"         # route job types; unset: any worker
+# settle_minutes = 30
+# poll_secs = 10
+# step_timeout_secs = 900
+```
+
+A client's `~/.config/ck/config.toml` holds the `ck worker` providers:
+
+```toml
+[providers.claude]
+kind = "claude"                   # model "sonnet"; optional command, effort
+[providers.codex]
+kind = "codex"                    # model "gpt-6-luna"; optional command, effort
+home = "/home/me/.local/share/ck/codex-home"   # required; see Workers
+```
+
+Defaults per kind:
+
+| Kind | Base URL | Model | JSON mode |
+|---|---|---|---|
+| `deepseek` | `https://api.deepseek.com` | `deepseek-flash` | on |
+| `opencode-go` | `https://opencode.ai/inference/go/openai/v1` | `deepseek-v4.1-flash` | off |
+| `claude` | — | `sonnet` | — |
+| `codex` | — | `gpt-6-luna` | — |
+
+- `[jobs] extraction = "<name>"` routes every extraction job to that provider;
+  an unrouted type goes to any worker, which uses its first provider in name
+  order. A setup with only HTTP providers on the server, or only `claude` on a
+  client, therefore runs every job type with no `[jobs]` routes.
+- API keys live only in these config files and in memory. The server never
+  stores a key in the knowledge database, and a provider error has the key
+  replaced by `[redacted]` before it leaves the worker. Keep both files at mode
+  `0600`.
+- `https://` is required except for a loopback `http://` base URL
+  (`127.0.0.1`, `localhost` or `[::1]`), so a key never crosses the network in
+  clear text.
+- `max_input_chars` is a hard bound on every prompt. A long turn is split into
+  overlapping pieces; if one judge item (a finding with all its candidates)
+  cannot fit, the job fails visibly so you can raise the limit or route
+  extraction to a provider with a larger context.
+
+## Workers
+
+The server runs a built-in worker for its HTTP providers whenever
+`server.toml` has a `[providers.<name>]` table; it needs no other process. CLI
+providers run on a client, because they use that machine's login:
+
+```sh
+ck worker            # drain the queue and exit
+ck worker --follow   # keep polling every 15 seconds
+```
+
+`ck worker` exits `2` when the server is unreachable or no provider is
+configured. Each CLI step runs in a fresh directory under
+`~/.local/share/ck/jobs` (mode `0700`), which is removed afterwards and is
+excluded from collection. To run it as a service, install a user unit:
+
+```ini
+# ~/.config/systemd/user/ck-worker.service
+[Unit]
+Description=ck extraction worker
+
+[Service]
+ExecStart=%h/.local/bin/ck worker --follow
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user enable --now ck-worker.service
+```
+
+- `claude` runs with `--tools ""`, `--safe-mode`, `--strict-mcp-config`,
+  `--no-session-persistence` and `--disable-slash-commands`: no tools, no
+  CLAUDE.md, skills, hooks or MCP servers, and no saved session.
+- `codex` runs with a read-only sandbox, approvals `never`, `--ephemeral`,
+  `--ignore-user-config`, `--ignore-rules` and its shell/exec agent features
+  disabled. Codex still loads `$CODEX_HOME/AGENTS.md`, so ck requires `home`: a
+  separate, logged-in `CODEX_HOME` with no `AGENTS.md`, `AGENTS.override.md` or
+  `skills`. Create one and log in:
+
+  ```sh
+  mkdir -p ~/.local/share/ck/codex-home
+  CODEX_HOME=~/.local/share/ck/codex-home codex login
+  ```
+
+  ck checks the home before every run and at `ck worker` start, and refuses to
+  run otherwise.
+
 ## Exit codes
 
 | Code | Meaning |

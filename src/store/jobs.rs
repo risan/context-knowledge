@@ -291,6 +291,64 @@ fn load_turns(
     Ok(turns)
 }
 
+fn turn_from_row(row: (i64, String, Option<String>, String)) -> Result<PartTurn, StoreError> {
+    let (turn, author, at, text) = row;
+    let author = crate::model::Author::parse(&author)
+        .ok_or_else(|| StoreError::Data(format!("unknown turn author {author:?}")))?;
+
+    Ok(PartTurn {
+        turn,
+        author,
+        at: optional_time(at, "turn at")?,
+        text,
+    })
+}
+
+/// Reads the session range only as far as the next part needs it: one turn
+/// while a piece is in progress, else whole turns while they fit the budget.
+fn load_claim_turns(
+    conn: &Connection,
+    session_seq: i64,
+    from: i64,
+    to: i64,
+    next_char: usize,
+    budget: usize,
+) -> Result<Vec<PartTurn>, StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT seq, author, at, text FROM session_turns
+         WHERE session_seq = ?1 AND seq >= ?2 AND seq < ?3 ORDER BY seq",
+    )?;
+    let rows = statement.query_map(params![session_seq, from, to], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+
+    let mut turns = Vec::new();
+    let mut used = 0usize;
+    for row in rows {
+        let turn = turn_from_row(row?)?;
+        if turns.is_empty() {
+            used = crate::extract::prompt::turn_cost(&turn);
+        } else {
+            let cost = crate::extract::prompt::turn_cost(&turn);
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+        }
+        turns.push(turn);
+        if next_char > 0 {
+            break;
+        }
+    }
+
+    Ok(turns)
+}
+
 fn part_turns(
     conn: &Connection,
     session_seq: i64,
@@ -869,7 +927,7 @@ fn claim_attempt(
 ) -> Result<ClaimAttempt, StoreError> {
     let mut statement = conn.prepare(&format!(
         "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' AND job_type = 'extraction'
-         ORDER BY order_at, id"
+         ORDER BY order_at, id LIMIT 200"
     ))?;
     let rows: Vec<JobRow> = statement
         .query_map([], job_row)?
@@ -893,17 +951,6 @@ fn claim_attempt(
             .ok_or_else(|| job_error(format!("job {} has no to_turn", row.id)))?;
 
         let (step, system, prompt) = if row.step == "extract" {
-            let turns = load_turns(conn, session.seq, progress.next_turn, to_turn)?;
-            if turns.is_empty() {
-                progress.next_turn = to_turn;
-                write_progress(conn, row.id, &progress)?;
-                decide(conn, &mut progress, &session.scope())?;
-                let outcome = final_check(conn, &row, &mut progress, &session, now)?;
-                apply_outcome(conn, &mut row, &progress, outcome, now)?;
-
-                return Ok(ClaimAttempt::Again);
-            }
-
             let prompt_session = PromptSession {
                 harness: session.harness,
                 repo: session.repo.clone(),
@@ -920,6 +967,24 @@ fn claim_attempt(
                 &titles,
                 max_input_chars,
             );
+            let turns = load_claim_turns(
+                conn,
+                session.seq,
+                progress.next_turn,
+                to_turn,
+                progress.next_char,
+                context.budget,
+            )?;
+            if turns.is_empty() {
+                progress.next_turn = to_turn;
+                write_progress(conn, row.id, &progress)?;
+                decide(conn, &mut progress, &session.scope())?;
+                let outcome = final_check(conn, &row, &mut progress, &session, now)?;
+                apply_outcome(conn, &mut row, &progress, outcome, now)?;
+
+                return Ok(ClaimAttempt::Again);
+            }
+
             let span = plan_part(&turns, progress.next_char, context.budget);
             let covered: Vec<PartTurn> = if span.chars.is_some() {
                 vec![turns[0].clone()]
