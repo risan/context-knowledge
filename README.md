@@ -4,8 +4,8 @@ Context Knowledge is one central store of records that agents save, find, read
 and follow, plus the owner's edits and confirmations. One binary, `ck`, is both
 the server (`ck serve`) and the client for every other command.
 
-This is the first slice: the server-owned SQLite store, keyword search, device
-tokens, the owner password, and the agent-facing commands.
+It also collects the sessions of Claude Code, Codex CLI, OMP and OpenCode, so
+the conversations behind the records are on the server too.
 
 ## Build
 
@@ -110,6 +110,71 @@ archived records. `ck edit` saves a new version; a change prepared against an
 older version is rejected as a version conflict and the edited file is kept.
 
 `--valid-from` and `--valid-until` take RFC 3339 or `YYYY-MM-DD`.
+
+## Collect sessions
+
+`ck setup` registers the server and this device, records the setup time, adds a
+marked instruction block to the four harness instruction files, and installs a
+per-user systemd timer that runs `ck collect` every 15 minutes:
+
+```sh
+ck device add laptop | ck setup --server http://100.64.0.10:7878
+```
+
+A token is read from stdin (or prompted for, hidden, at a terminal). Setup
+checks it against the server before writing anything. It changes:
+
+- `~/.config/ck/config.toml` — `server` and `token`, mode `0600`; other keys and
+  comments are kept.
+- `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.omp/agent/AGENTS.md` and
+  `~/.config/opencode/AGENTS.md` — one block between `<!-- ck:begin -->` and
+  `<!-- ck:end -->`, appended after the existing bytes. Everything outside the
+  block is untouched, and a rerun changes nothing.
+- `~/.config/systemd/user/ck-collect.service` and `ck-collect.timer` — the
+  timer's environment pins the config, data and state paths setup used, so the
+  timer reads the same credentials and state as your shell does.
+
+`ck collect` reads every session store, cleans each turn, and uploads the new
+turns exactly once. A rerun uploads nothing already accepted; turns appended
+later arrive on a later run. Without `--history`, only sessions that started
+after `ck setup` are collected; `--history` collects older ones, and
+`--history --dry-run` lists what it would upload and contacts no server. A run
+never blocks a harness: OpenCode's database is read read-only.
+
+### What counts as your work
+
+By default every session is collected except those under `~/.cache`, `/tmp` or
+ck's own job directory. `~/.config/ck/config.toml` can tighten this:
+
+```toml
+[collect]
+include = ["~/code"]                  # optional roots
+exclude = ["~/scratch", "github.com/acme/secret"]   # paths or repo identities
+```
+
+With `include`, a session counts only when its working directory is under a root
+or its repository identity is a repository found under a root, so a worktree
+elsewhere still counts. `exclude` entries are added to the built-in exclusions,
+never replace them.
+
+### Privacy
+
+Text inside `<private>…</private>` never leaves the machine, and private-key
+blocks are dropped whole. Secret-shaped values — API keys, tokens, private keys,
+passwords in URLs and connection strings — are replaced by markers such as
+`[redacted aws-access-key]`, `[redacted api-key]`, `[redacted token]` and
+`[redacted password]` before anything is uploaded. The filter runs on every
+turn, including tool inputs, before the upload request is built.
+
+### When a harness changes
+
+Collection knows the newest session format of each harness (Claude Code major 2,
+Codex CLI major 0, OMP format 3, OpenCode major 2). After a harness major upgrade,
+that harness's sessions are skipped and counted instead of being misparsed;
+`ck status` shows `unknown format` until `ck` is updated. `ck collect` exits `2`
+when the server is unreachable, a session was refused or a harness failed, or
+the run report cannot be posted; nothing is lost and the next run delivers.
+`ck setup` exits `2` on any failure, and earlier steps stay done.
 
 ## Exit codes
 
