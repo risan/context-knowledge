@@ -1,8 +1,14 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::cli::Failure;
 use crate::config::{self, EmbeddingModel};
-use crate::embedding::install::{HF_BASE, STATIC_MULTILINGUAL_FILES, download, install_from_dir};
+use crate::embedding::Embedder;
+use crate::embedding::install::{
+    HF_BASE, STATIC_MULTILINGUAL_FILES, download, install_from_dir, installed,
+};
+use crate::embedding::static_model::{STATIC_MULTILINGUAL, StaticModel};
+use crate::embedding::test_hash::TestHash;
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
@@ -54,4 +60,37 @@ pub fn model_install(from: Option<PathBuf>, config_flag: Option<PathBuf>) -> Res
     );
 
     Ok(())
+}
+
+pub fn eval(config_flag: Option<PathBuf>) -> Result<(), Failure> {
+    let config = embedding_config(config_flag.as_deref())?;
+    let name = config.model.name();
+    let embedder: Arc<dyn Embedder> = match &config.model {
+        EmbeddingModel::None => {
+            return Err(Failure::error(
+                "ck eval needs an embedding model; the server config turns embeddings off",
+            ));
+        }
+        EmbeddingModel::TestHash { concepts } => Arc::new(TestHash::new(concepts)),
+        EmbeddingModel::StaticMultilingual => {
+            if !installed(&config.dir, &STATIC_MULTILINGUAL_FILES) {
+                return Err(Failure::error(format!(
+                    "embedding model {name} is not installed in {}; run ck model install",
+                    config.dir.display()
+                )));
+            }
+            Arc::new(StaticModel::load(&config.dir, &STATIC_MULTILINGUAL).map_err(Failure::error)?)
+        }
+    };
+
+    let report = crate::eval::run(embedder).map_err(Failure::error)?;
+    print!("{}", crate::eval::render(&report));
+    if report.passed() {
+        return Ok(());
+    }
+
+    Err(Failure {
+        code: 1,
+        message: "the eval gate failed".to_string(),
+    })
 }

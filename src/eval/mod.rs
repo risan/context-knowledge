@@ -1,0 +1,924 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use serde::Deserialize;
+
+use crate::embedding::{Embedder, EngineState, Semantic};
+use crate::ids;
+use crate::model::{self, Action, Change, Link, RecordContent, RecordState, Source, Status};
+use crate::store::portable::{ImportError, RecordHistory};
+use crate::store::search::SearchParams;
+use crate::store::vectors::EmbedRun;
+use crate::store::{Store, StoredRecord};
+
+const FIXTURE: &str = include_str!("../../eval/fixture.toml");
+const QUESTIONS: &str = include_str!("../../eval/questions.toml");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureFile {
+    version: i64,
+    now: String,
+    records: Vec<FixtureRecordFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureRecordFile {
+    id: String,
+    kind: String,
+    title: String,
+    body: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    scope: String,
+    status: String,
+    valid_from: Option<String>,
+    valid_until: Option<String>,
+    created_at: String,
+    #[serde(default)]
+    links: Vec<FixtureLinkFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureLinkFile {
+    #[serde(rename = "type")]
+    link_type: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuestionFile {
+    version: i64,
+    questions: Vec<Question>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionType {
+    ExactId,
+    Alias,
+    Relationship,
+    Direct,
+    Paraphrased,
+    TimeScoped,
+    Superseded,
+    UnseenTopic,
+}
+
+impl QuestionType {
+    pub const ALL: [QuestionType; 8] = [
+        QuestionType::ExactId,
+        QuestionType::Alias,
+        QuestionType::Relationship,
+        QuestionType::Direct,
+        QuestionType::Paraphrased,
+        QuestionType::TimeScoped,
+        QuestionType::Superseded,
+        QuestionType::UnseenTopic,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QuestionType::ExactId => "exact_id",
+            QuestionType::Alias => "alias",
+            QuestionType::Relationship => "relationship",
+            QuestionType::Direct => "direct",
+            QuestionType::Paraphrased => "paraphrased",
+            QuestionType::TimeScoped => "time_scoped",
+            QuestionType::Superseded => "superseded",
+            QuestionType::UnseenTopic => "unseen_topic",
+        }
+    }
+
+    fn minimum(&self) -> usize {
+        match self {
+            QuestionType::ExactId => 10,
+            QuestionType::Alias => 10,
+            QuestionType::Relationship => 10,
+            QuestionType::Direct => 15,
+            QuestionType::Paraphrased => 30,
+            QuestionType::TimeScoped => 10,
+            QuestionType::Superseded => 10,
+            QuestionType::UnseenTopic => 10,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Question {
+    #[serde(rename = "type")]
+    pub kind: QuestionType,
+    pub text: String,
+    pub expect: String,
+    pub repo: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestionSet {
+    pub version: i64,
+    pub questions: Vec<Question>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FixtureRecord {
+    pub scope: String,
+    pub status: Status,
+    pub valid_until: Option<Timestamp>,
+}
+
+pub struct Fixture {
+    pub version: i64,
+    pub now: Timestamp,
+    pub records: BTreeMap<String, FixtureRecord>,
+}
+
+pub fn load_fixture(store: &mut Store) -> Result<Fixture, String> {
+    let file: FixtureFile =
+        toml::from_str(FIXTURE).map_err(|error| format!("invalid fixture.toml: {error}"))?;
+    let now = parse_time(&file.now, "fixture now")?;
+    let mut histories = Vec::with_capacity(file.records.len());
+    let mut fixture = Fixture {
+        version: file.version,
+        now,
+        records: BTreeMap::new(),
+    };
+    for record in file.records {
+        let status = Status::parse(&record.status).ok_or_else(|| {
+            format!(
+                "fixture record {} has status {:?}",
+                record.id, record.status
+            )
+        })?;
+        if !ids::is_valid_id(&record.id) {
+            return Err(format!("fixture record {} is not a valid ID", record.id));
+        }
+        let content = RecordContent {
+            kind: record.kind,
+            title: record.title,
+            body: record.body,
+            aliases: record.aliases,
+            scope: record.scope.clone(),
+            valid_from: parse_optional(&record.valid_from, "valid_from")?,
+            valid_until: parse_optional(&record.valid_until, "valid_until")?,
+        }
+        .normalize()
+        .map_err(|error| format!("fixture record {}: {error}", record.id))?;
+        let created_at = parse_time(&record.created_at, "created_at")?;
+        let links = record
+            .links
+            .into_iter()
+            .map(|link| Link {
+                link_type: link.link_type,
+                target: link.to,
+            })
+            .collect();
+        let state = RecordState {
+            content,
+            status,
+            sources: vec![Source::Owner {
+                note: Some("ck eval fixture".to_string()),
+                added_at: created_at,
+            }],
+            links,
+        };
+        if fixture
+            .records
+            .insert(
+                record.id.clone(),
+                FixtureRecord {
+                    scope: record.scope,
+                    status,
+                    valid_until: state.content.valid_until,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("fixture record {} is not unique", record.id));
+        }
+        histories.push(Ok(RecordHistory {
+            id: record.id.clone(),
+            created_at,
+            versions: vec![StoredRecord {
+                id: record.id,
+                version: 1,
+                current_version: 1,
+                state,
+                created_at,
+                updated_at: created_at,
+                change: Change {
+                    action: Action::Add,
+                    device: None,
+                    restored_from: None,
+                },
+            }],
+        }));
+    }
+    store
+        .import_histories(histories, false)
+        .map_err(|error| match error {
+            ImportError::Store(store_error) => store_error.to_string(),
+            other => other.to_string(),
+        })?;
+
+    Ok(fixture)
+}
+
+pub fn questions() -> Result<QuestionSet, String> {
+    let file: QuestionFile =
+        toml::from_str(QUESTIONS).map_err(|error| format!("invalid questions.toml: {error}"))?;
+
+    Ok(QuestionSet {
+        version: file.version,
+        questions: file.questions,
+    })
+}
+
+fn parse_time(text: &str, field: &str) -> Result<Timestamp, String> {
+    text.parse::<Timestamp>()
+        .map_err(|error| format!("invalid {field} {text:?}: {error}"))
+}
+
+fn parse_optional(text: &Option<String>, field: &str) -> Result<Option<Timestamp>, String> {
+    match text {
+        Some(text) => Ok(Some(
+            model::parse_time_input(text).map_err(|error| format!("invalid {field}: {error}"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn is_current(record: &FixtureRecord, now: Timestamp) -> bool {
+    matches!(
+        record.status,
+        Status::Unverified | Status::Confirmed | Status::Conflict
+    ) && record.valid_until.is_none_or(|until| until >= now)
+}
+
+fn in_scope(record: &FixtureRecord, repo: Option<&str>) -> bool {
+    record.scope == "global" || Some(record.scope.as_str()) == repo
+}
+
+fn is_bad(record: &FixtureRecord, now: Timestamp, repo: Option<&str>) -> bool {
+    !is_current(record, now) || !in_scope(record, repo)
+}
+
+pub fn validate(fixture: &Fixture, questions: &QuestionSet) -> Result<(), String> {
+    let mut seen_ids = BTreeSet::new();
+    for id in fixture.records.keys() {
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!("fixture record {id} is not unique"));
+        }
+    }
+    let file: FixtureFile =
+        toml::from_str(FIXTURE).map_err(|error| format!("invalid fixture.toml: {error}"))?;
+    for record in &file.records {
+        for link in &record.links {
+            if !fixture.records.contains_key(&link.to) {
+                return Err(format!(
+                    "fixture record {} links to missing record {}",
+                    record.id, link.to
+                ));
+            }
+        }
+    }
+
+    let mut counts = BTreeMap::new();
+    for question in &questions.questions {
+        *counts.entry(question.kind).or_insert(0_usize) += 1;
+        let record = fixture.records.get(&question.expect).ok_or_else(|| {
+            format!(
+                "question {:?} expects missing {}",
+                question.text, question.expect
+            )
+        })?;
+        if !is_current(record, fixture.now) {
+            return Err(format!(
+                "question {:?} expects {} which is not current at now",
+                question.text, question.expect
+            ));
+        }
+        if !in_scope(record, question.repo.as_deref()) {
+            return Err(format!(
+                "question {:?} expects {} outside its scope",
+                question.text, question.expect
+            ));
+        }
+        match question.kind {
+            QuestionType::ExactId => {
+                if question.text.to_lowercase() != question.expect {
+                    return Err(format!(
+                        "exact_id question {:?} does not state its ID",
+                        question.text
+                    ));
+                }
+            }
+            QuestionType::Alias => {
+                let expected = file
+                    .records
+                    .iter()
+                    .find(|record| record.id == question.expect)
+                    .expect("the expected record exists");
+                let text = model::normalize_key(&question.text);
+                let matches = expected
+                    .aliases
+                    .iter()
+                    .any(|alias| model::normalize_key(alias) == text);
+                if !matches {
+                    return Err(format!(
+                        "alias question {:?} is not an alias of {}",
+                        question.text, question.expect
+                    ));
+                }
+                for (id, record) in &fixture.records {
+                    if id == &question.expect || !in_scope(record, question.repo.as_deref()) {
+                        continue;
+                    }
+                    let other = file.records.iter().find(|record| &record.id == id).unwrap();
+                    if model::normalize_key(&other.title) == text
+                        || other
+                            .aliases
+                            .iter()
+                            .any(|alias| model::normalize_key(alias) == text)
+                    {
+                        return Err(format!(
+                            "alias question {:?} is shared by {}",
+                            question.text, id
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for kind in QuestionType::ALL {
+        let count = counts.get(&kind).copied().unwrap_or(0);
+        if count < kind.minimum() {
+            return Err(format!(
+                "only {count} {} questions; the fixture needs {}",
+                kind.as_str(),
+                kind.minimum()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TypeScore {
+    pub questions: usize,
+    pub keyword_at1: usize,
+    pub keyword_at5: usize,
+    pub hybrid_at1: usize,
+    pub hybrid_at5: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Miss {
+    pub kind: QuestionType,
+    pub question: String,
+    pub expect: String,
+    pub got: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EvalReport {
+    pub fixture_version: i64,
+    pub questions_version: i64,
+    pub records: usize,
+    pub questions: QuestionSet,
+    pub model: String,
+    pub per_type: BTreeMap<QuestionType, TypeScore>,
+    pub all: TypeScore,
+    pub exact_alias_pass: bool,
+    pub overall_pass: bool,
+    pub paraphrased_pass: bool,
+    pub no_worse_pass: bool,
+    pub misses: Vec<Miss>,
+}
+
+impl EvalReport {
+    pub fn passed(&self) -> bool {
+        self.exact_alias_pass && self.overall_pass && self.paraphrased_pass && self.no_worse_pass
+    }
+}
+
+/// A hit at `k` needs the expected record in the first `k` ranks and no bad
+/// record above it.
+pub fn hit_at(ranked: &[String], expect: &str, bad: &dyn Fn(&str) -> bool, k: usize) -> bool {
+    for (rank, id) in ranked.iter().enumerate() {
+        if rank >= k {
+            return false;
+        }
+        if id == expect {
+            return true;
+        }
+        if bad(id) {
+            return false;
+        }
+    }
+
+    false
+}
+
+fn rate(hits: usize, questions: usize) -> f64 {
+    if questions == 0 {
+        0.0
+    } else {
+        hits as f64 / questions as f64
+    }
+}
+
+fn gate_met(hits: usize, questions: usize) -> bool {
+    questions > 0 && hits * 100 >= 85 * questions
+}
+
+pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
+    let model = embedder.model_id().to_string();
+    let mut store = Store::open_in_memory().map_err(|error| error.to_string())?;
+    let fixture = load_fixture(&mut store)?;
+    let questions = questions()?;
+    validate(&fixture, &questions)?;
+    store.set_semantic(Semantic::with_embedder(embedder));
+    let semantic = store
+        .semantic()
+        .cloned()
+        .ok_or_else(|| "the eval store has no embedding engine".to_string())?;
+    loop {
+        match store
+            .embed_pending(&semantic, 256)
+            .map_err(|error| error.to_string())?
+        {
+            EmbedRun::Applied { read: 0, .. } => break,
+            EmbedRun::Applied { .. } => continue,
+            EmbedRun::NoEmbedder => return Err("the eval store has no embedder".to_string()),
+            EmbedRun::Panicked(error) => return Err(format!("embedding failed: {error}")),
+        }
+    }
+    check_ready(&semantic)?;
+
+    let mut per_type: BTreeMap<QuestionType, TypeScore> = BTreeMap::new();
+    for kind in QuestionType::ALL {
+        per_type.insert(kind, TypeScore::default());
+    }
+    let mut all = TypeScore::default();
+    let mut misses = Vec::new();
+    let now = fixture.now;
+
+    for question in &questions.questions {
+        let params = SearchParams {
+            query: question.text.clone(),
+            repo: question.repo.clone(),
+            all_repos: false,
+            history: false,
+            limit: 5,
+        };
+        let keyword: Vec<String> = store
+            .search(&params)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect();
+        let hybrid = store
+            .search_hybrid(&params, now)
+            .map_err(|error| error.to_string())?;
+        check_ready(&semantic)?;
+        let hybrid_ids: Vec<String> = hybrid.hits.into_iter().map(|hit| hit.id).collect();
+        let repo = question.repo.as_deref();
+        let bad_for_question = |id: &str| {
+            fixture
+                .records
+                .get(id)
+                .is_some_and(|record| is_bad(record, now, repo))
+        };
+        let keyword_at1 = hit_at(&keyword, &question.expect, &bad_for_question, 1);
+        let keyword_at5 = hit_at(&keyword, &question.expect, &bad_for_question, 5);
+        let hybrid_at1 = hit_at(&hybrid_ids, &question.expect, &bad_for_question, 1);
+        let hybrid_at5 = hit_at(&hybrid_ids, &question.expect, &bad_for_question, 5);
+
+        {
+            let score = per_type
+                .get_mut(&question.kind)
+                .expect("every type is scored");
+            score.questions += 1;
+            score.keyword_at1 += usize::from(keyword_at1);
+            score.keyword_at5 += usize::from(keyword_at5);
+            score.hybrid_at1 += usize::from(hybrid_at1);
+            score.hybrid_at5 += usize::from(hybrid_at5);
+        }
+        all.questions += 1;
+        all.keyword_at1 += usize::from(keyword_at1);
+        all.keyword_at5 += usize::from(keyword_at5);
+        all.hybrid_at1 += usize::from(hybrid_at1);
+        all.hybrid_at5 += usize::from(hybrid_at5);
+        if !hybrid_at5 {
+            misses.push(Miss {
+                kind: question.kind,
+                question: question.text.clone(),
+                expect: question.expect.clone(),
+                got: hybrid_ids,
+            });
+        }
+    }
+
+    let exact_alias_pass = [QuestionType::ExactId, QuestionType::Alias]
+        .iter()
+        .all(|kind| {
+            let score = &per_type[kind];
+            score.keyword_at1 == score.questions && score.hybrid_at1 == score.questions
+        });
+    let overall_pass = gate_met(all.hybrid_at5, all.questions);
+    let paraphrased = &per_type[&QuestionType::Paraphrased];
+    let paraphrased_pass = gate_met(paraphrased.hybrid_at5, paraphrased.questions);
+    let no_worse_pass = per_type
+        .values()
+        .all(|score| score.hybrid_at5 >= score.keyword_at5);
+
+    Ok(EvalReport {
+        fixture_version: fixture.version,
+        questions_version: questions.version,
+        records: fixture.records.len(),
+        questions,
+        model,
+        per_type,
+        all,
+        exact_alias_pass,
+        overall_pass,
+        paraphrased_pass,
+        no_worse_pass,
+        misses,
+    })
+}
+
+fn check_ready(semantic: &Semantic) -> Result<(), String> {
+    if semantic.state() != EngineState::Ready {
+        return Err(format!(
+            "the embedding engine is not ready during eval: {}",
+            semantic.reason()
+        ));
+    }
+
+    Ok(())
+}
+
+fn percent(hits: usize, questions: usize) -> String {
+    format!("{:.2}", rate(hits, questions))
+}
+
+pub fn render(report: &EvalReport) -> String {
+    let mut text = format!(
+        "ck eval: fixture v{} ({} records), questions v{} ({}), model {}\n",
+        report.fixture_version,
+        report.records,
+        report.questions_version,
+        report.questions.questions.len(),
+        report.model
+    );
+    text.push_str("type           questions  keyword@1  keyword@5  hybrid@1  hybrid@5\n");
+    for kind in QuestionType::ALL {
+        let score = &report.per_type[&kind];
+        text.push_str(&format!(
+            "{:<16} {:>6} {:>10} {:>10} {:>9} {:>9}\n",
+            kind.as_str(),
+            score.questions,
+            percent(score.keyword_at1, score.questions),
+            percent(score.keyword_at5, score.questions),
+            percent(score.hybrid_at1, score.questions),
+            percent(score.hybrid_at5, score.questions)
+        ));
+    }
+    let all = &report.all;
+    text.push_str(&format!(
+        "{:<16} {:>6} {:>10} {:>10} {:>9} {:>9}\n",
+        "all",
+        all.questions,
+        percent(all.keyword_at1, all.questions),
+        percent(all.keyword_at5, all.questions),
+        percent(all.hybrid_at1, all.questions),
+        percent(all.hybrid_at5, all.questions)
+    ));
+    let pass = |ok: bool| if ok { "pass" } else { "fail" };
+    text.push_str(&format!(
+        "gate: exact IDs and aliases at rank 1 in both modes: {}\n",
+        pass(report.exact_alias_pass)
+    ));
+    text.push_str(&format!(
+        "gate: hybrid hit@5 overall {} >= 0.85: {}\n",
+        percent(all.hybrid_at5, all.questions),
+        pass(report.overall_pass)
+    ));
+    let paraphrased = &report.per_type[&QuestionType::Paraphrased];
+    text.push_str(&format!(
+        "gate: hybrid hit@5 paraphrased {} >= 0.85: {}\n",
+        percent(paraphrased.hybrid_at5, paraphrased.questions),
+        pass(report.paraphrased_pass)
+    ));
+    text.push_str(&format!(
+        "gate: hybrid no worse than keyword-only at hit@5 on every type: {}\n",
+        pass(report.no_worse_pass)
+    ));
+    if report.misses.is_empty() {
+        text.push_str("hybrid misses: none\n");
+    } else {
+        text.push_str("hybrid misses:\n");
+        for miss in &report.misses {
+            text.push_str(&format!(
+                "  {} {:?} expected {}, got {}\n",
+                miss.kind.as_str(),
+                miss.question,
+                miss.expect,
+                if miss.got.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    miss.got.join(" ")
+                }
+            ));
+        }
+    }
+    text.push_str(&format!("result: {}\n", pass(report.passed())));
+
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::embedding::test_hash::TestHash;
+
+    use super::*;
+
+    fn fixture_store() -> (Store, Fixture, QuestionSet) {
+        let mut store = Store::open_in_memory().unwrap();
+        let fixture = load_fixture(&mut store).unwrap();
+        let questions = questions().unwrap();
+
+        (store, fixture, questions)
+    }
+
+    #[test]
+    fn eval_files_are_valid() {
+        let (store, fixture, questions) = fixture_store();
+        validate(&fixture, &questions).unwrap();
+        assert!(store.counts().unwrap().total >= 100);
+
+        let archived = fixture
+            .records
+            .values()
+            .filter(|record| record.status == Status::Archived)
+            .count();
+        assert!(archived >= 5, "{archived} archived decoys");
+        let scopes: BTreeSet<&str> = fixture
+            .records
+            .values()
+            .map(|record| record.scope.as_str())
+            .collect();
+        assert!(scopes.contains("github.com/acme/widgets"));
+        assert!(scopes.contains("github.com/acme/billing"));
+        assert!(
+            questions
+                .questions
+                .iter()
+                .filter(|question| question.repo.is_some())
+                .count()
+                >= 8
+        );
+
+        let file: FixtureFile = toml::from_str(FIXTURE).unwrap();
+        let by_id: BTreeMap<&str, &FixtureRecordFile> = file
+            .records
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+        let now = fixture.now;
+        for question in questions
+            .questions
+            .iter()
+            .filter(|question| question.kind == QuestionType::Superseded)
+        {
+            let expected = by_id[question.expect.as_str()];
+            let superseded = expected.links.iter().any(|link| {
+                link.link_type == "supersedes"
+                    && fixture.records.get(&link.to).is_some_and(|record| {
+                        record.status == Status::Outdated && record.valid_until.is_some()
+                    })
+            });
+            assert!(
+                superseded,
+                "superseded question {:?} has no outdated link",
+                question.text
+            );
+        }
+        let expired = fixture.records.values().any(|record| {
+            record.valid_until.is_some_and(|until| until < now) && !is_current(record, now)
+        });
+        assert!(expired, "the fixture has no expired record");
+        for question in questions
+            .questions
+            .iter()
+            .filter(|question| question.kind == QuestionType::TimeScoped)
+        {
+            let expected = &fixture.records[&question.expect];
+            let window_started = expected.valid_until.is_none_or(|until| until >= now);
+            assert!(window_started, "{:?}", question.text);
+        }
+        let _ = by_id;
+    }
+
+    #[test]
+    fn fixture_loads_with_fixed_ids() {
+        let (store, fixture, _questions) = fixture_store();
+
+        assert_eq!(
+            store.counts().unwrap().total as usize,
+            fixture.records.len()
+        );
+        let record = store.get_record("r000000000").unwrap().unwrap();
+        assert_eq!(record.state.content.title, "Widgets deploys run on Mondays");
+        assert_eq!(record.state.content.aliases, vec!["deploy day"]);
+        assert_eq!(record.state.status, Status::Confirmed);
+        assert_eq!(record.state.content.scope, "global");
+        assert!(
+            record
+                .state
+                .links
+                .iter()
+                .any(|link| link.link_type == "supersedes")
+        );
+        let freeze = store.get_record("r000000005").unwrap().unwrap();
+        assert_eq!(
+            freeze.state.content.valid_from.map(|at| at.to_string()),
+            Some("2026-12-20T00:00:00Z".to_string())
+        );
+        let scoped = store.get_record("r000000040").unwrap().unwrap();
+        assert_eq!(scoped.state.content.scope, "github.com/acme/widgets");
+    }
+
+    #[test]
+    fn hits_count_stale_or_wrong_scope_above_as_misses() {
+        let good = "good".to_string();
+        let stale = "stale".to_string();
+        let wrong = "wrong".to_string();
+        let bad = |id: &str| id == "stale" || id == "wrong";
+
+        assert!(hit_at(std::slice::from_ref(&good), "good", &bad, 1));
+        assert!(!hit_at(
+            &[stale.clone(), "x".to_string(), good.clone()],
+            "good",
+            &bad,
+            5
+        ));
+        assert!(!hit_at(&[wrong.clone(), good.clone()], "good", &bad, 5));
+        assert!(hit_at(&[good.clone(), stale.clone()], "good", &bad, 5));
+        assert!(!hit_at(&["other".to_string()], "good", &bad, 5));
+        assert!(!hit_at(std::slice::from_ref(&good), "good", &bad, 0));
+    }
+
+    #[test]
+    fn gate_rules() {
+        assert!(gate_met(85, 100));
+        assert!(!gate_met(84, 100));
+        assert!(gate_met(17, 20));
+
+        let mut report = sample_report();
+        assert!(report.passed());
+        report.exact_alias_pass = false;
+        assert!(!report.passed());
+        let mut report = sample_report();
+        report.overall_pass = false;
+        assert!(!report.passed());
+        let mut report = sample_report();
+        report.paraphrased_pass = false;
+        assert!(!report.passed());
+        let mut report = sample_report();
+        report.no_worse_pass = false;
+        assert!(!report.passed());
+    }
+
+    fn sample_report() -> EvalReport {
+        let mut per_type = BTreeMap::new();
+        for kind in QuestionType::ALL {
+            per_type.insert(
+                kind,
+                TypeScore {
+                    questions: 10,
+                    keyword_at1: 5,
+                    keyword_at5: 9,
+                    hybrid_at1: 5,
+                    hybrid_at5: 9,
+                },
+            );
+        }
+
+        EvalReport {
+            fixture_version: 1,
+            questions_version: 1,
+            records: 10,
+            questions: QuestionSet {
+                version: 1,
+                questions: Vec::new(),
+            },
+            model: "test".to_string(),
+            per_type,
+            all: TypeScore {
+                questions: 10,
+                keyword_at1: 5,
+                keyword_at5: 9,
+                hybrid_at1: 5,
+                hybrid_at5: 9,
+            },
+            exact_alias_pass: true,
+            overall_pass: true,
+            paraphrased_pass: true,
+            no_worse_pass: true,
+            misses: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn render_shows_both_modes_per_type() {
+        let report = run(Arc::new(TestHash::new(&[]))).unwrap();
+        let text = render(&report);
+
+        assert!(text.starts_with("ck eval: fixture v1"), "{text}");
+        for kind in QuestionType::ALL {
+            assert!(text.contains(kind.as_str()), "{text}");
+        }
+        assert!(text.contains("all"), "{text}");
+        assert_eq!(text.matches("gate: ").count(), 4, "{text}");
+        assert!(text.contains("hybrid@1"), "{text}");
+        assert!(text.contains("keyword@5"), "{text}");
+        assert!(text.contains("result: "), "{text}");
+    }
+
+    #[test]
+    fn keyword_mode_passes_exact_ids_and_aliases() {
+        let (store, fixture, questions) = fixture_store();
+        for question in questions
+            .questions
+            .iter()
+            .filter(|question| matches!(question.kind, QuestionType::ExactId | QuestionType::Alias))
+        {
+            let params = SearchParams {
+                query: question.text.clone(),
+                repo: question.repo.clone(),
+                all_repos: false,
+                history: false,
+                limit: 5,
+            };
+            let hits = store.search(&params).unwrap();
+
+            assert_eq!(hits[0].id, question.expect, "{:?}", question.text);
+            assert!(
+                matches!(
+                    hits[0].match_kind,
+                    crate::api::MatchKind::Id | crate::api::MatchKind::Alias
+                ),
+                "{:?}",
+                question.text
+            );
+        }
+        assert_eq!(fixture.now, "2026-12-08T00:00:00Z".parse().unwrap());
+    }
+
+    struct FailingEmbedder {
+        inner: TestHash,
+        fail_on: String,
+    }
+
+    impl Embedder for FailingEmbedder {
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+
+        fn dims(&self) -> usize {
+            self.inner.dims()
+        }
+
+        fn embed(&self, text: &str) -> Option<crate::embedding::Embedding> {
+            if text == self.fail_on {
+                panic!("query exploded");
+            }
+
+            self.inner.embed(text)
+        }
+    }
+
+    #[test]
+    fn engine_failure_during_eval_is_an_error() {
+        let fail_on = questions().unwrap().questions[0].text.clone();
+        let embedder = FailingEmbedder {
+            inner: TestHash::new(&[]),
+            fail_on,
+        };
+
+        let error = run(Arc::new(embedder)).unwrap_err();
+
+        assert!(error.contains("not ready during eval"), "{error}");
+        assert!(!error.is_empty());
+    }
+}

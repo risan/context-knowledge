@@ -1,0 +1,1385 @@
+version = 1
+now = "2026-12-08T00:00:00Z"
+
+[[records]]
+id = "r000000000"
+kind = "fact"
+title = "Widgets deploys run on Mondays"
+body = "Production deploys of the widgets service run on Mondays, not Fridays, because the Friday window collided with the billing batch."
+aliases = ["deploy day"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000112" }]
+
+[[records]]
+id = "r000000001"
+kind = "fact"
+title = "ck server listens on port 7878"
+body = "The ck knowledge server binds to port 7878 on the Tailscale address."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000002"
+kind = "fact"
+title = "Billing API consumes the invoices queue"
+body = "The billing-api service reads messages from the invoices SQS queue and writes receipts to Postgres."
+aliases = ["billing-api"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "consumes", to = "r000000069" }]
+
+[[records]]
+id = "r000000003"
+kind = "fact"
+title = "AWS account alias for production is jb-prod"
+body = "Use the AWS profile jb-prod (account 123456789012) for production; staging is jb-staging."
+aliases = ["jb-prod"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000004"
+kind = "fact"
+title = "Two Cloudflare profiles: personal and work"
+body = "Wrangler uses CLOUDFLARE_PROFILE=work for company zones and personal for the blog; never mix them."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000005"
+kind = "fact"
+title = "Holiday change freeze"
+body = "No production changes between 2026-12-20 and 2027-01-05 except security fixes approved by the lead."
+aliases = ["deploy freeze"]
+scope = "global"
+status = "confirmed"
+valid_from = "2026-12-20"
+valid_until = "2027-01-05"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000111" }]
+
+[[records]]
+id = "r000000006"
+kind = "fact"
+title = "Prefer server-rendered pages over SPA"
+body = "The owner prefers server-rendered HTML with minimal JavaScript; avoid adding a frontend build step."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000007"
+kind = "fact"
+title = "Query the orders table through the read replica"
+body = "Run ad-hoc reporting queries against the read replica orders-ro.internal, never the primary, to avoid locking."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000008"
+kind = "fact"
+title = "Rust edition 2024 and stable 1.100"
+body = "All Rust crates use edition 2024 on the stable 1.100 toolchain; nightly features are not allowed."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000009"
+kind = "fact"
+title = "Tests must cap workers at 2"
+body = "Test runners must use at most two workers because the WSL machine has 24 GB shared with about forty containers."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000010"
+kind = "fact"
+title = "Start the sqlserver container after reboot"
+body = "After a reboot only the monitoring stack runs; start the sqlserver container manually before running the PHP tests."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000011"
+kind = "fact"
+title = "Warranty app sends mail through Postmark"
+body = "Transactional email in the warranty app goes through Postmark; the SMTP fallback is disabled."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000012"
+kind = "fact"
+title = "Feature flags live in LaunchDarkly"
+body = "Runtime feature toggles for the storefront are managed in LaunchDarkly, not in environment variables."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000013"
+kind = "fact"
+title = "Use squash merges for pull requests"
+body = "Pull requests are merged with squash and the branch is deleted afterwards."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000014"
+kind = "fact"
+title = "Sentry project per environment"
+body = "Each environment has its own Sentry project; the DSN comes from the SENTRY_DSN env variable."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000015"
+kind = "fact"
+title = "Kafka retention is 7 days"
+body = "Topics on the event bus keep messages for seven days; replay older events from the S3 archive."
+aliases = ["retention"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000113" }]
+
+[[records]]
+id = "r000000016"
+kind = "fact"
+title = "Owner password uses Argon2id"
+body = "Owner passwords are stored as Argon2id hashes with default parameters."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000017"
+kind = "fact"
+title = "Redis session TTL is 2 hours"
+body = "User sessions in Redis expire after two hours of inactivity."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000114" }]
+
+[[records]]
+id = "r000000018"
+kind = "fact"
+title = "Storefront consumes public API v2"
+body = "The storefront frontend calls the public API v2 endpoints; v1 is deprecated."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000019"
+kind = "fact"
+title = "Nightly backups at 02:00 UTC"
+body = "Database backups are taken every night at 02:00 UTC and kept for 30 days in the cold bucket."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000116" }]
+
+[[records]]
+id = "r000000020"
+kind = "fact"
+title = "Server staging dimatikan setiap akhir pekan"
+body = "Server staging dimatikan setiap hari Sabtu dan Minggu untuk menghemat biaya, lalu dinyalakan lagi Senin pagi."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000115" }]
+
+[[records]]
+id = "r000000021"
+kind = "fact"
+title = "Cron jobs are defined in UTC"
+body = "All scheduled cron jobs are defined in UTC, not local time."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000022"
+kind = "fact"
+title = "Code review needs one approval"
+body = "A pull request needs one approving review before merge; the author cannot approve their own change."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000023"
+kind = "fact"
+title = "Desktop GPU is an RTX 5070 Ti"
+body = "The desktop machine has an RTX 5070 Ti used for local model experiments."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000024"
+kind = "fact"
+title = "Invoice numbers restart every year"
+body = "Invoice numbers restart at 1 every January and are prefixed with the year."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000122" }]
+
+[[records]]
+id = "r000000025"
+kind = "fact"
+title = "Logs ship to Loki"
+body = "Application logs are shipped by Promtail to Loki and kept for 14 days."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000026"
+kind = "fact"
+title = "Node version is 22 LTS"
+body = "Frontend builds use Node 22 LTS via nvm; the CI image pins the same version."
+aliases = ["node runtime"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000118" }]
+
+[[records]]
+id = "r000000027"
+kind = "fact"
+title = "PHP 8.4 on production"
+body = "The Laravel apps run PHP 8.4 in production with opcache enabled."
+aliases = ["php version"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000119" }]
+
+[[records]]
+id = "r000000028"
+kind = "fact"
+title = "Terraform state in S3"
+body = "Terraform state is stored in the S3 bucket tf-state with DynamoDB locking."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000120" }]
+
+[[records]]
+id = "r000000029"
+kind = "fact"
+title = "Image uploads go to R2"
+body = "User image uploads are stored in Cloudflare R2 and served through the CDN."
+aliases = ["image bucket"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000030"
+kind = "fact"
+title = "Monorepo uses pnpm workspaces"
+body = "The web monorepo uses pnpm workspaces; do not commit package-lock.json files."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000031"
+kind = "fact"
+title = "Rate limit is 60 requests per minute"
+body = "The public API allows 60 requests per minute per token; bursts return 429."
+aliases = ["throttle limit"]
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000117" }]
+
+[[records]]
+id = "r000000032"
+kind = "fact"
+title = "Migrations run before deploy"
+body = "Database migrations run in a separate step before the new containers start."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000033"
+kind = "fact"
+title = "Search uses SQLite FTS5"
+body = "Keyword search in ck uses SQLite FTS5 with the porter tokenizer."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000034"
+kind = "fact"
+title = "Payments go through Stripe"
+body = "Card payments are processed by Stripe; webhooks land on /hooks/stripe."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000123" }]
+
+[[records]]
+id = "r000000035"
+kind = "fact"
+title = "Homelab runs Proxmox"
+body = "The homelab host runs Proxmox with three VMs: media, ck and monitoring."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000036"
+kind = "fact"
+title = "Tailscale for remote access"
+body = "Remote machines reach internal services only through Tailscale; no ports are open to the internet."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000037"
+kind = "fact"
+title = "Vendor support contract renews in March"
+body = "The Acme support contract renews every March and needs the finance approval two weeks earlier."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000121" }]
+
+[[records]]
+id = "r000000038"
+kind = "fact"
+title = "Use conventional commit messages"
+body = "Commit messages follow the conventional commits format with a scope."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000039"
+kind = "fact"
+title = "Staging database refreshed weekly"
+body = "The staging database is refreshed from an anonymized production dump every Sunday night."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000040"
+kind = "fact"
+title = "Widgets release checklist"
+body = "Before a widgets release: run the smoke tests, check the feature flag defaults, and announce the window in the team channel."
+aliases = ["widgets release"]
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "depends_on", to = "r000000032" }]
+
+[[records]]
+id = "r000000041"
+kind = "fact"
+title = "Widgets feature flag rollout"
+body = "Roll a widgets flag out to 5 percent of users, watch the error rate for an hour, then raise it to 50 percent."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "depends_on", to = "r000000012" }]
+
+[[records]]
+id = "r000000042"
+kind = "fact"
+title = "Widgets staging URL"
+body = "The widgets staging environment answers on https://staging.widgets.acme.example behind the Tailscale address."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000043"
+kind = "fact"
+title = "Widgets API auth token"
+body = "The widgets API accepts a bearer token from the device config; rotate it every ninety days."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000044"
+kind = "fact"
+title = "Widgets deploy pipeline runner"
+body = "Widgets deploys run on the shared build runner and finish in about six minutes."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000045"
+kind = "fact"
+title = "Widgets bundle size budget"
+body = "The widgets frontend bundle must stay under 180 kilobytes compressed."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000046"
+kind = "fact"
+title = "Widgets error budget"
+body = "Widgets allows a 0.5 percent error rate over a rolling thirty days."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000047"
+kind = "fact"
+title = "Widgets test database seeds"
+body = "Widgets integration tests load a fixture with three tenants and twenty widget rows."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000048"
+kind = "fact"
+title = "Widgets rollback procedure"
+body = "To roll back a widgets deploy, redeploy the previous image and run the down migration only when the release notes say so."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000049"
+kind = "fact"
+title = "Widgets observability dashboards"
+body = "Widgets dashboards live in Grafana with panels for latency, error rate and queue depth."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000050"
+kind = "fact"
+title = "Widgets secrets rotation"
+body = "Widgets service secrets are stored in AWS Secrets Manager and rotated every ninety days."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000051"
+kind = "fact"
+title = "Widgets dependency upgrades"
+body = "Widgets upgrades its JavaScript dependencies every second Tuesday and runs the full test suite."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000052"
+kind = "fact"
+title = "Widgets on-call rotation"
+body = "Widgets on-call rotates weekly on Monday morning between the two backend engineers."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000053"
+kind = "fact"
+title = "Widgets accessibility audit"
+body = "Accessibility audits for widgets target WCAG AA and run before every major release."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000054"
+kind = "fact"
+title = "Billing invoice numbering"
+body = "Billing invoices restart at 1 every year and are prefixed with the year."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000055"
+kind = "fact"
+title = "Billing tax rates"
+body = "Billing stores one tax rate per country and applies it when an invoice is finalized."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000056"
+kind = "fact"
+title = "Billing dunning emails"
+body = "Billing sends dunning emails on days three, seven and fourteen after a failed charge."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000057"
+kind = "fact"
+title = "Billing payment retries"
+body = "Billing retries a failed card charge three times with exponential backoff."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000058"
+kind = "fact"
+title = "Billing refund policy"
+body = "Billing refunds card charges within thirty days; later refunds need a manager approval."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000059"
+kind = "fact"
+title = "Billing currency rounding"
+body = "Billing rounds invoice totals to two decimals using banker's rounding."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000060"
+kind = "fact"
+title = "Billing reconciliation report"
+body = "Billing produces a nightly reconciliation report that compares Stripe payouts with its ledger."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000061"
+kind = "fact"
+title = "Billing webhook signatures"
+body = "Billing verifies every Stripe webhook with the signing secret before trusting it."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000062"
+kind = "fact"
+title = "Billing customer portal"
+body = "Billing's customer portal lets a customer update the card and download invoices."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000063"
+kind = "fact"
+title = "Billing invoice PDF layout"
+body = "Billing renders invoice PDFs with the company logo, the tax summary and a payment link."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000064"
+kind = "fact"
+title = "Billing credit notes"
+body = "Billing issues a credit note when a refund is partial or when an invoice had the wrong currency."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000065"
+kind = "fact"
+title = "Billing subscription proration"
+body = "Billing prorates a subscription change by the remaining days in the billing period."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000066"
+kind = "fact"
+title = "Billing revenue recognition"
+body = "Billing recognizes subscription revenue monthly over the service period."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000067"
+kind = "fact"
+title = "Billing sandbox keys"
+body = "Billing tests use Stripe sandbox keys and never the live secret key."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000068"
+kind = "fact"
+title = "Billing fraud checks"
+body = "Billing runs Stripe Radar fraud checks on every card charge above fifty dollars."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000069"
+kind = "fact"
+title = "Invoices queue"
+body = "The invoices queue is an SQS queue that feeds the billing-api service."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000070"
+kind = "fact"
+title = "Checkout service"
+body = "The checkout service creates an order and sends an invoice request to the billing API."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "consumes", to = "r000000002" }]
+
+[[records]]
+id = "r000000071"
+kind = "fact"
+title = "Billing reporting replica"
+body = "Billing reporting queries read from the billing replica, never the primary ledger."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000072"
+kind = "fact"
+title = "Incident severity levels"
+body = "Severity one is customer impact across regions, severity two is a single region, severity three is internal only."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000073"
+kind = "fact"
+title = "Pager escalation"
+body = "A page that is not acknowledged in ten minutes escalates to the secondary on-call engineer."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000074"
+kind = "fact"
+title = "Database migration window"
+body = "Database migrations run in the Tuesday maintenance window between 03:00 and 04:00 UTC."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000075"
+kind = "fact"
+title = "Postgres connection pool"
+body = "Every API process uses a Postgres pool of twenty connections with a five second acquire timeout."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000076"
+kind = "fact"
+title = "Redis runs in cluster mode"
+body = "The production Redis runs in cluster mode with three shards and one replica per shard."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000077"
+kind = "fact"
+title = "CDN cache invalidation"
+body = "After a static asset change purge the CDN cache for the affected paths; a full purge takes about a minute."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000078"
+kind = "fact"
+title = "DNS is managed in Cloudflare"
+body = "All public DNS records are managed in Cloudflare with proxied apex records."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000079"
+kind = "fact"
+title = "SSL certificates renew automatically"
+body = "TLS certificates renew automatically through the load balancer and expire only if validation fails."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000080"
+kind = "fact"
+title = "Log archive in S3"
+body = "Logs older than fourteen days move from Loki to the S3 log archive bucket."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000081"
+kind = "fact"
+title = "Metrics are scraped by Prometheus"
+body = "Prometheus scrapes the API and worker metrics every fifteen seconds."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000082"
+kind = "fact"
+title = "Tracing uses OpenTelemetry"
+body = "Services export OpenTelemetry traces to the collector with a ten percent sample rate."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000083"
+kind = "fact"
+title = "Security headers"
+body = "The edge adds Content-Security-Policy, HSTS and X-Content-Type-Options to every response."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000084"
+kind = "fact"
+title = "Password rotation every ninety days"
+body = "Human passwords rotate every ninety days and cannot repeat the previous five."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000085"
+kind = "fact"
+title = "SSH keys are Ed25519"
+body = "New SSH keys use Ed25519; RSA keys are removed from the servers."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000086"
+kind = "fact"
+title = "Laptop backup"
+body = "The laptop backs up the home directory nightly to the NAS with restic."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000087"
+kind = "fact"
+title = "VPN uses WireGuard"
+body = "The home network uses WireGuard for remote access instead of an open port."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000088"
+kind = "fact"
+title = "Password manager is 1Password"
+body = "Shared team credentials live in 1Password vaults, not in chat or spreadsheets."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000089"
+kind = "fact"
+title = "Phishing training every quarter"
+body = "Every employee finishes phishing awareness training once a quarter."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000090"
+kind = "fact"
+title = "Office wifi network"
+body = "The office wifi uses WPA3 on the staff SSID and a separate guest network."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000091"
+kind = "fact"
+title = "Meeting notes archive"
+body = "Meeting notes are written in the team wiki within one day and linked from the calendar event."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000092"
+kind = "fact"
+title = "Roadmap review cadence"
+body = "The roadmap is reviewed on the first Thursday of every month."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000093"
+kind = "fact"
+title = "Hiring loop"
+body = "The hiring loop is a screening call, a pair programming session and a system design interview."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000094"
+kind = "fact"
+title = "Expense policy"
+body = "Expenses above one hundred dollars need a receipt and manager approval."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000095"
+kind = "fact"
+title = "Travel policy"
+body = "Book travel at least two weeks ahead and use the company travel portal."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000096"
+kind = "fact"
+title = "Support hours"
+body = "Customer support answers tickets from 08:00 to 18:00 UTC on weekdays."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000097"
+kind = "fact"
+title = "Status page"
+body = "The public status page is updated within ten minutes of a severity one incident."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000098"
+kind = "fact"
+title = "Changelog policy"
+body = "Every user-visible change gets a changelog entry in the release notes."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000099"
+kind = "fact"
+title = "Release notes automation"
+body = "The release workflow generates notes from conventional commits and posts them to the changelog."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000100"
+kind = "fact"
+title = "API versioning"
+body = "A breaking API change gets a new major version path and the old version stays for six months."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000101"
+kind = "fact"
+title = "Deprecation policy"
+body = "A deprecation is announced twice and removed no earlier than ninety days later."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000102"
+kind = "fact"
+title = "Data retention"
+body = "Customer data is deleted thirty days after account closure."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000103"
+kind = "fact"
+title = "PII handling"
+body = "Personal data is encrypted at rest and never copied into test fixtures."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000104"
+kind = "fact"
+title = "Audit logs"
+body = "Admin actions are written to an append-only audit log kept for one year."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000105"
+kind = "fact"
+title = "Vendor onboarding"
+body = "A new vendor needs a security questionnaire and a signed data processing agreement."
+scope = "global"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000106"
+kind = "fact"
+title = "Widgets deploy moved to Fridays"
+body = "Production deploys of the widgets service ran on Fridays."
+scope = "global"
+status = "archived"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000107"
+kind = "fact"
+title = "Kafka retention is 30 days"
+body = "Topics on the event bus kept messages for thirty days."
+scope = "global"
+status = "archived"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000108"
+kind = "fact"
+title = "Redis session TTL is 24 hours"
+body = "User sessions in Redis expired after twenty-four hours."
+scope = "global"
+status = "archived"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000109"
+kind = "fact"
+title = "Billing invoices queue moved to RabbitMQ"
+body = "The billing-api service read invoices from a RabbitMQ queue."
+scope = "global"
+status = "archived"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000110"
+kind = "fact"
+title = "Payments go through PayPal"
+body = "Card payments were processed by PayPal before the migration."
+scope = "global"
+status = "archived"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000111"
+kind = "fact"
+title = "November deployment freeze"
+body = "Production changes were frozen from November 2026 until the migration finished."
+scope = "global"
+status = "outdated"
+valid_from = "2026-11-01"
+valid_until = "2026-11-30"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000112"
+kind = "fact"
+title = "Widgets deploy moved to Fridays"
+body = "Production deploys of the widgets service moved to Fridays."
+scope = "global"
+status = "outdated"
+valid_until = "2026-11-30"
+created_at = "2026-03-01T09:00:00Z"
+links = [{ type = "supersedes", to = "r000000106" }]
+
+[[records]]
+id = "r000000113"
+kind = "fact"
+title = "Kafka retention is 3 days"
+body = "Topics on the event bus kept messages for three days."
+scope = "global"
+status = "outdated"
+valid_until = "2026-10-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000114"
+kind = "fact"
+title = "Redis session TTL is 30 minutes"
+body = "User sessions in Redis expired after thirty minutes."
+scope = "global"
+status = "outdated"
+valid_until = "2026-09-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000115"
+kind = "fact"
+title = "Staging is off on Saturdays only"
+body = "Server staging was disabled on Saturdays only."
+scope = "global"
+status = "outdated"
+valid_until = "2026-08-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000116"
+kind = "fact"
+title = "Nightly backups at 01:00 UTC"
+body = "Database backups were taken at 01:00 UTC."
+scope = "global"
+status = "outdated"
+valid_until = "2026-07-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000117"
+kind = "fact"
+title = "Rate limit is 30 requests per minute"
+body = "The public API allowed thirty requests per minute."
+scope = "global"
+status = "outdated"
+valid_until = "2026-06-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000118"
+kind = "fact"
+title = "Node version is 18 LTS"
+body = "Frontend builds used Node 18 LTS."
+scope = "global"
+status = "outdated"
+valid_until = "2026-05-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000119"
+kind = "fact"
+title = "PHP 7.4 on production"
+body = "The Laravel apps ran PHP 7.4 in production."
+scope = "global"
+status = "outdated"
+valid_until = "2026-04-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000120"
+kind = "fact"
+title = "Terraform state on local disk"
+body = "Terraform state lived on the operations laptop."
+scope = "global"
+status = "outdated"
+valid_until = "2026-03-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000121"
+kind = "fact"
+title = "Vendor contract renews in June"
+body = "The Acme support contract renewed every June."
+scope = "global"
+status = "outdated"
+valid_until = "2026-02-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000122"
+kind = "fact"
+title = "Invoice numbers restart monthly"
+body = "Invoice numbers restarted at 1 every month."
+scope = "global"
+status = "outdated"
+valid_until = "2026-01-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000123"
+kind = "fact"
+title = "Payments go through PayPal"
+body = "Card payments went through PayPal."
+scope = "global"
+status = "outdated"
+valid_until = "2026-05-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000124"
+kind = "fact"
+title = "Freeze until early December"
+body = "Production changes were frozen until 2026-12-01 for the migration."
+scope = "global"
+status = "outdated"
+valid_from = "2026-11-01"
+valid_until = "2026-12-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000125"
+kind = "fact"
+title = "December support rota"
+body = "The December support rota runs from 2026-12-01 to 2027-01-01."
+scope = "global"
+status = "confirmed"
+valid_from = "2026-12-01"
+valid_until = "2027-01-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000126"
+kind = "fact"
+title = "Last year's December support rota"
+body = "The December support rota ran from 2025-12-01 to 2026-01-01."
+scope = "global"
+status = "outdated"
+valid_from = "2025-12-01"
+valid_until = "2026-01-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000127"
+kind = "fact"
+title = "Annual audit in January"
+body = "The annual security audit starts on 2027-01-10."
+scope = "global"
+status = "confirmed"
+valid_from = "2027-01-10"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000128"
+kind = "fact"
+title = "Last year's annual audit"
+body = "The annual security audit ran in 2026-01-10."
+scope = "global"
+status = "outdated"
+valid_from = "2026-01-10"
+valid_until = "2026-02-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000129"
+kind = "fact"
+title = "Conference travel window"
+body = "Conference travel is allowed from 2026-12-05 to 2026-12-15."
+scope = "global"
+status = "confirmed"
+valid_from = "2026-12-05"
+valid_until = "2026-12-15"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000130"
+kind = "fact"
+title = "Last year's conference travel window"
+body = "Conference travel was allowed in 2025-12-05 to 2025-12-15."
+scope = "global"
+status = "outdated"
+valid_from = "2025-12-05"
+valid_until = "2025-12-15"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000131"
+kind = "fact"
+title = "December blackout"
+body = "The production blackout lasts until 2026-12-25."
+scope = "global"
+status = "confirmed"
+valid_from = "2026-12-01"
+valid_until = "2026-12-25"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000132"
+kind = "fact"
+title = "Last year's blackout"
+body = "The production blackout lasted until 2025-12-25."
+scope = "global"
+status = "outdated"
+valid_from = "2025-12-01"
+valid_until = "2025-12-25"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000133"
+kind = "fact"
+title = "January maintenance"
+body = "January maintenance starts on 2027-01-02."
+scope = "global"
+status = "confirmed"
+valid_from = "2027-01-02"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000134"
+kind = "fact"
+title = "Last year's January maintenance"
+body = "January maintenance ran on 2026-01-02."
+scope = "global"
+status = "outdated"
+valid_from = "2026-01-02"
+valid_until = "2026-01-03"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000135"
+kind = "fact"
+title = "March release window"
+body = "The March release window starts on 2027-03-01."
+scope = "global"
+status = "confirmed"
+valid_from = "2027-03-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000136"
+kind = "fact"
+title = "Last year's March release window"
+body = "The March release window ran in 2026-03-01."
+scope = "global"
+status = "outdated"
+valid_from = "2026-03-01"
+valid_until = "2026-03-02"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000137"
+kind = "fact"
+title = "February blackout"
+body = "The February blackout ran until 2026-11-01."
+scope = "global"
+status = "outdated"
+valid_from = "2026-10-01"
+valid_until = "2026-11-01"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000138"
+kind = "fact"
+title = "Billing deploy freeze calendar"
+body = "Billing production changes are frozen during the same holiday window; billing deploys run on Mondays too."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000139"
+kind = "fact"
+title = "Widgets invoice numbering notes"
+body = "Widgets invoices restart at 1 every January with a year prefix, unlike billing."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000140"
+kind = "fact"
+title = "Billing event broker retention"
+body = "Billing topics on the event bus keep messages for seven days, like kafka retention."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000141"
+kind = "fact"
+title = "Widgets API rate limit"
+body = "Widgets allows 60 requests per minute per token; bursts return 429 for widgets clients."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000142"
+kind = "fact"
+title = "Billing backup schedule"
+body = "Billing database backups run at 02:00 UTC every night with a thirty day retention."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000143"
+kind = "fact"
+title = "Widgets session expiry"
+body = "Widgets user sessions in Redis expire after two hours of inactivity."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000144"
+kind = "fact"
+title = "Billing frontend node version"
+body = "Billing frontend builds use Node 22 LTS via nvm in the billing CI image."
+scope = "github.com/acme/billing"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"
+
+[[records]]
+id = "r000000145"
+kind = "fact"
+title = "Widgets vendor contract"
+body = "The widgets vendor support contract renews every March and needs finance approval."
+scope = "github.com/acme/widgets"
+status = "confirmed"
+created_at = "2026-03-01T09:00:00Z"

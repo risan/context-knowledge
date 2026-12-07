@@ -144,6 +144,10 @@ pub enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
+    Eval {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -353,6 +357,7 @@ pub fn run() -> ExitCode {
         Command::Model { command } => match command {
             ModelCommand::Install { from, config } => eval_commands::model_install(from, config),
         },
+        Command::Eval { config } => eval_commands::eval(config),
     };
 
     match result {
