@@ -11,6 +11,7 @@ Tests: `cargo test -j 2 -- --test-threads=2` → pending
 - S2 — d64fabf — Session routes, client methods and status collection section
 - S3 — 02bfb22 — Privacy filter (private blocks, private keys, secret redaction, lossless split)
 - S4 — e696a84 — Local paths, collect config and local SQLite state
-- S5 — pending — JSONL reader and the Claude Code, Codex and OMP readers
+- S5 — d31fd8c — JSONL reader and the Claude Code, Codex and OMP readers
+- S6 — pending — OpenCode reader (read-only, WAL-safe, part ordering)
 
 ## Deviations

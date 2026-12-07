@@ -2,6 +2,7 @@ pub mod claude;
 pub mod codex;
 pub mod jsonl;
 pub mod omp;
+pub mod opencode;
 pub mod privacy;
 pub mod state;
 
