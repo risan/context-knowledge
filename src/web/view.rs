@@ -810,7 +810,7 @@ pub fn consolidation_list(schedules: &[ScheduleStatus], runs: &[RunSummary]) -> 
 
 pub fn consolidation_report(
     report: &RunReportView,
-    changed: &std::collections::BTreeMap<i64, bool>,
+    blocked: &std::collections::BTreeMap<i64, String>,
     csrf: &str,
 ) -> Markup {
     html! {
@@ -864,8 +864,8 @@ pub fn consolidation_report(
                             td {
                                 @if let Some(reverted) = &change.reverted {
                                     "reverted at " (reverted.at) " by " (reverted.by)
-                                } @else if changed.get(&change.seq).copied().unwrap_or(false) {
-                                    "changed since the run"
+                                } @else if let Some(reason) = blocked.get(&change.seq) {
+                                    (reason)
                                 } @else {
                                     form method="post"
                                         action=(format!("/consolidation/{}/changes/{}/revert", report.summary.run, change.seq)) {

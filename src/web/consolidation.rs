@@ -1,14 +1,13 @@
-use std::collections::BTreeMap;
-
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
+use serde::Deserialize;
 
 use crate::model;
 use crate::server::{AppState, run_store};
 use crate::store::consolidation::RevertOutcome;
 use crate::web::auth::WebSession;
-use crate::web::{WEB_DEVICE, WebError, html_response, view};
+use crate::web::{Notice, WEB_DEVICE, WebError, html_response, view};
 
 pub async fn runs(
     State(state): State<AppState>,
@@ -35,28 +34,31 @@ pub async fn runs(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RunQuery {
+    notice: Option<String>,
+}
+
 pub async fn run(
     State(state): State<AppState>,
     Extension(session): Extension<WebSession>,
     Path(run): Path<i64>,
+    Query(query): Query<RunQuery>,
 ) -> Result<Response, WebError> {
     let result = run_store(&state, move |store| {
         let Some(report) = store.consolidation_report(run)? else {
             return Ok(None);
         };
-        let mut changed = BTreeMap::new();
-        for change in &report.changes {
-            let head = store.get_record(&change.record)?;
-            let is_changed = change.reverted.is_none()
-                && head.is_some_and(|head| head.version != change.to_version);
-            changed.insert(change.seq, is_changed);
-        }
+        // The store's own revert guards decide which forms the page offers, so
+        // a change revertible after its later check was reverted keeps its form.
+        let blocked = store.consolidation_revert_blocks(run)?;
 
-        Ok(Some((report, changed)))
+        Ok(Some((report, blocked)))
     })
     .await
     .map_err(WebError::from)?;
-    let Some((report, changed)) = result else {
+    let Some((report, blocked)) = result else {
         return Err(WebError::new(
             StatusCode::NOT_FOUND,
             format!("no consolidation run {run}"),
@@ -68,8 +70,8 @@ pub async fn run(
         view::layout(
             "Consolidation run",
             Some(&session),
-            None,
-            view::consolidation_report(&report, &changed, &session.csrf),
+            query.notice.as_deref().and_then(Notice::parse),
+            view::consolidation_report(&report, &blocked, &session.csrf),
         ),
     ))
 }

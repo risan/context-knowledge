@@ -2624,6 +2624,38 @@ fn change_rows_of(conn: &Connection, run: i64) -> Result<Vec<ChangeRow>, StoreEr
 }
 
 impl Store {
+    /// Why each unreverted change of a run cannot be reverted alone now, by
+    /// the same guards `revert_consolidation` applies; a change missing from
+    /// the map can be reverted.
+    pub fn consolidation_revert_blocks(
+        &self,
+        run: i64,
+    ) -> Result<BTreeMap<i64, String>, StoreError> {
+        let rows = change_rows_of(&self.conn, run)?;
+        let mut blocks = BTreeMap::new();
+        for row in rows.iter().filter(|row| row.reverted_at.is_none()) {
+            if let Some(later) = rows.iter().find(|other| {
+                other.record == row.record && other.seq > row.seq && other.reverted_at.is_none()
+            }) {
+                blocks.insert(row.seq, format!("revert change {} first", later.seq));
+                continue;
+            }
+            match load_record(&self.conn, &row.record, None)? {
+                None => {
+                    blocks.insert(row.seq, "record no longer exists".to_string());
+                }
+                Some(head) if state_fingerprint(&head.state) != row.to_fingerprint => {
+                    blocks.insert(row.seq, "changed since the run".to_string());
+                }
+                Some(_) => {}
+            }
+        }
+
+        Ok(blocks)
+    }
+}
+
+impl Store {
     pub fn revert_consolidation(
         &mut self,
         run: i64,

@@ -1595,6 +1595,8 @@ fn web_revert_restores_a_change_and_the_run() {
     let head = server.store().get_record(&first).unwrap().unwrap();
     assert_eq!(head.state, first_before);
     assert_eq!(head.change.device.as_deref(), Some("@web"));
+    let page = html_page(&web, &format!("/consolidation/{run}?notice=reverted"));
+    assert!(page.contains("Reverted as a new version."), "{page}");
 
     let response = web.post(&format!("/consolidation/{run}/revert"), &[("csrf", &csrf)]);
     assert_eq!(response.status, 303, "{}", response.body);

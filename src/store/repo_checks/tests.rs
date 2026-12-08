@@ -674,12 +674,21 @@ fn check_change_reverts_with_its_run() {
         .revert_consolidation(run, Some(first), "laptop", now)
         .unwrap_err();
     assert!(matches!(error, StoreError::Invalid(_)), "{error:?}");
+    let blocks = store.consolidation_revert_blocks(run).unwrap();
+    assert_eq!(
+        blocks.get(&first).map(String::as_str),
+        Some(format!("revert change {second} first").as_str())
+    );
+    assert!(!blocks.contains_key(&second));
     let outcome = store
         .revert_consolidation(run, Some(second), "laptop", now)
         .unwrap();
     assert_eq!(outcome.reverted.len(), 1);
     let head = store.get_record(&record.id).unwrap().unwrap();
     assert_eq!(head.state, after_first.state);
+    // The head is a new version with the first change's state, so the page
+    // offers that change's revert again.
+    assert!(store.consolidation_revert_blocks(run).unwrap().is_empty());
     store
         .revert_consolidation(run, Some(first), "laptop", now)
         .unwrap();
