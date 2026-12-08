@@ -17,3 +17,8 @@ Verify: 2 rounds, Claude Sonnet (qa-verifier lens) + Codex sol — "The fixes pa
 
 ## Open
 - none
+
+## Final diff review (orchestrator, Codex sol high)
+`codex/final-diff-review.md`: two Minor, no Blocker/Major.
+- Accepted: whitespace before `/*` (`github.com/acme /*`) was trimmed and accepted. `owner_prefix` now rejects any whitespace in the entry; cases added to `owner_prefix_table` and `collect_config_rejects_bad_entries`.
+- Pushed back: a terminal that reflows an already-drawn progress line when narrowed mid-run can leave a wrapped row behind. Erasing reflowed rows needs cursor-up sequences whose behavior differs across terminals; the line is cut to the width at each render, the brief's edge case only asks that clearing not assume a width, and the cost is one cosmetic leftover row after a live resize. Not fixed.

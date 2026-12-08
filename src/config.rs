@@ -928,6 +928,8 @@ mod local_tests {
                 "https://github.com/acme/*",
             ),
             ("include = [\"localhost/acme/*\"]\n", "localhost/acme/*"),
+            ("include = [\"github.com/acme /*\"]\n", "github.com/acme /*"),
+            ("exclude = [\"github.com/acme /*\"]\n", "github.com/acme /*"),
             ("exclude = [\"github.com/*\"]\n", "github.com/*"),
             ("exclude = [\"github.com/a*/x\"]\n", "github.com/a*/x"),
             ("exclude = [\"github.com/acme/**\"]\n", "github.com/acme/**"),

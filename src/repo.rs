@@ -50,7 +50,7 @@ pub fn canonical_identity(host_path: &str) -> Option<String> {
 /// An owner pattern `host/owner/*` reduced to its normalised `host/owner`
 /// prefix. Unlike an identity, a `.git` suffix is kept on the prefix.
 pub fn owner_prefix(entry: &str) -> Option<String> {
-    if entry.starts_with('~') || entry.starts_with('/') {
+    if entry.starts_with('~') || entry.starts_with('/') || entry.contains(char::is_whitespace) {
         return None;
     }
     let prefix = entry.strip_suffix("/*")?;
@@ -288,6 +288,9 @@ mod tests {
             ("git@github.com/acme/*", None),
             ("github.com:22/acme/*", None),
             ("github.com/a b/*", None),
+            ("github.com/acme /*", None),
+            ("github.com/acme\t/*", None),
+            (" github.com/acme/*", None),
             ("~/code/*", None),
             ("/srv/*", None),
             ("github.com/acme/widgets", None),
