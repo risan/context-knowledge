@@ -412,10 +412,11 @@ fn job_outcome(id: &str, job: &CorrectionJob, csrf: &str) -> Markup {
                 p { "No change." }
             }
         }
-        @if let Some(error) = &job.last_error {
-            p class="error" { (error) }
-        }
+        // A retried job keeps its last error; show it only while the job is failed.
         @if job.state == crate::api::JobState::Failed {
+            @if let Some(error) = &job.last_error {
+                p class="error" { (error) }
+            }
             form method="post" action=(format!("/records/{id}/jobs/{}/retry", job.id)) {
                 input type="hidden" name="csrf" value=(csrf);
                 button type="submit" { "Retry" }

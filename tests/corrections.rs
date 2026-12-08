@@ -490,6 +490,7 @@ fn failed_correction_leaves_the_record_and_offers_retry() {
         "{}",
         page.body
     );
+    assert!(page.body.contains(r#"class="error""#), "{}", page.body);
 
     fake.set_status(None);
     fake.on_with(CORRECT_MARKER, |user| {
@@ -507,6 +508,17 @@ fn failed_correction_leaves_the_record_and_offers_retry() {
     );
     wait_version(&server, &id, 2);
     assert_eq!(api_record(&server, &id, None)["body"], "one\nTWO");
+    let applied = web.get(&format!("/records/{id}"));
+    assert!(
+        applied.body.contains("Applied as version 2"),
+        "{}",
+        applied.body
+    );
+    assert!(
+        !applied.body.contains(r#"class="error""#),
+        "a retried and applied job shows no old error: {}",
+        applied.body
+    );
 }
 
 #[test]
