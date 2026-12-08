@@ -6,10 +6,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::api::CollectRunReport;
 use crate::collect::SessionHeader;
+use crate::collect::touched::{Touched, TouchedRepo};
 use crate::model::{self, Harness};
 use crate::{store, store::StoreError};
 
-pub const STATE_MIGRATIONS: &[&str] = &[STATE_MIGRATION_1];
+pub const STATE_MIGRATIONS: &[&str] = &[STATE_MIGRATION_1, STATE_MIGRATION_2];
 
 const STATE_MIGRATION_1: &str = r#"
 CREATE TABLE setup (id INTEGER PRIMARY KEY CHECK (id = 1), setup_at TEXT NOT NULL) STRICT;
@@ -35,6 +36,30 @@ CREATE TABLE positions (
     PRIMARY KEY (harness, native_id)
 ) STRICT;
 "#;
+
+const STATE_MIGRATION_2: &str = r#"
+CREATE TABLE touched (
+    harness TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    carry_message TEXT,
+    carry_depth INTEGER NOT NULL DEFAULT 0,
+    carry_in_key INTEGER NOT NULL DEFAULT 0,
+    delivered INTEGER NOT NULL,
+    rules_key TEXT NOT NULL,
+    PRIMARY KEY (harness, native_id)
+) STRICT;
+
+CREATE TABLE touched_repos (
+    harness TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    refs INTEGER NOT NULL,
+    first_seen INTEGER NOT NULL,
+    PRIMARY KEY (harness, native_id, identity)
+) STRICT;
+"#;
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Carry {
@@ -188,6 +213,149 @@ impl CollectState {
                 ],
             )
             .map_err(|error| format!("cannot save the collection position: {error}"))?;
+
+        Ok(())
+    }
+
+    pub fn touched(&self, harness: Harness, native_id: &str) -> Option<Touched> {
+        let row: Option<(i64, Option<String>, i64, i64, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT position, carry_message, carry_depth, carry_in_key, delivered, rules_key
+                 FROM touched WHERE harness = ?1 AND native_id = ?2",
+                params![harness.as_str(), native_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (offset, carry_message, depth, in_key, delivered, rules_key) = row?;
+
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT identity, refs, first_seen FROM touched_repos
+                 WHERE harness = ?1 AND native_id = ?2 ORDER BY first_seen",
+            )
+            .ok()?;
+        let repos = statement
+            .query_map(params![harness.as_str(), native_id], |row| {
+                Ok(TouchedRepo {
+                    identity: row.get(0)?,
+                    refs: row.get(1)?,
+                    first_seen: row.get(2)?,
+                })
+            })
+            .ok()?
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+
+        Some(Touched {
+            position: Position {
+                offset,
+                turns: 0,
+                carry: carry_message.map(|message| Carry {
+                    message,
+                    depth: depth.max(0) as u32,
+                    in_key: in_key != 0,
+                }),
+            },
+            delivered: delivered != 0,
+            rules_key,
+            repos,
+        })
+    }
+
+    /// Whether the touched set was delivered under the current rules and the
+    /// counting reached the source end.
+    pub fn touched_current(
+        &self,
+        harness: Harness,
+        native_id: &str,
+        rules_key: &str,
+        source_end: i64,
+    ) -> bool {
+        self.touched(harness, native_id).is_some_and(|touched| {
+            touched.delivered
+                && touched.rules_key == rules_key
+                && touched.position.offset == source_end
+        })
+    }
+
+    pub fn save_touched(
+        &self,
+        harness: Harness,
+        native_id: &str,
+        touched: &Touched,
+    ) -> Result<(), String> {
+        let carry = touched
+            .position
+            .carry
+            .as_ref()
+            .filter(|carry| carry.depth > 0 || carry.in_key);
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|error| format!("cannot save the touched repositories: {error}"))?;
+        transaction
+            .execute(
+                "INSERT INTO touched
+                 (harness, native_id, position, carry_message, carry_depth, carry_in_key,
+                  delivered, rules_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (harness, native_id) DO UPDATE
+                 SET position = excluded.position,
+                     carry_message = excluded.carry_message,
+                     carry_depth = excluded.carry_depth,
+                     carry_in_key = excluded.carry_in_key,
+                     delivered = excluded.delivered,
+                     rules_key = excluded.rules_key",
+                params![
+                    harness.as_str(),
+                    native_id,
+                    touched.position.offset,
+                    carry.map(|carry| carry.message.as_str()),
+                    carry.map_or(0, |carry| carry.depth as i64),
+                    carry.is_some_and(|carry| carry.in_key),
+                    touched.delivered,
+                    touched.rules_key
+                ],
+            )
+            .map_err(|error| format!("cannot save the touched repositories: {error}"))?;
+        transaction
+            .execute(
+                "DELETE FROM touched_repos WHERE harness = ?1 AND native_id = ?2",
+                params![harness.as_str(), native_id],
+            )
+            .map_err(|error| format!("cannot save the touched repositories: {error}"))?;
+        for repo in &touched.repos {
+            transaction
+                .execute(
+                    "INSERT INTO touched_repos
+                     (harness, native_id, identity, refs, first_seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        harness.as_str(),
+                        native_id,
+                        repo.identity,
+                        repo.refs,
+                        repo.first_seen
+                    ],
+                )
+                .map_err(|error| format!("cannot save the touched repositories: {error}"))?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| format!("cannot save the touched repositories: {error}"))?;
 
         Ok(())
     }
@@ -488,5 +656,131 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, STATE_MIGRATIONS.len() as i64);
+    }
+
+    fn touched_state(
+        offset: i64,
+        carry: Option<Carry>,
+        delivered: bool,
+        repos: &[(&str, i64)],
+    ) -> Touched {
+        Touched {
+            position: position(offset, 0, carry),
+            delivered,
+            rules_key: "k".to_string(),
+            repos: repos
+                .iter()
+                .enumerate()
+                .map(|(index, (identity, refs))| TouchedRepo {
+                    identity: identity.to_string(),
+                    refs: *refs,
+                    first_seen: index as i64,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn touched_round_trips() {
+        let state = CollectState::open_in_memory().unwrap();
+        let first = touched_state(
+            120,
+            Some(Carry {
+                message: "m1".to_string(),
+                depth: 1,
+                in_key: false,
+            }),
+            false,
+            &[("a", 2), ("b", 1)],
+        );
+
+        assert_eq!(state.touched(Harness::Claude, "s1"), None);
+        assert!(!state.touched_current(Harness::Claude, "s1", "k", 120));
+
+        state.save_touched(Harness::Claude, "s1", &first).unwrap();
+        assert_eq!(state.touched(Harness::Claude, "s1"), Some(first));
+        assert!(!state.touched_current(Harness::Claude, "s1", "k", 120));
+
+        let second = touched_state(120, None, true, &[("b", 3)]);
+        state.save_touched(Harness::Claude, "s1", &second).unwrap();
+
+        assert_eq!(state.touched(Harness::Claude, "s1"), Some(second));
+        assert!(state.touched_current(Harness::Claude, "s1", "k", 120));
+        assert!(!state.touched_current(Harness::Claude, "s1", "other", 120));
+        assert!(!state.touched_current(Harness::Claude, "s1", "k", 150));
+    }
+
+    #[test]
+    fn version_1_state_file_gains_touched_and_keeps_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("collect.db");
+        let setup = at("2026-12-01T10:00:00Z");
+        let saved = header("s1");
+        let report = crate::api::CollectRunReport {
+            started_at: setup,
+            finished_at: at("2026-12-01T10:01:00Z"),
+            history: true,
+            result: crate::api::RunResult::Ok,
+            harnesses: Vec::new(),
+            skipped: Default::default(),
+            unknown_format_sessions: Vec::new(),
+            errors: Vec::new(),
+            next_run_at: None,
+        };
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(STATE_MIGRATION_1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute(
+                "INSERT INTO setup (id, setup_at) VALUES (1, ?1)",
+                [setup.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO headers (source, header) VALUES (?1, ?2)",
+                params!["/tmp/s1.jsonl", serde_json::to_string(&saved).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO last_run (id, report, delivered, delivery_error) VALUES (1, ?1, 0, NULL)",
+                [serde_json::to_string(&report).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO positions
+                 (harness, native_id, position, turns, carry_message, carry_depth,
+                  carry_in_key, updated_at)
+                 VALUES ('claude', 's1', 120, 3, 'm1', 1, 0, ?1)",
+                [setup.to_string()],
+            )
+            .unwrap();
+        }
+
+        let state = CollectState::open(&path).unwrap();
+
+        assert_eq!(state.setup_at(), Some(setup));
+        assert_eq!(
+            state.cached_header(std::path::Path::new("/tmp/s1.jsonl")),
+            Some(saved)
+        );
+        assert_eq!(state.undelivered_run(), Some((report, None)));
+        assert_eq!(
+            state.position(Harness::Claude, "s1"),
+            Some(position(
+                120,
+                3,
+                Some(Carry {
+                    message: "m1".to_string(),
+                    depth: 1,
+                    in_key: false,
+                })
+            ))
+        );
+        let version: i64 = state
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, STATE_MIGRATIONS.len() as i64);
+        assert_eq!(state.touched(Harness::Claude, "s1"), None);
     }
 }
