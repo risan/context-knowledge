@@ -2751,11 +2751,9 @@ impl Store {
         for row in selected {
             by_record.entry(row.record.clone()).or_default().push(row);
         }
-        let reverted_records: Vec<String> = if change.is_none() {
-            all.iter().map(|row| row.record.clone()).collect()
-        } else {
-            by_record.keys().cloned().collect()
-        };
+        // A per-change revert cancels checks only for a record it actually
+        // restored; a refused revert must leave its checks open.
+        let mut reverted_records: Vec<String> = Vec::new();
 
         for (record, rows) in &by_record {
             let mut rows = rows.clone();
@@ -2864,6 +2862,7 @@ impl Store {
                     .reverted
                     .push((row.seq, record.clone(), new_version));
             }
+            reverted_records.push(record.clone());
         }
 
         // Open checks that this run queued for a reverted record are cancelled,

@@ -2500,6 +2500,101 @@ fn revert_refuses_a_record_changed_since_the_run() {
 }
 
 #[test]
+fn refused_revert_leaves_repo_checks_open() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let record = make_record(
+        &mut store,
+        "Checkable",
+        "The API listens on port 7878.",
+        "github.com/acme/api",
+        Status::Unverified,
+        Vec::new(),
+        at(T0),
+        None,
+    );
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let head = load_record(&store.conn, &record.id, None).unwrap().unwrap();
+    let mut changed = head.state.clone();
+    changed.content.aliases.push("check alias".to_string());
+    let from_fingerprint = crate::correct::state_fingerprint(&head.state);
+    let to_fingerprint = crate::correct::state_fingerprint(&changed);
+    store
+        .write_version(
+            &record.id,
+            head.version,
+            changed.clone(),
+            &Change {
+                action: Action::Consolidate,
+                device: None,
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO consolidation_changes
+             (run_job, seq, record_id, from_version, from_fingerprint, to_version, to_fingerprint,
+              operations, created_at)
+             VALUES (?1, 1, ?2, 1, ?3, 2, ?4, ?5, ?6)",
+            params![
+                run,
+                record.id,
+                from_fingerprint,
+                to_fingerprint,
+                "[{\"op\":\"alias\",\"reason\":\"r\",\"evidence\":[\"e\"]}]",
+                now.to_string()
+            ],
+        )
+        .unwrap();
+    let check = crate::store::repo_checks::enqueue_check(
+        &store.conn,
+        run,
+        &record,
+        &["7878".to_string()],
+        &["config.toml".to_string()],
+        "the port is in the config",
+        now,
+    )
+    .unwrap()
+    .expect("a new check");
+    let head = load_record(&store.conn, &record.id, None).unwrap().unwrap();
+    let mut edited = head.state.clone();
+    edited.content.body = "edited after the run".to_string();
+    store
+        .write_version(
+            &record.id,
+            head.version,
+            edited,
+            &Change {
+                action: Action::Edit,
+                device: Some("laptop".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+
+    let outcome = store
+        .revert_consolidation(run, Some(1), "laptop", now)
+        .unwrap();
+
+    assert!(!outcome.refused.is_empty());
+    let state: String = store
+        .conn
+        .query_row("SELECT state FROM jobs WHERE id = ?1", [check], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        state, "pending",
+        "a refused revert cancelled the open check"
+    );
+}
+
+#[test]
 fn revert_after_a_replace_import_is_refused() {
     let mut store = Store::open_in_memory().unwrap();
     ac1_fixture(&mut store);
