@@ -744,11 +744,7 @@ mod tests {
 
         let discovery = discover(&root, &mut state, &mut |count| counts.push(count));
 
-        assert!(!counts.is_empty());
-        assert!(
-            counts.windows(2).all(|pair| pair[0] <= pair[1]),
-            "{counts:?}"
-        );
+        assert_eq!(counts, vec![1, 2]);
         assert_eq!(counts.last().copied(), Some(discovery.sessions()));
         assert_eq!(discovery.sessions(), 2);
     }
