@@ -227,11 +227,9 @@ impl Store {
                 Err(payload) => {
                     let message =
                         format!("embedding panicked: {}", panic_message(payload.as_ref()));
-                    semantic.set_state(crate::embedding::EngineState::Failed(message));
+                    semantic.set_state(crate::embedding::EngineState::Failed(message.clone()));
 
-                    let text = text.chars().take(200).collect::<String>();
-
-                    return Ok(EmbedRun::Panicked(text));
+                    return Ok(EmbedRun::Panicked(message));
                 }
             }
         }
@@ -501,7 +499,8 @@ mod tests {
             .unwrap();
 
         match store.embed_pending(&semantic, 256).unwrap() {
-            EmbedRun::Panicked(_) => {}
+            // The error, never the record's text (it ends up on the server's stderr).
+            EmbedRun::Panicked(message) => assert_eq!(message, "embedding panicked: boom text"),
             _ => panic!("expected a panic"),
         }
         assert_eq!(vector_rows(&store, &a.id), 1);
