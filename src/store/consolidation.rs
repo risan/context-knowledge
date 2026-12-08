@@ -103,7 +103,7 @@ fn write_progress(
     Ok(())
 }
 
-fn is_current(status: Status) -> bool {
+pub(crate) fn is_current(status: Status) -> bool {
     matches!(
         status,
         Status::Unverified | Status::Confirmed | Status::Conflict
@@ -254,6 +254,43 @@ impl Store {
             notes: stored.notes,
             invalid: stored.invalid,
         }))
+    }
+}
+
+impl Store {
+    pub fn consolidation_status(
+        &self,
+        _now: Timestamp,
+    ) -> Result<crate::api::ConsolidationStatus, StoreError> {
+        let Some(last_run) = self.consolidation_runs(1)?.into_iter().next() else {
+            return Ok(crate::api::ConsolidationStatus::default());
+        };
+        let mut changes = change_views(&self.conn, last_run.run)?;
+        let more_changes = changes.len() > 50;
+        changes.truncate(50);
+        let report: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT report FROM consolidation_runs WHERE job_id = ?1",
+                [last_run.run],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut gaps = report
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<StoredReport>(text).ok())
+            .unwrap_or_default()
+            .gaps;
+        gaps.truncate(20);
+        let waiting_checks = crate::store::repo_checks::waiting_checks(&self.conn, 20)?;
+
+        Ok(crate::api::ConsolidationStatus {
+            last_run: Some(last_run),
+            changes,
+            more_changes,
+            gaps,
+            waiting_checks,
+        })
     }
 }
 
@@ -2394,15 +2431,26 @@ impl Store {
 
         // Open checks that this run queued for a reverted record are cancelled,
         // so a worker still holding one gets `lease_lost` (D16).
-        for record in &reverted_records {
+        if change.is_none() {
             transaction.execute(
                 "UPDATE jobs SET state = 'done', lease = NULL, lease_expires_at = NULL,
-                 worker = NULL, finished_at = ?2, updated_at = ?2,
-                 stats = json_object('run', ?3, 'outcome', 'cancelled')
-                 WHERE job_type = 'repo_check' AND state <> 'done' AND record_id = ?1
-                   AND json_extract(progress, '$.run') = ?3",
-                params![record, now.to_string(), run],
+                 worker = NULL, finished_at = ?1, updated_at = ?1,
+                 stats = json_object('run', ?2, 'outcome', 'cancelled')
+                 WHERE job_type = 'repo_check' AND state <> 'done'
+                   AND json_extract(progress, '$.run') = ?2",
+                params![now.to_string(), run],
             )?;
+        } else {
+            for record in &reverted_records {
+                transaction.execute(
+                    "UPDATE jobs SET state = 'done', lease = NULL, lease_expires_at = NULL,
+                     worker = NULL, finished_at = ?2, updated_at = ?2,
+                     stats = json_object('run', ?3, 'outcome', 'cancelled')
+                     WHERE job_type = 'repo_check' AND state <> 'done' AND record_id = ?1
+                       AND json_extract(progress, '$.run') = ?3",
+                    params![record, now.to_string(), run],
+                )?;
+            }
         }
 
         transaction.commit()?;

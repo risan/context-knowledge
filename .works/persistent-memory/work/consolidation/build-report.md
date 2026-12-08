@@ -8,7 +8,9 @@ Builder: deepseek (implementer)
 ## Steps
 - S1 — e6e5a95 — Schema, actions and table classes
 - S2 — 1774e97 — Pure consolidation rules, prompts and answer parsing
-- S3 — pending — A run in the queue: bind, review, expand, answer, apply
+- S3 — 3ba02a2 — A run in the queue: bind, review, expand, answer, apply
+- S4 — 9004182 — Revert
+- S5 — pending — Repo check jobs on the server
 
 ## Deviations
 

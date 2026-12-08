@@ -604,6 +604,15 @@ pub struct RunReportView {
     pub invalid: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolidationStatus {
+    pub last_run: Option<RunSummary>,
+    pub changes: Vec<ChangeView>,
+    pub more_changes: bool,
+    pub gaps: Vec<GapView>,
+    pub waiting_checks: Vec<CheckView>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobCounts {
     pub pending: i64,

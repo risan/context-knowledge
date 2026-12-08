@@ -971,11 +971,13 @@ fn apply(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn claim_attempt(
     conn: &Connection,
     semantic: Option<&Semantic>,
     worker: &str,
     offers: &[ProviderOffer],
+    repos: &[String],
     settings: &JobSettings,
     now: Timestamp,
 ) -> Result<ClaimAttempt, StoreError> {
@@ -1009,6 +1011,11 @@ fn claim_attempt(
         });
     }
 
+    if let Some(attempt) =
+        crate::store::repo_checks::claim_repo_check(conn, worker, offers, repos, settings, now)?
+    {
+        return Ok(attempt);
+    }
     if let Some(attempt) = crate::store::consolidation::claim_consolidation(
         conn, semantic, worker, offers, settings, now,
     )? {
@@ -1353,7 +1360,7 @@ impl Store {
         &mut self,
         worker: &str,
         offers: &[ProviderOffer],
-        _repos: &[String],
+        repos: &[String],
         settings: &JobSettings,
         now: Timestamp,
     ) -> Result<Option<ClaimedStep>, StoreError> {
@@ -1367,6 +1374,7 @@ impl Store {
                 semantic.as_deref(),
                 worker,
                 offers,
+                repos,
                 settings,
                 now,
             )?;
@@ -1406,6 +1414,14 @@ impl Store {
             }
             let outcome =
                 crate::store::corrections::submit_correction(&transaction, job, output, now)?;
+            transaction.commit()?;
+
+            return Ok(outcome);
+        }
+
+        if row.job_type == "repo_check" {
+            let outcome =
+                crate::store::repo_checks::submit_repo_check(&transaction, &mut row, output, now)?;
             transaction.commit()?;
 
             return Ok(outcome);
