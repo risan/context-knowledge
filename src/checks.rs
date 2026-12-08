@@ -237,6 +237,379 @@ pub fn parse_grep_output(output: &[u8]) -> Vec<(String, u32, String)> {
     matches
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckRepo {
+    pub identity: String,
+    pub dir: std::path::PathBuf,
+}
+
+/// The only way this module runs git. It never inherits a `GIT_*` variable, so
+/// a `GIT_DIR` in the worker cannot point the gather at another repository, and
+/// it reads one commit's objects, never the working tree or another branch.
+fn git(
+    dir: &std::path::Path,
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> Result<(i32, Vec<u8>), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new("git");
+    command
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    crate::providers::cli::isolate(&mut command);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .process_group(0);
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            Ok(())
+        });
+    }
+    let child = command
+        .spawn()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let finished = crate::providers::cli::supervise(child, "", remaining.as_secs().max(1))?;
+    if finished.overflow {
+        return Err("git output is larger than the limit".to_string());
+    }
+
+    Ok((finished.status.code().unwrap_or(-1), finished.stdout))
+}
+
+fn stdout_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+fn check_identity(dir: &std::path::Path, deadline: std::time::Instant) -> Result<String, String> {
+    let (code, stdout) = git(dir, &["remote", "get-url", "origin"], deadline)?;
+    if code != 0 {
+        return Err(format!(
+            "check repo {} has no origin remote identity",
+            dir.display()
+        ));
+    }
+    repo::normalize_remote(&stdout_text(&stdout))
+        .ok_or_else(|| format!("check repo {} has no origin remote identity", dir.display()))
+}
+
+pub fn resolve_check_repos(dirs: &[std::path::PathBuf]) -> Result<Vec<CheckRepo>, String> {
+    if dirs.len() > 16 {
+        return Err("at most 16 check repositories are supported".to_string());
+    }
+    let mut repos: Vec<CheckRepo> = Vec::new();
+    for dir in dirs {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let identity = check_identity(dir, deadline)?;
+        if repos.iter().any(|repo| repo.identity == identity) {
+            return Err(format!(
+                "check repo {} is listed twice as {identity}",
+                dir.display()
+            ));
+        }
+        repos.push(CheckRepo {
+            identity,
+            dir: dir.clone(),
+        });
+    }
+
+    Ok(repos)
+}
+
+fn git_failure(code: i32, stderr: &[u8]) -> String {
+    format!(
+        "git exited {code}: {}",
+        String::from_utf8_lossy(stderr).trim()
+    )
+}
+
+fn commit_time(
+    dir: &std::path::Path,
+    sha: &str,
+    deadline: std::time::Instant,
+) -> Result<Timestamp, String> {
+    let (code, stdout) = git(dir, &["cat-file", "commit", sha], deadline)?;
+    if code != 0 {
+        return Err(format!("cannot read commit {sha}"));
+    }
+    let text = String::from_utf8_lossy(&stdout).to_string();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("committer "))
+        .ok_or_else(|| format!("commit {sha} has no committer line"))?;
+    let rest = &line["committer ".len()..];
+    let (before_offset, _offset) = rest
+        .rsplit_once(' ')
+        .ok_or_else(|| "the committer line is malformed".to_string())?;
+    let (_, epoch) = before_offset
+        .rsplit_once(' ')
+        .ok_or_else(|| "the committer line is malformed".to_string())?;
+    let seconds: i64 = epoch
+        .parse()
+        .map_err(|_| "the committer time is not an epoch".to_string())?;
+    Timestamp::from_second(seconds).map_err(|error| error.to_string())
+}
+
+fn cut_line(text: &str) -> String {
+    text.chars().take(LINE_CUT).collect()
+}
+
+fn file_evidence(
+    dir: &std::path::Path,
+    sha: &str,
+    path: &str,
+    deadline: std::time::Instant,
+) -> Result<(EvidenceFile, Option<Vec<String>>), String> {
+    let object = format!("{sha}:{path}");
+    let (code, stdout) = git(dir, &["cat-file", "-t", &object], deadline)?;
+    if code != 0 {
+        return Ok((
+            EvidenceFile {
+                path: path.to_string(),
+                kind: "missing".to_string(),
+                lines: Vec::new(),
+                entries: Vec::new(),
+            },
+            None,
+        ));
+    }
+    let kind = stdout_text(&stdout);
+    if kind == "tree" {
+        let (code, stdout) = git(dir, &["ls-tree", "--name-only", "-z", &object], deadline)?;
+        if code != 0 {
+            return Ok((
+                EvidenceFile {
+                    path: path.to_string(),
+                    kind: "missing".to_string(),
+                    lines: Vec::new(),
+                    entries: Vec::new(),
+                },
+                None,
+            ));
+        }
+        let entries: Vec<String> = stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .take(DIR_ENTRIES)
+            .map(|entry| cut_line(&String::from_utf8_lossy(entry)))
+            .collect();
+
+        return Ok((
+            EvidenceFile {
+                path: path.to_string(),
+                kind: "dir".to_string(),
+                lines: Vec::new(),
+                entries,
+            },
+            None,
+        ));
+    }
+
+    let (code, stdout) = git(dir, &["cat-file", "blob", &object], deadline)?;
+    if code != 0 {
+        return Ok((
+            EvidenceFile {
+                path: path.to_string(),
+                kind: "missing".to_string(),
+                lines: Vec::new(),
+                entries: Vec::new(),
+            },
+            None,
+        ));
+    }
+    let Some(cleaned) = clean_lines(&stdout) else {
+        return Ok((
+            EvidenceFile {
+                path: path.to_string(),
+                kind: "binary".to_string(),
+                lines: Vec::new(),
+                entries: Vec::new(),
+            },
+            None,
+        ));
+    };
+    let lines: Vec<(u32, String)> = cleaned
+        .iter()
+        .take(FILE_LINES)
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty())
+        .map(|(index, line)| (index as u32 + 1, cut_line(line)))
+        .collect();
+
+    Ok((
+        EvidenceFile {
+            path: path.to_string(),
+            kind: "file".to_string(),
+            lines,
+            entries: Vec::new(),
+        },
+        Some(cleaned),
+    ))
+}
+
+pub fn gather(
+    repo: &CheckRepo,
+    spec: &RepoCheckSpec,
+    timeout_secs: u64,
+) -> Result<Evidence, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+    spec.validate()?;
+    if check_identity(&repo.dir, deadline)? != spec.repo {
+        return Err(format!(
+            "check repo {} is no longer {}",
+            repo.dir.display(),
+            spec.repo
+        ));
+    }
+    let (code, stdout) = git(&repo.dir, &["rev-parse", "--show-toplevel"], deadline)?;
+    if code != 0 {
+        return Err(format!("{} is not a git checkout", repo.dir.display()));
+    }
+    let top = std::path::PathBuf::from(stdout_text(&stdout));
+
+    let (code, stdout) = git(
+        &top,
+        &[
+            "config",
+            "--get-regexp",
+            "^(extensions\\.partialclone|remote\\..*\\.promisor)$",
+        ],
+        deadline,
+    )?;
+    if code == 0 && !stdout.is_empty() {
+        return Err(format!(
+            "{} is a partial clone; repo checks need a full clone, because reading a missing object would fetch it",
+            top.display()
+        ));
+    }
+    if code != 0 && code != 1 {
+        return Err(format!("cannot read the git config of {}", top.display()));
+    }
+
+    let (code, stdout) = git(
+        &top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/HEAD^{commit}",
+        ],
+        deadline,
+    )?;
+    if code != 0 {
+        return Err(format!(
+            "{}: origin/HEAD is not set; run git -C {} remote set-head origin --auto",
+            top.display(),
+            top.display()
+        ));
+    }
+    let sha = stdout_text(&stdout);
+    let committed_at = commit_time(&top, &sha, deadline)?;
+
+    let mut files = Vec::new();
+    let mut cleaned_files: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for path in &spec.paths {
+        let (file, cleaned) = file_evidence(&top, &sha, path, deadline)?;
+        if let Some(cleaned) = cleaned {
+            cleaned_files.insert(path.clone(), cleaned);
+        }
+        files.push(file);
+    }
+
+    let mut grep_args: Vec<String> = vec![
+        "grep".to_string(),
+        "-z".to_string(),
+        "-n".to_string(),
+        "-I".to_string(),
+        "-F".to_string(),
+        "-i".to_string(),
+        "--full-name".to_string(),
+        "--no-color".to_string(),
+        "--max-count".to_string(),
+        "5".to_string(),
+    ];
+    for term in &spec.terms {
+        grep_args.push("-e".to_string());
+        grep_args.push(term.clone());
+    }
+    grep_args.push(sha.clone());
+    grep_args.push("--".to_string());
+    let borrowed: Vec<&str> = grep_args.iter().map(String::as_str).collect();
+    let (code, stdout) = git(&top, &borrowed, deadline)?;
+    let mut matches = Vec::new();
+    if code == 0 {
+        for (path, line, _text) in parse_grep_output(&stdout) {
+            if matches.len() >= MAX_MATCHES {
+                break;
+            }
+            let cleaned = match cleaned_files.get(&path) {
+                Some(cleaned) => cleaned,
+                None => {
+                    let (_, cleaned) = file_evidence(&top, &sha, &path, deadline)?;
+                    let Some(cleaned) = cleaned else {
+                        continue;
+                    };
+                    cleaned_files.insert(path.clone(), cleaned);
+                    cleaned_files.get(&path).expect("just inserted")
+                }
+            };
+            let Some(text) = cleaned.get(line as usize - 1) else {
+                continue;
+            };
+            if text.is_empty() || base64_only(text) {
+                continue;
+            }
+            matches.push(EvidenceMatch {
+                path,
+                line,
+                text: cut_line(text),
+            });
+        }
+    } else if code != 1 {
+        return Err(git_failure(code, &[]));
+    }
+
+    let mut evidence = Evidence {
+        repo: spec.repo.clone(),
+        commit: sha,
+        committed_at,
+        files,
+        matches,
+        truncated: false,
+    };
+    trim_evidence(&mut evidence)?;
+
+    Ok(evidence)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

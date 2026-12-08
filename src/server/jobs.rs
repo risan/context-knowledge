@@ -4,9 +4,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 
-use crate::api::{
-    ClaimRequest, ClaimResponse, JobView, ProviderOffer, StepFailure, StepOutcome, StepResult,
-};
+use crate::api::{ClaimRequest, ClaimResponse, JobView, StepFailure, StepOutcome, StepResult};
 use crate::config::valid_provider_name;
 use crate::model;
 use crate::server::{ApiError, AppState, Device, run_store};
@@ -113,8 +111,25 @@ pub async fn claim(
     Extension(device): Extension<Device>,
     Json(request): Json<ClaimRequest>,
 ) -> Result<Json<ClaimResponse>, ApiError> {
-    if request.providers.is_empty() || request.providers.len() > 16 {
+    if request.providers.len() > 16 {
+        return Err(ApiError::invalid("at most 16 providers are allowed"));
+    }
+    if request.providers.is_empty() && request.repos.is_empty() {
         return Err(ApiError::invalid("1 to 16 providers are required"));
+    }
+    if request.repos.len() > 16 {
+        return Err(ApiError::invalid("at most 16 repos are allowed"));
+    }
+    let mut repo_names = HashSet::new();
+    for repo in &request.repos {
+        if !crate::repo::is_repo_identity(repo) {
+            return Err(ApiError::invalid(format!(
+                "repo identity {repo:?} is not valid"
+            )));
+        }
+        if !repo_names.insert(repo.clone()) {
+            return Err(ApiError::invalid(format!("repo {repo} is listed twice")));
+        }
     }
     let mut names = HashSet::new();
     for offer in &request.providers {
@@ -139,6 +154,7 @@ pub async fn claim(
 
     let settings = Arc::clone(&state.jobs);
     let providers = request.providers;
+    let repos = request.repos;
     let worker = device.name;
     // The budget counts from the request, not from when a blocking thread is free.
     let deadline = std::time::Instant::now() + state.prepare_budget;
@@ -149,7 +165,9 @@ pub async fn claim(
             Some(deadline),
             None,
             |store, job| store.job_passages(job),
-            |store| store.claim_step(&worker, &providers, &settings, model::now()),
+            |store| {
+                store.claim_step_with_repos(&worker, &providers, &repos, &settings, model::now())
+            },
         )
     })
     .await
@@ -234,10 +252,7 @@ fn host_error(error: crate::store::StoreError) -> HostError {
 }
 
 impl JobHost for ServerHost {
-    fn claim(
-        &self,
-        offers: &[ProviderOffer],
-    ) -> Result<Option<crate::api::ClaimedStep>, HostError> {
+    fn claim(&self, request: &ClaimRequest) -> Result<Option<crate::api::ClaimedStep>, HostError> {
         run_prepared(
             &self.store,
             None,
@@ -246,7 +261,7 @@ impl JobHost for ServerHost {
             |store| {
                 store.claim_step(
                     crate::store::jobs::BUILTIN_WORKER,
-                    offers,
+                    &request.providers,
                     &self.settings,
                     model::now(),
                 )
@@ -297,6 +312,7 @@ pub fn spawn_builtin_worker(
             follow: true,
             poll,
             job_dir: None,
+            checks: Vec::new(),
             stop,
         };
         let mut report = |line: String| eprintln!("ck serve: {line}");

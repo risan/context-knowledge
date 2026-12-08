@@ -454,6 +454,8 @@ pub struct ProviderOffer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimRequest {
     pub providers: Vec<ProviderOffer>,
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

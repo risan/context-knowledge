@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod consolidation;
 pub mod embedding;
 pub mod provider;
 pub mod sessions;

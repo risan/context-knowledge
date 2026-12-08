@@ -710,6 +710,7 @@ pub fn run(
                         name: "bench".to_string(),
                         max_input_chars: 32_000,
                     }],
+                    repos: Vec::new(),
                 };
                 match resend_while_preparing(&stop, || client.claim_step(&request)) {
                     Ok(response) => {

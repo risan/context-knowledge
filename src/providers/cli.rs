@@ -141,6 +141,16 @@ fn step_arguments(
     }
 }
 
+/// Removes every ck setting from a child's environment: CK_TOKEN, CK_SERVER,
+/// CK_CONFIG and any other CK_ variable.
+pub(crate) fn isolate(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"CK_") {
+            command.env_remove(key);
+        }
+    }
+}
+
 fn spawn(
     provider: &ProviderConfig,
     program: &str,
@@ -149,13 +159,7 @@ fn spawn(
 ) -> Result<Child, String> {
     let mut command = Command::new(program);
     command.args(args).current_dir(dir);
-    // No ck setting reaches the provider: CK_TOKEN, CK_SERVER, CK_CONFIG and
-    // any other CK_ variable.
-    for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"CK_") {
-            command.env_remove(key);
-        }
-    }
+    isolate(&mut command);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -179,7 +183,7 @@ fn spawn(
         .map_err(|error| format!("cannot run {program}: {error}"))
 }
 
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     let Ok(group) = libc::pid_t::try_from(pid) else {
         return;
     };
@@ -192,14 +196,18 @@ fn kill_group(pid: u32) {
     }
 }
 
-struct Finished {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    overflow: bool,
+pub(crate) struct Finished {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) overflow: bool,
 }
 
-fn supervise(mut child: Child, input: &str, timeout_secs: u64) -> Result<Finished, String> {
+pub(crate) fn supervise(
+    mut child: Child,
+    input: &str,
+    timeout_secs: u64,
+) -> Result<Finished, String> {
     let pid = child.id();
     let stdin = child.stdin.take();
     let stdout = child

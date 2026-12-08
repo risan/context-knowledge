@@ -10,7 +10,8 @@ Builder: deepseek (implementer)
 - S2 — 1774e97 — Pure consolidation rules, prompts and answer parsing
 - S3 — 3ba02a2 — A run in the queue: bind, review, expand, answer, apply
 - S4 — 9004182 — Revert
-- S5 — pending — Repo check jobs on the server
+- S5 — e9f96e1 — Repo check jobs on the server
+- S6 — pending — Worker-side gather and the claim API
 
 ## Deviations
 

@@ -19,7 +19,7 @@ pub enum HostError {
 }
 
 pub trait JobHost {
-    fn claim(&self, offers: &[ProviderOffer]) -> Result<Option<ClaimedStep>, HostError>;
+    fn claim(&self, request: &ClaimRequest) -> Result<Option<ClaimedStep>, HostError>;
     fn submit(&self, job: i64, result: &StepResult) -> Result<StepOutcome, HostError>;
     fn fail(&self, job: i64, failure: &StepFailure) -> Result<StepOutcome, HostError>;
 }
@@ -33,12 +33,8 @@ fn host_error(error: ClientError, server: &str) -> HostError {
 }
 
 impl JobHost for Client {
-    fn claim(&self, offers: &[ProviderOffer]) -> Result<Option<ClaimedStep>, HostError> {
-        let request = ClaimRequest {
-            providers: offers.to_vec(),
-        };
-
-        self.claim_step(&request)
+    fn claim(&self, request: &ClaimRequest) -> Result<Option<ClaimedStep>, HostError> {
+        self.claim_step(request)
             .map(|response| response.step)
             .map_err(|error| host_error(error, self.base_url()))
     }
@@ -58,6 +54,7 @@ pub struct WorkerOptions {
     pub follow: bool,
     pub poll: Duration,
     pub job_dir: Option<PathBuf>,
+    pub checks: Vec<crate::checks::CheckRepo>,
     pub stop: Arc<AtomicBool>,
 }
 
@@ -100,13 +97,21 @@ pub fn run_worker(
             max_input_chars: provider.max_input_chars,
         })
         .collect();
+    let request = ClaimRequest {
+        providers: offers,
+        repos: options
+            .checks
+            .iter()
+            .map(|check| check.identity.clone())
+            .collect(),
+    };
     let mut summary = WorkerSummary::default();
 
     loop {
         if options.stop.load(Ordering::SeqCst) {
             return Ok(summary);
         }
-        let step = match host.claim(&offers) {
+        let step = match host.claim(&request) {
             Ok(Some(step)) => step,
             Ok(None) => {
                 if !options.follow {
@@ -134,6 +139,80 @@ pub fn run_worker(
             }
         };
         summary.steps += 1;
+
+        if step.provider == crate::checks::GATHER_PROVIDER {
+            let repo = options.checks.iter().find(|check| {
+                match serde_json::from_str::<crate::checks::RepoCheckSpec>(&step.prompt) {
+                    Ok(spec) => check.identity == spec.repo,
+                    Err(_) => false,
+                }
+            });
+            let outcome = match repo {
+                None => host.fail(
+                    step.job,
+                    &StepFailure {
+                        lease: step.lease.clone(),
+                        error: match serde_json::from_str::<crate::checks::RepoCheckSpec>(
+                            &step.prompt,
+                        ) {
+                            Ok(spec) => format!("no configured checkout for repo {}", spec.repo),
+                            Err(error) => format!("invalid repo check spec: {error}"),
+                        },
+                    },
+                ),
+                Some(repo) => {
+                    match serde_json::from_str::<crate::checks::RepoCheckSpec>(&step.prompt) {
+                        Err(error) => host.fail(
+                            step.job,
+                            &StepFailure {
+                                lease: step.lease.clone(),
+                                error: format!("invalid repo check spec: {error}"),
+                            },
+                        ),
+                        Ok(spec) => match crate::checks::gather(repo, &spec, step.timeout_secs) {
+                            Ok(evidence) => {
+                                let output = serde_json::to_string(&evidence)
+                                    .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"));
+                                host.submit(
+                                    step.job,
+                                    &StepResult {
+                                        lease: step.lease.clone(),
+                                        output,
+                                    },
+                                )
+                            }
+                            Err(error) => host.fail(
+                                step.job,
+                                &StepFailure {
+                                    lease: step.lease.clone(),
+                                    error: error.chars().take(2_000).collect(),
+                                },
+                            ),
+                        },
+                    }
+                }
+            };
+            match outcome {
+                Ok(outcome) => {
+                    report(format!(
+                        "job {} {}: {}",
+                        step.job, step.step, outcome.message
+                    ));
+                    count(&mut summary, &outcome);
+                }
+                Err(HostError::LeaseLost(message)) => {
+                    report(format!("job {}: result discarded: {message}", step.job));
+                }
+                Err(HostError::Failed(message)) => {
+                    if !options.follow {
+                        return Err(message);
+                    }
+                    report(message);
+                    sleep_until_poll(options.poll, &options.stop);
+                }
+            }
+            continue;
+        }
 
         let outcome = match providers
             .iter()

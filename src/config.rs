@@ -1482,6 +1482,62 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
 }
 
 #[derive(Default, Deserialize)]
+struct ClientChecksFile {
+    #[serde(default)]
+    checks: Option<RawChecks>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChecks {
+    #[serde(default)]
+    repos: Option<Vec<String>>,
+}
+
+pub fn load_check_repos(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+
+    load_check_repos_with_home(path, &home)
+}
+
+pub fn load_check_repos_with_home(path: &Path, home: &Path) -> Result<Vec<PathBuf>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot read client config {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let file: ClientChecksFile = toml::from_str(&text).map_err(|error| {
+        format!(
+            "invalid client config {}: {}",
+            path.display(),
+            toml_error(&text, &error)
+        )
+    })?;
+    let Some(checks) = file.checks else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = checks.repos else {
+        return Ok(Vec::new());
+    };
+    let mut repos = Vec::new();
+    for entry in entries {
+        let repo_path = expand_entry(&entry, home, path)?;
+        repos.push(repo_path);
+    }
+
+    Ok(repos)
+}
+
+#[derive(Default, Deserialize)]
 struct ClientProvidersFile {
     #[serde(default)]
     providers: Option<toml::Table>,
@@ -1797,6 +1853,24 @@ mod provider_tests {
             config.jobs.routes.get("repo_check").map(String::as_str),
             Some("other")
         );
+    }
+
+    #[test]
+    fn check_repos_are_read_from_the_client_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = temp.path().join("config.toml");
+        std::fs::write(&config, "[checks]\nrepos = [\"~/repo\", \"/srv/other\"]\n").unwrap();
+
+        let repos = load_check_repos_with_home(&config, &home).unwrap();
+        assert_eq!(repos, vec![home.join("repo"), PathBuf::from("/srv/other")]);
+
+        std::fs::write(&config, "[checks]\nrepos = [\"relative\"]\n").unwrap();
+        assert!(load_check_repos_with_home(&config, &home).is_err());
+        std::fs::write(&config, "[checks]\nrepos = [1]\n").unwrap();
+        assert!(load_check_repos_with_home(&config, &home).is_err());
+        std::fs::write(&config, "[checks]\npath = \"/x\"\n").unwrap();
+        assert!(load_check_repos_with_home(&config, &home).is_err());
     }
 
     #[test]

@@ -13,14 +13,18 @@ pub fn worker(follow: bool) -> Result<(), Failure> {
     let client = client_from_env()?;
     let paths = local_paths()?;
     let providers = config::load_client_providers(&paths.client_config).map_err(Failure::error)?;
-    if providers.is_empty() {
+    let check_dirs = config::load_check_repos(&paths.client_config).map_err(Failure::error)?;
+    let checks = crate::checks::resolve_check_repos(&check_dirs).map_err(Failure::error)?;
+    if providers.is_empty() && checks.is_empty() {
         return Err(Failure::error(format!(
-            "no providers configured; add a [providers.<name>] table to {}",
+            "no providers configured; add a [providers.<name>] table or [checks] repos to {}",
             paths.client_config.display()
         )));
     }
-    for provider in &providers {
-        providers::check_ready(provider).map_err(Failure::error)?;
+    if !providers.is_empty() {
+        for provider in &providers {
+            providers::check_ready(provider).map_err(Failure::error)?;
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -28,6 +32,7 @@ pub fn worker(follow: bool) -> Result<(), Failure> {
         follow,
         poll: Duration::from_secs(15),
         job_dir: Some(paths.job_dir.clone()),
+        checks,
         stop,
     };
     let mut report = |line: String| println!("{line}");
