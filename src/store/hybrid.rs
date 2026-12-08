@@ -16,7 +16,7 @@ use crate::store::{Store, StoreError};
 use super::search::SearchParams;
 
 pub const RRF_K: f64 = 20.0;
-pub const VECTOR_WEIGHT: f64 = 2.0;
+pub const VECTOR_WEIGHT: f64 = 3.0;
 pub const FUSED_CANDIDATES: usize = 50;
 pub const OR_TERM_MAX_DOCS: i64 = 1_000;
 
@@ -1050,19 +1050,19 @@ mod tests {
             fuse(&["a".to_string()], &["b".to_string()]),
             vec!["b".to_string(), "a".to_string()]
         );
-        let vector: Vec<String> = (1..=22).map(|index| format!("v{index}")).collect();
+        let vector: Vec<String> = (1..=43).map(|index| format!("v{index}")).collect();
         let fused = fuse(&["a".to_string()], &vector);
         let position = |item: &str| fused.iter().position(|value| value == item).unwrap();
         assert!(
-            position("a") < position("v22"),
-            "rank 22 ties and the keyword rank wins"
+            position("a") < position("v43"),
+            "rank 43 ties and the keyword rank wins"
         );
-        let vector: Vec<String> = (1..=21).map(|index| format!("v{index}")).collect();
+        let vector: Vec<String> = (1..=42).map(|index| format!("v{index}")).collect();
         let fused = fuse(&["a".to_string()], &vector);
         let position = |item: &str| fused.iter().position(|value| value == item).unwrap();
         assert!(
-            position("v21") < position("a"),
-            "rank 21 beats a keyword rank 1"
+            position("v42") < position("a"),
+            "rank 42 beats a keyword rank 1"
         );
         assert_eq!(
             fuse(&["a".to_string(), "b".to_string()], &[]),

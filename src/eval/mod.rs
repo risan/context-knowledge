@@ -1561,11 +1561,11 @@ exact_id             10       1.00       1.00      1.00      1.00
 alias                10       1.00       1.00      1.00      1.00
 relationship         10       0.50       0.70      0.60      0.90
 direct               15       0.87       0.93      0.93      1.00
-paraphrased          30       0.33       0.43      0.47      0.93
+paraphrased          30       0.33       0.43      0.50      0.97
 time_scoped          10       1.00       1.00      0.90      1.00
 superseded           10       0.20       0.30      0.90      1.00
 unseen_topic         10       0.90       0.90      1.00      1.00
-all                 105       0.66       0.72      0.78      0.97";
+all                 105       0.66       0.72      0.79      0.98";
         let table: Vec<&str> = v1_text.lines().skip(1).take(10).collect();
         assert_eq!(table.join("\n"), expected);
     }
