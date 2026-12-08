@@ -639,20 +639,20 @@ fn check_repo_without_identity_exits_2() {
 fn a_file_too_large_to_scan_is_dropped_not_fatal() {
     let server = TestServer::start();
     let root = server.root().to_path_buf();
-    let (_bare, clone) = git_fixture(&root.join("fixture"));
+    let (bare, clone) = git_fixture(&root.join("fixture"));
     // A 9 MiB text file on the default branch, larger than the scan limit and
     // than the process output limit, that also matches the search term.
-    git(&root, &clone, &["checkout", "-q", "-b", "big", "origin/main"]);
+    let seed = root.join("fixture").join("seed");
     let mut text = String::new();
     while text.len() < 9 * 1024 * 1024 {
         text.push_str("filler line without the term\n");
     }
     text.push_str("port 7878 appears in the big file\n");
-    std::fs::write(clone.join("big.txt"), text).unwrap();
-    git(&root, &clone, &["add", "big.txt"]);
+    std::fs::write(seed.join("big.txt"), text).unwrap();
+    git(&root, &seed, &["add", "big.txt"]);
     git(
         &root,
-        &clone,
+        &seed,
         &[
             "-c",
             "user.name=Fixture",
@@ -664,7 +664,17 @@ fn a_file_too_large_to_scan_is_dropped_not_fatal() {
             "big file",
         ],
     );
-    git(&root, &clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&root, &seed, &["push", "-q", "origin", "main"]);
+    git(
+        &root,
+        &clone,
+        &[
+            "fetch",
+            "-q",
+            bare.to_str().unwrap(),
+            "+main:refs/remotes/origin/main",
+        ],
+    );
     let record = seed_repo_record(&server, "Port", "The API listens on port 7878.");
     let job = enqueue_gather(&server, &record, &["7878"], &["config.toml", "big.txt"]);
     write_client_config(
