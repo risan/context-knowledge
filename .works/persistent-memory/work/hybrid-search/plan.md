@@ -1358,6 +1358,25 @@ Commands as in Tests (`…` = `timeout 30m unshare -Urpf --mount-proc`). The sui
 - Deleting the old static model's 436 MB dir on development machines is manual.
 - R8's "one extraction job running" is measured with the bench's findings load (D39: 10 findings of 1 000 chars per 2 s step), denser than a real job. If S16's certifying run misses p95 while the baseline meets it, the owner decides whether that load is the right reading of R8; the plan does not change the load or the threshold to pass.
 
+## Changes after build
+- `check`: `Semantic::nearest` takes the similarity floor from the engine it already borrowed; a second read of the engine lock deadlocked behind a waiting writer.
+- `check`: job candidates exclude only the exact-match group from the vector list, so a finding found by both lists gets the fused boost (S7/S13 fusion as planned).
+- `check`: the search OR tier runs when one or more rare terms remain, not only two or more.
+- `check`: keyword candidates from the AND and OR tiers together are capped at `FUSED_CANDIDATES` before fusion.
+- `check`: the claim and submit preparation deadline (`PREPARE_BUDGET`) starts when the request arrives, not inside `spawn_blocking`.
+- `check`: `ck bench` resends claims and submits answered `503 preparing` after 200 ms instead of counting them as worker errors (D38, D39).
+- `check`: `ck bench` numbers claims from the run's start time, so finding titles differ between runs against the same store (D39's text shape is otherwise unchanged).
+- `check`: `target_met` needs a known peak (`peak_rss_bytes > 0`); an unreadable server process no longer meets R8.
+- `check`: background and deadline session admission recover a poisoned session lock, and deadline admission checks the deadline before starting inference.
+- `check`: restored zero-result queries are trimmed to the 1 000 bound, oldest first.
+- `check`: `EmbedRun::Panicked` carries the panic message, not the record's text.
+- `check`: `passage_panic_fails_the_engine` exercises a ready engine's `prepare` panic path.
+- `check`: the eval gates G1–G4 are computed in `gate_results` and tested on scores below and at each bar.
+- `check`: eval questions reject unknown keys (`deny_unknown_fields`).
+- `check`: the test tokenizer writes a 4-byte charsmap trie size, with a test that normalizes through the serialized form.
+- `check`: `ck status` shows an all-repos zero-result search as "all repos" even when it carried a repo.
+- `check`: added the missing S8 and S13 tests (`import_reset_then_hybrid_final_check_rejudges`, `judge_submit_with_changed_earlier_candidates_stays_undecided`, `old_judge_batch_resumes_to_done`, `claim_prepares_only_the_selected_job`).
+
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 7 Major, 1 Minor. All 8 accepted after checking the cited code; no push-back, no escalation.
 - Own lens, before the round ended: C3's queue triggers use `WHERE NOT EXISTS` instead of `INSERT OR IGNORE`, because an outer `UPDATE OR ROLLBACK` overrides a trigger's conflict policy (checked on SQLite 3.45); D7 says so.
