@@ -2771,7 +2771,7 @@ fn records_left_out_of_a_full_batch_are_reviewed_later() {
     // Each fits a batch alone, but 20 of them do not fit one 32 000-char prompt.
     for index in 0..20 {
         let title = format!("Long note {index}");
-        let body = format!("{index} {}", "lorem ipsum dolor sit amet ".repeat(70));
+        let body = format!("{index} {}", "lorem ipsum dolor sit amet ".repeat(80));
         let record = make_record(
             &mut store,
             &title,
