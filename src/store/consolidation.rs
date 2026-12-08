@@ -1693,9 +1693,7 @@ impl<'a> Applier<'a> {
                 }
                 // A group is current records only (D8): an archived or
                 // outdated side neither joins nor links the group.
-                if !self.load(&neighbour)?
-                    || !is_current(self.works[&neighbour].state.status)
-                {
+                if !self.load(&neighbour)? || !is_current(self.works[&neighbour].state.status) {
                     continue;
                 }
                 group.push(neighbour.clone());
@@ -1801,9 +1799,8 @@ impl<'a> Applier<'a> {
              ORDER BY r.id LIMIT ?2",
         )?;
         // The share counts examined records, changed or not (C4 bounded sweeps).
-        let rows = statement.query_map(params![cursor, share as i64], |row| {
-            row.get::<_, String>(0)
-        })?;
+        let rows =
+            statement.query_map(params![cursor, share as i64], |row| row.get::<_, String>(0))?;
         let ids: Vec<String> = rows.collect::<Result<_, _>>()?;
         drop(statement);
         let mut last_examined = cursor.to_string();

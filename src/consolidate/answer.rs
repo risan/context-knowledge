@@ -932,7 +932,12 @@ mod tests {
 
     #[test]
     fn a_check_may_name_a_cut_record_but_trivial_may_not() {
-        let long = record("aaaaaaaaaa", "Long", "github.com/acme/api", Status::Unverified);
+        let long = record(
+            "aaaaaaaaaa",
+            "Long",
+            "github.com/acme/api",
+            Status::Unverified,
+        );
         let mut handles = BTreeMap::new();
         handles.insert(
             "r1".to_string(),

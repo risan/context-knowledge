@@ -2738,7 +2738,9 @@ fn every_zero_result_query_is_expanded_and_answered_or_a_gap() {
         other => panic!("unexpected step {other}"),
     });
 
-    let all: BTreeSet<String> = (0..25).map(|index| format!("deploy question {index}")).collect();
+    let all: BTreeSet<String> = (0..25)
+        .map(|index| format!("deploy question {index}"))
+        .collect();
     let expanded = expanded.into_inner();
     assert_eq!(expanded.len(), 25, "a query was expanded twice or never");
     assert_eq!(expanded.into_iter().collect::<BTreeSet<_>>(), all);
@@ -2800,7 +2802,10 @@ fn records_left_out_of_a_full_batch_are_reviewed_later() {
         other => panic!("unexpected step {other}"),
     });
 
-    assert!(reviews > 1, "the records fit one batch; the test proves nothing");
+    assert!(
+        reviews > 1,
+        "the records fit one batch; the test proves nothing"
+    );
     let reviewed = reviewed.into_inner();
     assert_eq!(reviewed.len(), 20, "a record was reviewed twice or never");
     assert_eq!(reviewed.into_iter().collect::<BTreeSet<_>>(), titles);
@@ -2936,8 +2941,24 @@ fn superseded_needs_a_superseder_current_after_the_run() {
     let store = Store::open_in_memory().unwrap();
     let now = t_run();
     // A is unused, so this run archives it before the superseded sweep.
-    raw_record(&store, "aaaaaaaaaa", "New A", Status::Unverified, None, at(T0), &[]);
-    raw_record(&store, "bbbbbbbbbb", "Old B", Status::Outdated, None, at(T0), &[]);
+    raw_record(
+        &store,
+        "aaaaaaaaaa",
+        "New A",
+        Status::Unverified,
+        None,
+        at(T0),
+        &[],
+    );
+    raw_record(
+        &store,
+        "bbbbbbbbbb",
+        "Old B",
+        Status::Outdated,
+        None,
+        at(T0),
+        &[],
+    );
     raw_link(&store, "aaaaaaaaaa", crate::model::SUPERSEDES, "bbbbbbbbbb");
     store
         .conn
@@ -2970,7 +2991,15 @@ fn sweep_shares_count_examined_records() {
             &[],
         );
     }
-    raw_record(&store, "xxxxxxxxx3", "Unused X3", Status::Unverified, None, at(T0), &[]);
+    raw_record(
+        &store,
+        "xxxxxxxxx3",
+        "Unused X3",
+        Status::Unverified,
+        None,
+        at(T0),
+        &[],
+    );
     store
         .conn
         .execute(
@@ -3113,7 +3142,14 @@ fn an_answer_may_alias_a_conflict_record() {
             .aliases
             .contains(&"shipping frequency".to_string())
     );
-    assert!(store.consolidation_report(run).unwrap().unwrap().gaps.is_empty());
+    assert!(
+        store
+            .consolidation_report(run)
+            .unwrap()
+            .unwrap()
+            .gaps
+            .is_empty()
+    );
 }
 
 #[test]

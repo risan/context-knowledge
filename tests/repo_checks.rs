@@ -533,7 +533,11 @@ fn gather_runs_no_configured_helpers() {
     let root = server.root().to_path_buf();
     let (_bare, clone) = git_fixture(&root.join("fixture"));
     // origin/HEAD becomes a "signed" commit: a crafted gpgsig header, no real gpg.
-    let tree = git(&root, &clone, &["rev-parse", "refs/remotes/origin/main^{tree}"]);
+    let tree = git(
+        &root,
+        &clone,
+        &["rev-parse", "refs/remotes/origin/main^{tree}"],
+    );
     let parent = git(&root, &clone, &["rev-parse", "refs/remotes/origin/main"]);
     let commit_text = format!(
         "tree {tree}\nparent {parent}\n\
@@ -547,9 +551,19 @@ fn gather_runs_no_configured_helpers() {
     let signed = git(
         &root,
         &clone,
-        &["hash-object", "-t", "commit", "-w", commit_file.to_str().unwrap()],
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            commit_file.to_str().unwrap(),
+        ],
     );
-    git(&root, &clone, &["update-ref", "refs/remotes/origin/main", &signed]);
+    git(
+        &root,
+        &clone,
+        &["update-ref", "refs/remotes/origin/main", &signed],
+    );
     let marker = root.join("helper-ran");
     let stub = root.join("stub.sh");
     std::fs::write(
