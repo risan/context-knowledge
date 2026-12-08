@@ -404,6 +404,64 @@ mod tests {
     }
 
     #[test]
+    fn disabled_prompt_is_byte_for_byte_today() {
+        let prompt_session = PromptSession {
+            harness: Harness::Claude,
+            repo: Some("github.com/acme/widgets".to_string()),
+            started_at: ts("2026-12-01T10:00:00Z"),
+        };
+        let titles = vec![
+            "Gamma".to_string(),
+            "Beta".to_string(),
+            "Alpha".to_string(),
+        ];
+        let turns = vec![
+            PartTurn {
+                turn: 0,
+                author: Author::User,
+                at: Some(ts("2026-12-01T10:00:01Z")),
+                text: "We ship on Mondays.".to_string(),
+            },
+            PartTurn {
+                turn: 1,
+                author: Author::Assistant,
+                at: Some(ts("2026-12-01T10:00:02Z")),
+                text: "Noted: the staging DB needs a migration.".to_string(),
+            },
+        ];
+        let span = PartSpan {
+            first: 0,
+            end: 2,
+            chars: None,
+            overlap: 0,
+        };
+
+        let context = extract_context(&prompt_session, Some("s1"), &titles, 32_000);
+        assert_eq!(
+            context,
+            ExtractContext {
+                already_extracted: vec![
+                    "Alpha".to_string(),
+                    "Beta".to_string(),
+                    "Gamma".to_string(),
+                ],
+                budget: 28780,
+            }
+        );
+        let prompt = extract_prompt(
+            &prompt_session,
+            Some("s1"),
+            &titles,
+            &turns,
+            Some(&span),
+        );
+        assert_eq!(
+            prompt,
+            r#"{"already_extracted":["Gamma","Beta","Alpha"],"previous_summary":"s1","session":{"harness":"claude","repo":"github.com/acme/widgets","started_at":"2026-12-01T10:00:00Z"},"task":"extract","turns":[{"at":"2026-12-01T10:00:01Z","author":"user","text":"We ship on Mondays.","turn":0},{"at":"2026-12-01T10:00:02Z","author":"assistant","text":"Noted: the staging DB needs a migration.","turn":1}]}"#
+        );
+    }
+
+    #[test]
     fn plan_part_fits_the_budget_and_takes_at_least_one_turn() {
         let turns: Vec<PartTurn> = (0..3).map(|index| plain_turn(index, 400)).collect();
         let two_turns = turn_cost(&turns[0]) + turn_cost(&turns[1]) + 10;
