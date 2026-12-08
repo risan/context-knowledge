@@ -140,9 +140,10 @@ pub async fn claim(
     let settings = Arc::clone(&state.jobs);
     let providers = request.providers;
     let worker = device.name;
+    // The budget counts from the request, not from when a blocking thread is free.
+    let deadline = std::time::Instant::now() + state.prepare_budget;
     let prepare_state = state.clone();
     let step = tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + prepare_state.prepare_budget;
         run_prepared(
             &prepare_state.store,
             Some(deadline),
@@ -172,8 +173,8 @@ pub async fn submit(
     let prepare_state = state.clone();
     let lease = result.lease.clone();
     let output = result.output.clone();
+    let deadline = std::time::Instant::now() + state.prepare_budget;
     let outcome = tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + prepare_state.prepare_budget;
         run_prepared(
             &prepare_state.store,
             Some(deadline),
