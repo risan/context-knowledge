@@ -679,7 +679,7 @@ pub fn run(
         let overlapping_findings = Arc::clone(&overlapping_findings);
         std::thread::spawn(move || {
             let mut worker_tally = WorkerTally::default();
-            let mut claims = 0_usize;
+            let mut claims = first_claim_number();
             while !stop.load(Ordering::SeqCst) {
                 let request = ClaimRequest {
                     providers: vec![ProviderOffer {
@@ -687,7 +687,7 @@ pub fn run(
                         max_input_chars: 32_000,
                     }],
                 };
-                match client.claim_step(&request) {
+                match resend_while_preparing(&stop, || client.claim_step(&request)) {
                     Ok(response) => {
                         let Some(claimed_step) = response.step else {
                             sleep_slices(&stop, 200);
@@ -726,13 +726,13 @@ pub fn run(
                             }
                         };
                         let was_measuring = measuring.load(Ordering::SeqCst);
-                        let result = client.submit_step(
-                            claimed_step.job,
-                            &StepResult {
-                                lease: claimed_step.lease,
-                                output,
-                            },
-                        );
+                        let step_result = StepResult {
+                            lease: claimed_step.lease,
+                            output,
+                        };
+                        let result = resend_while_preparing(&stop, || {
+                            client.submit_step(claimed_step.job, &step_result)
+                        });
                         if was_measuring
                             && measuring.load(Ordering::SeqCst)
                             && step_findings > 0
@@ -946,6 +946,33 @@ pub fn bench_judge_output(prompt: &str) -> Result<String, String> {
     Ok(serde_json::json!({"decisions": decisions}).to_string())
 }
 
+/// Sends a claim or submit again after 200 ms while the server answers
+/// `preparing` (D38, D39); that answer is not a worker error.
+pub fn resend_while_preparing<T>(
+    stop: &AtomicBool,
+    mut call: impl FnMut() -> Result<T, ClientError>,
+) -> Result<T, ClientError> {
+    loop {
+        match call() {
+            Err(ClientError::Preparing(_)) if !stop.load(Ordering::SeqCst) => {
+                sleep_slices(stop, 200);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Claim numbers start from the run's start time, so a later run against the
+/// same job submits new, unprepared finding texts (D39).
+fn first_claim_number() -> usize {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+
+    usize::try_from(millis).unwrap_or(0) * 1_000
+}
+
 fn sleep_slices(stop: &AtomicBool, millis: u64) {
     let slices = millis.div_ceil(100);
     for _ in 0..slices {
@@ -1024,8 +1051,9 @@ pub fn r8_shortfalls(report: &BenchReport) -> Vec<String> {
     shortfalls
 }
 
+/// A peak of 0 means the server reported no memory; unknown memory never meets R8.
 pub fn target_met(report: &BenchReport) -> bool {
-    report.p95_ms < R8_P95_MS && report.peak_rss_bytes < R8_PEAK_BYTES
+    report.p95_ms < R8_P95_MS && report.peak_rss_bytes > 0 && report.peak_rss_bytes < R8_PEAK_BYTES
 }
 
 pub fn render(report: &BenchReport) -> String {
@@ -1370,6 +1398,51 @@ mod tests {
         report.p95_ms = 50.0;
         report.peak_rss_bytes = R8_PEAK_BYTES;
         assert!(!target_met(&report));
+        report.peak_rss_bytes = 0;
+        assert!(!target_met(&report));
+    }
+
+    #[test]
+    fn preparing_answers_are_resent_not_counted() {
+        let stop = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = resend_while_preparing(&stop, || {
+            calls += 1;
+            if calls < 3 {
+                Err(ClientError::Preparing("still embedding".to_string()))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.unwrap(), 3);
+
+        let rejected: Result<(), ClientError> = resend_while_preparing(&stop, || {
+            Err(ClientError::Rejected {
+                status: 503,
+                message: "busy".to_string(),
+            })
+        });
+        assert!(matches!(rejected, Err(ClientError::Rejected { .. })));
+
+        stop.store(true, Ordering::SeqCst);
+        let stopped: Result<(), ClientError> = resend_while_preparing(&stop, || {
+            Err(ClientError::Preparing("still embedding".to_string()))
+        });
+        assert!(matches!(stopped, Err(ClientError::Preparing(_))));
+    }
+
+    #[test]
+    fn later_runs_number_their_claims_after_earlier_ones() {
+        let first = first_claim_number();
+        std::thread::sleep(Duration::from_millis(2));
+        let second = first_claim_number();
+        // A run makes far fewer than 1 000 claims, so two runs never share a title.
+        assert!(second >= first + 1_000, "{first} {second}");
+        let words = vec!["alpha".to_string(), "beta".to_string()];
+        assert_ne!(
+            bench_extract_output(1, 7, first + 1, &words),
+            bench_extract_output(1, 7, second + 1, &words)
+        );
     }
 
     #[test]
