@@ -216,6 +216,9 @@ pub fn job_candidates(
             results.push(earlier);
         }
     }
+    // Only the equal-key group leaves the ranked lists; a finding in both lists
+    // keeps both scores in the fusion.
+    let equal_group = seen.clone();
 
     let mut keyword = Vec::new();
     let terms = search_terms(&query_text(&query));
@@ -240,19 +243,6 @@ pub fn job_candidates(
 
     let mut vector = Vec::new();
     if let Some(semantic) = semantic.filter(|semantic| semantic.state() == EngineState::Ready) {
-        let mut statement =
-            conn.prepare("SELECT idx, scale, vector FROM temp.job_finding_vectors WHERE idx < ?1")?;
-        let rows = statement.query_map(params![index as i64], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let _ = row?;
-        }
-        drop(statement);
         let query_vector = job_finding_vector(conn, semantic, index)?;
         if let Some(query_vector) = query_vector {
             let mut scored = Vec::new();
@@ -275,7 +265,7 @@ pub fn job_candidates(
                     continue;
                 };
                 let cosine = query_vector.cosine(&embedding);
-                if cosine >= semantic.min_cosine() && !seen.contains(&earlier) {
+                if cosine >= semantic.min_cosine() && !equal_group.contains(&earlier) {
                     scored.push((earlier, cosine));
                 }
             }
@@ -777,6 +767,23 @@ mod tests {
             job_candidates(&store.conn, Some(&semantic), &progress.findings, 1, 5).unwrap(),
             vec![0]
         );
+    }
+
+    #[test]
+    fn job_candidates_fuse_a_finding_found_by_both_lists() {
+        let store = Store::open_in_memory().unwrap();
+        let semantic = semantic(&[&["ship", "deploy"], &["gadget", "widgets"]]);
+        let mut progress = Progress::start(0);
+        finding(&mut progress, "deploy widgets", "deploy widgets");
+        finding(&mut progress, "ship gadget now", "ship gadget now");
+        finding(&mut progress, "ship gadget", "ship gadget");
+
+        fill_job_findings(&store.conn, Some(&semantic), &progress.findings).unwrap();
+        let found = job_candidates(&store.conn, Some(&semantic), &progress.findings, 2, 5).unwrap();
+
+        // Finding 1 shares terms and has a near vector; finding 0 only has the
+        // nearest vector. Both signals of finding 1 count in the fusion.
+        assert_eq!(found, vec![1, 0]);
     }
 
     struct PairEmbedder {
