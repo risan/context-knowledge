@@ -982,6 +982,13 @@ pub(crate) fn claim_consolidation(
                 BatchKind::Expand => ("expand", EXPAND_SYSTEM),
                 BatchKind::Answer => ("answer", ANSWER_SYSTEM),
             };
+            let needed = batch.prompt.chars().count() + system.chars().count() + 40;
+            if needed > max_input_chars {
+                rewind_batch(&mut progress, &batch);
+                progress.batch = None;
+                write_progress(conn, row.id, &progress)?;
+                continue;
+            }
             let step = claim_step(
                 conn,
                 &row,
@@ -2895,6 +2902,28 @@ impl Store {
     }
 }
 
+fn rewind_batch(progress: &mut ConsolidationProgress, batch: &Batch) {
+    match batch.kind {
+        BatchKind::Review => {
+            progress.next_record = batch.start_record;
+        }
+        BatchKind::Answer => {
+            if let Some(index) = batch
+                .items
+                .iter()
+                .filter_map(|item| match item.input {
+                    ItemInput::Query(index) => Some(index),
+                    ItemInput::Record(_) => None,
+                })
+                .min()
+            {
+                progress.next_answer = progress.next_answer.min(index);
+            }
+        }
+        BatchKind::Expand => {}
+    }
+}
+
 fn batch_queries(batch: &Batch) -> impl Iterator<Item = usize> + '_ {
     batch_items_queries(&batch.items)
 }
@@ -3007,25 +3036,7 @@ pub(crate) fn submit_consolidation(
                 now,
             );
         }
-        match batch.kind {
-            BatchKind::Review => {
-                progress.next_record = batch.start_record;
-            }
-            BatchKind::Answer => {
-                if let Some(index) = batch
-                    .items
-                    .iter()
-                    .filter_map(|item| match item.input {
-                        ItemInput::Query(index) => Some(index),
-                        ItemInput::Record(_) => None,
-                    })
-                    .min()
-                {
-                    progress.next_answer = progress.next_answer.min(index);
-                }
-            }
-            BatchKind::Expand => {}
-        }
+        rewind_batch(&mut progress, &batch);
         progress.batch = None;
         write_progress(conn, row.id, &progress)?;
         let step = row.step.clone();

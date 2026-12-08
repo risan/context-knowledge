@@ -1105,6 +1105,75 @@ fn record_changed_during_the_run_is_reviewed_again() {
 }
 
 #[test]
+fn a_replayed_batch_is_checked_against_the_smaller_provider() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy notes")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let settings = settings();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let step = store
+        .claim_step("worker", &offers(), &settings, now)
+        .unwrap()
+        .expect("the first review");
+    assert_eq!(step.step, "review");
+
+    let later = now + Duration::from_secs(2 * settings.step_timeout_secs + 1);
+    store.job_tick(&settings, later).unwrap();
+    let small = vec![ProviderOffer {
+        name: "p".to_string(),
+        max_input_chars: 1_000,
+    }];
+
+    let replayed = store
+        .claim_step("worker", &small, &settings, later)
+        .unwrap();
+
+    if let Some(step) = &replayed {
+        let system = match step.step.as_str() {
+            "review" => ck_review_system(),
+            "expand" => ck_expand_system(),
+            _ => ck_answer_system(),
+        };
+        assert!(
+            step.prompt.chars().count() + system.chars().count() + 40 <= 1_000,
+            "a replayed prompt is over the provider's limit"
+        );
+    }
+    assert!(
+        replayed.is_none(),
+        "the oversized replayed batch was claimed again"
+    );
+}
+
+fn ck_review_system() -> &'static str {
+    crate::consolidate::prompt::REVIEW_SYSTEM
+}
+
+fn ck_expand_system() -> &'static str {
+    crate::consolidate::prompt::EXPAND_SYSTEM
+}
+
+fn ck_answer_system() -> &'static str {
+    crate::consolidate::prompt::ANSWER_SYSTEM
+}
+
+#[test]
 fn provider_failure_applies_nothing() {
     let mut store = Store::open_in_memory().unwrap();
     extract_session(
