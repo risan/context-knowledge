@@ -545,7 +545,9 @@ fn offset(unit: usize) -> usize {
 #[cfg(test)]
 pub(crate) fn tiny_tokenizer_json(pieces: &[(&str, f64)], charsmap: &[(&str, &str)]) -> String {
     let map = tiny_charsmap(charsmap);
-    let mut bytes = (map.units.len() * 4).to_le_bytes().to_vec();
+    // `Charsmap::parse` reads a 4-byte little-endian trie size.
+    let trie_size = u32::try_from(map.units.len() * 4).expect("a tiny trie fits in u32");
+    let mut bytes = trie_size.to_le_bytes().to_vec();
     for unit in &map.units {
         bytes.extend(unit.to_le_bytes());
     }
@@ -690,6 +692,15 @@ mod tests {
 
         let long = tiny_charsmap(&[("abcdef", "X"), ("a", "A")]);
         assert_eq!(long.normalize("abcdef"), "Abcdef");
+    }
+
+    #[test]
+    fn serialized_charsmap_normalizes() {
+        let text = tiny_tokenizer_json(&[("\u{2581}a", -1.0)], &[("A", "a")]);
+        let model = Unigram::from_tokenizer_json(&text, 6).unwrap();
+
+        assert_eq!(model.encode("A", 512), vec![0, 4, 2]);
+        assert_eq!(model.encode("A", 512), model.encode("a", 512));
     }
 
     #[test]
