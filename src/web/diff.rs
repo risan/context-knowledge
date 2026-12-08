@@ -101,6 +101,10 @@ fn time_text(value: Option<Timestamp>) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+fn aliases_text(aliases: &[String]) -> String {
+    serde_json::to_string(aliases).expect("a list of strings serializes")
+}
+
 pub fn field_changes(old: &StoredRecord, new: &StoredRecord) -> Vec<FieldChange> {
     let mut changes = Vec::new();
     let mut compare = |field: &'static str, old_value: String, new_value: String| {
@@ -132,10 +136,11 @@ pub fn field_changes(old: &StoredRecord, new: &StoredRecord) -> Vec<FieldChange>
         old.state.status.as_str().to_string(),
         new.state.status.as_str().to_string(),
     );
+    // A JSON list keeps ["a", "b"] apart from ["a, b"]; a joined string would not.
     compare(
         "aliases",
-        old.state.content.aliases.join(", "),
-        new.state.content.aliases.join(", "),
+        aliases_text(&old.state.content.aliases),
+        aliases_text(&new.state.content.aliases),
     );
     compare(
         "valid_from",
@@ -316,6 +321,22 @@ mod tests {
             .unwrap();
         assert_eq!(title.old, "Old");
         assert_eq!(title.new, "New");
+    }
+
+    #[test]
+    fn alias_change_is_listed_even_when_the_joined_text_is_equal() {
+        let mut old = record("Same", "body", 1);
+        old.state.content.aliases = vec!["a".to_string(), "b".to_string()];
+        let mut new = record("Same", "body", 2);
+        new.state.content.aliases = vec!["a, b".to_string()];
+
+        let changes = field_changes(&old, &new);
+        let aliases = changes
+            .iter()
+            .find(|change| change.field == "aliases")
+            .expect("the alias change is listed");
+
+        assert_ne!(aliases.old, aliases.new);
     }
 
     #[test]
