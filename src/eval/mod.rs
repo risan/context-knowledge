@@ -16,6 +16,7 @@ use crate::store::{Store, StoredRecord};
 
 const FIXTURE: &str = include_str!("../../eval/fixture.toml");
 const QUESTIONS: &str = include_str!("../../eval/questions.toml");
+const QUESTIONS_V2: &str = include_str!("../../eval/questions-v2.toml");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -291,6 +292,16 @@ pub fn fixture_histories() -> Result<(Fixture, Vec<RecordHistory>), String> {
 pub fn questions() -> Result<QuestionSet, String> {
     let file: QuestionFile =
         toml::from_str(QUESTIONS).map_err(|error| format!("invalid questions.toml: {error}"))?;
+
+    Ok(QuestionSet {
+        version: file.version,
+        questions: file.questions,
+    })
+}
+
+pub fn questions_v2() -> Result<QuestionSet, String> {
+    let file: QuestionFile = toml::from_str(QUESTIONS_V2)
+        .map_err(|error| format!("invalid questions-v2.toml: {error}"))?;
 
     Ok(QuestionSet {
         version: file.version,
@@ -1180,6 +1191,71 @@ mod tests {
 
         assert!(error.contains("not ready during eval"), "{error}");
         assert!(!error.is_empty());
+    }
+
+    #[test]
+    fn v2_file_is_valid() {
+        let mut store = Store::open_in_memory().unwrap();
+        let fixture = load_fixture(&mut store).unwrap();
+        let v1 = questions().unwrap();
+        let v2 = questions_v2().unwrap();
+        assert_eq!(v2.version, 2);
+        validate(&fixture, &v2).unwrap();
+
+        let paraphrased: Vec<&Question> = v2
+            .questions
+            .iter()
+            .filter(|question| question.kind == QuestionType::Paraphrased)
+            .collect();
+        assert!(paraphrased.len() >= 30, "{}", paraphrased.len());
+        let cross_language: Vec<&&Question> = paraphrased
+            .iter()
+            .filter(|question| {
+                question.lang.is_some_and(|lang| {
+                    matches!(lang, Lang::Id | Lang::Es | Lang::De)
+                        && lang != record_lang(&question.expect)
+                })
+            })
+            .collect();
+        assert!(cross_language.len() >= 12, "{}", cross_language.len());
+        for lang in [Lang::Id, Lang::Es, Lang::De] {
+            assert!(
+                cross_language
+                    .iter()
+                    .any(|question| question.lang == Some(lang)),
+                "the set has no cross-language question in {}",
+                lang.as_str()
+            );
+        }
+        let hold: Vec<&&Question> = paraphrased
+            .iter()
+            .filter(|question| question.split == Some(Split::Hold))
+            .collect();
+        assert!(hold.len() >= 15, "{}", hold.len());
+        assert!(
+            hold.iter()
+                .all(|question| question.origin == Some(Origin::New)),
+            "a HOLD question was reused from v1"
+        );
+        for question in &v2.questions {
+            assert!(question.split.is_some(), "{:?}", question.text);
+            assert!(question.origin.is_some(), "{:?}", question.text);
+        }
+        for old in v1
+            .questions
+            .iter()
+            .filter(|question| question.kind != QuestionType::Paraphrased)
+        {
+            assert!(
+                v2.questions.iter().any(|question| {
+                    same_question(question, old)
+                        && question.split == Some(Split::Tune)
+                        && question.origin == Some(Origin::V1)
+                }),
+                "the v1 question {:?} is missing from v2",
+                old.text
+            );
+        }
     }
 
     fn synthetic(kind: QuestionType, text: &str, expect: &str) -> Question {
