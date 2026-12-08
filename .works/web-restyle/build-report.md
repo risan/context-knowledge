@@ -1,0 +1,29 @@
+# Build report — dense, easy-to-navigate web pages
+
+Contract: `.works/web-restyle/brief.md`
+Plan: `.works/web-restyle/plan.md`
+
+## S1 — Fixture, demo seeder and page-weight probe [AC5, AC6, support]
+
+Files:
+- `tests/web_demo.rs` (new): `demo_fixture_reaches_every_page_state`, the
+  `#[ignore]` `seed_web_demo` and `records_page_weight` tests.
+
+Tests added:
+- `demo_fixture_reaches_every_page_state` — seeds the full synthetic fixture and
+  asserts Next paging, search, the failed correction's Retry after a 30-day
+  tick, four History version links, the indented body line, both link
+  directions, the conflict panel, the diff, the edit page, the run index, the
+  run report (revert form, blocked "changed since the run" change, diff link)
+  and the 400 error page.
+- `seed_web_demo` (`#[ignore]`) — writes the isolated demo directory.
+- `records_page_weight` (`#[ignore]`) — prints the 50-row `/records` body size.
+
+Page weight before (`N`): **17,896 bytes**.
+`git diff --quiet b821974 HEAD -- src/web` → `web-at-baseline` (S1 changed no
+`src/` file). Branch base commit: `b821974`.
+
+Deviations from the plan:
+- `Demo` also carries `target` and `back_link` (the two related-record ids). The
+  plan's marker check needs those ids, and the plan's field list did not expose
+  them; the other fields are as specified.
