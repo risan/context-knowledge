@@ -351,11 +351,12 @@ impl Store {
         let vector: Vec<String> = self
             .semantic
             .as_ref()
-            .map(|semantic| semantic.nearest(query, FUSED_CANDIDATES, &accept))
+            .map(|semantic| semantic.nearest(query, FUSED_CANDIDATES + seen.len(), &accept))
             .unwrap_or_default()
             .into_iter()
             .map(|(id, _)| id)
             .filter(|id| !seen.contains(id) && !exact.contains(id))
+            .take(FUSED_CANDIDATES)
             .collect();
 
         let mut rows = CandidateRows {
@@ -421,7 +422,9 @@ impl Store {
                 params.history as i64,
                 now.to_string(),
                 REPO_BOOST,
-                FUSED_CANDIDATES as i64
+                // `seen` holds the exact ids too; the rows it leaves out are
+                // refilled, so the budget goes to new records (C5).
+                (FUSED_CANDIDATES + seen.len()) as i64
             ],
             |row| row.get::<_, String>(0),
         )?;
@@ -430,15 +433,17 @@ impl Store {
             found.push(row?);
         }
         drop(statement);
+        let mut added = 0;
         for id in found {
             if seen.contains(&id) {
                 hints.insert(id, expression.to_string());
                 continue;
             }
-            if exact.contains(&id) {
+            if exact.contains(&id) || added == FUSED_CANDIDATES {
                 continue;
             }
             if !expressions.contains_key(&id) {
+                added += 1;
                 expressions.insert(id.clone(), expression.to_string());
                 keyword.push(id);
             }
@@ -1198,6 +1203,58 @@ mod tests {
             .unwrap();
 
         assert_eq!(rows.current.len(), FUSED_CANDIDATES);
+    }
+
+    #[test]
+    fn seen_ids_leave_the_budget_to_new_records() {
+        let mut store = Store::open_in_memory().unwrap();
+        // The seen records rank first, so a fixed limit would return only them.
+        let seen: std::collections::HashSet<String> = (0..FUSED_CANDIDATES)
+            .map(|index| {
+                create(
+                    &mut store,
+                    &format!("Alpha alpha seen {index}"),
+                    "short",
+                    "global",
+                )
+                .id
+            })
+            .collect();
+        let fresh: std::collections::HashSet<String> = (0..10)
+            .map(|index| {
+                create(
+                    &mut store,
+                    &format!("Alpha note {index}"),
+                    "long text",
+                    "global",
+                )
+                .id
+            })
+            .collect();
+        for index in 0..500 {
+            create(&mut store, &format!("Other {index}"), "unrelated", "global");
+        }
+        let terms = search_terms("alpha");
+        let or_terms = store.or_terms(&terms, OR_TERM_MAX_DOCS).unwrap();
+        let query = crate::embedding::Embedding::from_f32(&[1.0, 0.0]).unwrap();
+
+        let rows = store
+            .group_candidates(
+                &params("alpha", None),
+                &query,
+                &terms,
+                &or_terms,
+                Freshness::Current,
+                model::now(),
+                &seen,
+                &std::collections::HashSet::new(),
+                &mut std::collections::HashMap::new(),
+            )
+            .unwrap();
+
+        let ids: std::collections::HashSet<String> =
+            rows.current.into_iter().map(|row| row.id).collect();
+        assert_eq!(ids, fresh);
     }
 
     #[test]
