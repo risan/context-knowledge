@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Harness, RecordContent, Source, Status, Turn};
 
+/// Most touched-repository identities one upload may carry (R3).
+pub const MAX_TOUCHED_REPOS: usize = 20;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatedBy {
     pub device: Option<String>,

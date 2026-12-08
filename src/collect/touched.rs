@@ -2,6 +2,94 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::collect::state::Position;
+use crate::model::Harness;
+
+/// Per-session touched-repository counts, kept in client state (D3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Touched {
+    pub position: Position,
+    pub delivered: bool,
+    pub rules_key: String,
+    pub repos: Vec<TouchedRepo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TouchedRepo {
+    pub identity: String,
+    pub refs: i64,
+    pub first_seen: i64,
+}
+
+impl Touched {
+    pub fn start(harness: Harness, rules_key: &str) -> Touched {
+        Touched {
+            position: Position::start(harness),
+            delivered: false,
+            rules_key: rules_key.to_string(),
+            repos: Vec::new(),
+        }
+    }
+
+    /// Adds one tool call's identities: one reference per repository per call.
+    /// Returns whether anything changed.
+    pub fn add_call(&mut self, identities: &[String]) -> bool {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut changed = false;
+        for identity in identities {
+            if seen.contains(&identity.as_str()) {
+                continue;
+            }
+            seen.push(identity.as_str());
+            changed = true;
+            match self
+                .repos
+                .iter_mut()
+                .find(|repo| &repo.identity == identity)
+            {
+                Some(repo) => repo.refs += 1,
+                None => self.repos.push(TouchedRepo {
+                    identity: identity.clone(),
+                    refs: 1,
+                    first_seen: self.repos.len() as i64,
+                }),
+            }
+        }
+        if changed {
+            self.delivered = false;
+        }
+
+        changed
+    }
+
+    /// The session's own repository first, then by references (descending) and
+    /// first appearance, at most [`crate::api::MAX_TOUCHED_REPOS`] entries.
+    pub fn ranked(&self, own: Option<&str>, excluded: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut list = Vec::new();
+        if let Some(own) = own {
+            list.push(own.to_string());
+        }
+        let mut ordered: Vec<&TouchedRepo> = self.repos.iter().collect();
+        ordered.sort_by(|left, right| {
+            right
+                .refs
+                .cmp(&left.refs)
+                .then_with(|| left.first_seen.cmp(&right.first_seen))
+        });
+        for repo in ordered {
+            if list.len() >= crate::api::MAX_TOUCHED_REPOS {
+                break;
+            }
+            if Some(repo.identity.as_str()) == own || excluded(&repo.identity) {
+                continue;
+            }
+            list.push(repo.identity.clone());
+        }
+
+        list
+    }
+}
+
 /// Raw path candidates from one tool call's input, in order of appearance and
 /// unresolved (R1).
 pub fn input_candidates(input: &Value) -> Vec<String> {
@@ -201,6 +289,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::model::Harness;
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -349,5 +438,63 @@ mod tests {
             PathBuf::from("/abs/y")
         );
         assert_eq!(lexical(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    fn call(touched: &mut Touched, identities: &[&str]) {
+        let identities: Vec<String> = identities
+            .iter()
+            .map(|identity| identity.to_string())
+            .collect();
+        touched.add_call(&identities);
+    }
+
+    #[test]
+    fn ranking_puts_own_repo_first_then_refs_then_first_seen() {
+        let mut touched = Touched::start(Harness::Claude, "k");
+        call(&mut touched, &["b"]);
+        call(&mut touched, &["c"]);
+        call(&mut touched, &["c"]);
+        call(&mut touched, &["d"]);
+        call(&mut touched, &["b", "c"]);
+
+        assert_eq!(
+            touched.ranked(Some("a"), |_| false),
+            strings(&["a", "c", "b", "d"])
+        );
+    }
+
+    #[test]
+    fn one_reference_per_repo_per_call() {
+        let mut touched = Touched::start(Harness::Claude, "k");
+        call(&mut touched, &["x", "x", "x"]);
+
+        assert_eq!(touched.repos.len(), 1);
+        assert_eq!(touched.repos[0].refs, 1);
+    }
+
+    #[test]
+    fn ranking_skips_excluded_and_caps_at_twenty() {
+        let mut touched = Touched::start(Harness::Claude, "k");
+        let identities: Vec<String> = (0..25)
+            .map(|index| format!("github.com/acme/r{index:02}"))
+            .collect();
+        touched.add_call(&identities);
+
+        let ranked = touched.ranked(Some("github.com/acme/own"), |identity| {
+            identity == "github.com/acme/r03"
+        });
+
+        assert_eq!(ranked.len(), 20);
+        assert_eq!(ranked[0], "github.com/acme/own");
+        assert!(!ranked.iter().any(|identity| identity == "github.com/acme/r03"));
+    }
+
+    #[test]
+    fn add_call_reports_change() {
+        let mut touched = Touched::start(Harness::Claude, "k");
+        assert!(!touched.add_call(&[]));
+        assert!(touched.add_call(&["a".to_string()]));
+        assert!(touched.add_call(&["a".to_string()]));
+        assert!(!touched.delivered);
     }
 }
