@@ -5816,13 +5816,56 @@ mod tests {
             quotes: Vec::new(),
             confirmed: false,
         });
+        let in_b = seed_record(
+            &mut store,
+            "Deploy day",
+            "A body.",
+            "github.com/acme/b",
+            Status::Confirmed,
+            T1,
+        );
+        let in_global = seed_record(
+            &mut store,
+            "Deploy day",
+            "A body.",
+            "global",
+            Status::Confirmed,
+            T1,
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO jobs (job_type, state, session_seq, from_turn, to_turn, order_at, step,
+                                   progress, attempts, failures, stats, created_at, updated_at, finished_at)
+                 VALUES ('extraction', 'done', 1, 0, 1, ?1, 'extract', '{}', 1, 0, '{}', ?1, ?1, ?1)",
+                params![T1],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO session_summaries (session_seq, summary, through_turn, record_ids, job_id, updated_at)
+                 VALUES (1, 'earlier', 1, ?1, 1, ?2)",
+                params![
+                    serde_json::to_string(&vec![in_b.id.clone(), in_global.id.clone()]).unwrap(),
+                    T1
+                ],
+            )
+            .unwrap();
+
         let titles = claim_titles(&store.conn, 1, &progress).unwrap();
+
+        let scope = |scope: &str| KnownTitle {
+            title: "Deploy day".to_string(),
+            scope: scope.to_string(),
+        };
         assert_eq!(
             titles,
-            vec![KnownTitle {
-                title: "Deploy day".to_string(),
-                scope: "github.com/acme/a".to_string(),
-            }]
+            vec![
+                scope("github.com/acme/a"),
+                scope("global"),
+                scope("github.com/acme/b")
+            ]
         );
     }
 
@@ -6161,6 +6204,44 @@ mod tests {
                 "{index}"
             );
         }
+    }
+
+    #[test]
+    fn final_check_ignores_new_records_of_other_scopes() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("hello")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let row = load_job(&store.conn, 1).unwrap().unwrap();
+        let session = load_session(&store.conn, row.session_seq.unwrap())
+            .unwrap()
+            .unwrap();
+        let mut progress = Progress::start(0);
+        progress.findings.push(scoped_finding(
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+            "github.com/acme/a",
+        ));
+        progress.decided.push(None);
+        progress.judged_against.push(None);
+        progress.judged_earlier.push(None);
+        decide(&store.conn, None, &mut progress).unwrap();
+        assert_eq!(progress.decided, vec![Some(Decision::New)]);
+
+        seed_record(
+            &mut store,
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+            "global",
+            Status::Confirmed,
+            T1,
+        );
+        let outcome =
+            final_check(&store.conn, None, &row, &mut progress, &session, at(T3)).unwrap();
+
+        assert!(matches!(outcome, CheckOutcome::Done { .. }));
+        assert_eq!(progress.rejudges, 0);
+        assert_eq!(progress.decided, vec![Some(Decision::New)]);
     }
 
     #[test]

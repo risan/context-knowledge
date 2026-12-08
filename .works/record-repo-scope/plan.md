@@ -826,6 +826,8 @@ the code enforces this order.
 
 ## Changes after build
 - check: `similar::job_candidates` counts the keyword `limit` over same-scope rows before the `seen` check (D12 wording), so single-scope sessions keep today's keyword window.
+- check: `RepoFinder::identity` rechecks the path exclusions on the existing ancestor directory and on the git toplevel it finds (a symlink followed by a missing component and `..` reached an excluded repository the written, lexical and resolved forms of the candidate hid); regression cases added to `repo_finder_maps_paths_to_repo_identities`.
+- check: `offered_prefix` measures the rendered prompt by its character count (D9), not by `json_chars` of the already-rendered JSON string, which double-escaped the turns and dropped every repository choice when the part filled the budget; the control-character claim test accepts progress by `next_char` as well as `next_turn`.
 
 ## Review round 1 — 2026-12-09
 - Accepted (Major): substring `survives` let a duplicate of a redacted path elsewhere in the call rescue it. D1 now counts a call only when cleaning left its whole turn text unchanged; `survives` removed; S8 adds `calls_count_only_when_cleaning_left_them_unchanged` and the duplicate-text case (`k2`) to the AC2 test.
