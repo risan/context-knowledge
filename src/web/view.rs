@@ -1,6 +1,9 @@
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
-use crate::api::{Direction, MatchKind, RecordView, RelatedItem, SearchHit};
+use crate::api::{
+    Direction, MatchKind, RecordView, RelatedItem, RunReportView, RunSummary, ScheduleStatus,
+    SearchHit,
+};
 use crate::correct::{Marks, Origin, state_fingerprint};
 use crate::model::{Source, Status};
 use crate::store::StoredRecord;
@@ -71,6 +74,7 @@ pub fn layout(
                     header {
                         nav {
                             a href="/records" { "Records" }
+                            a href="/consolidation" { "Consolidation" }
                             form method="post" action="/logout" {
                                 input type="hidden" name="csrf" value=(session.csrf);
                                 button type="submit" { "Log out" }
@@ -766,6 +770,149 @@ pub fn edit_body(
             label { "Valid until (YYYY-MM-DD or RFC 3339)" input name="valid_until" value=(values.valid_until); }
             label { "Body" (textarea("body", &values.body, 12)) }
             button type="submit" { "Save" }
+        }
+    }
+}
+
+pub fn consolidation_list(schedules: &[ScheduleStatus], runs: &[RunSummary]) -> Markup {
+    html! {
+        h1 { "Consolidation" }
+        h2 { "Schedules" }
+        ul {
+            @for schedule in schedules {
+                li { (crate::cli::output::schedule_line(schedule)) }
+            }
+        }
+        h2 { "Runs" }
+        @if runs.is_empty() {
+            p { "No runs yet." }
+        } @else {
+            table {
+                thead {
+                    tr { th { "Run" } th { "State" } th { "Created" } th { "Changes" } th { "Gaps" } th { "Checks" } }
+                }
+                tbody {
+                    @for run in runs {
+                        tr {
+                            td { a href=(format!("/consolidation/{}", run.run)) { (run.run) } }
+                            td { (run.state.as_str()) }
+                            td { (run.created_at) }
+                            td { (run.changes) }
+                            td { (run.gaps) }
+                            td { (run.checks) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn consolidation_report(
+    report: &RunReportView,
+    changed: &std::collections::BTreeMap<i64, bool>,
+    csrf: &str,
+) -> Markup {
+    html! {
+        h1 { "Consolidation run " (report.summary.run) }
+        p {
+            (report.summary.state.as_str()) " at " (report.summary.created_at) ": "
+            (report.summary.changes) " changes, " (report.summary.gaps) " gaps, "
+            (report.summary.checks) " checks, " (report.summary.conflicts) " conflicts"
+        }
+        @if let Some(error) = &report.summary.last_error {
+            p class="error" { (error) }
+        }
+        h2 { "Changes" }
+        @if report.changes.is_empty() {
+            p { "No changes." }
+        } @else {
+            table {
+                thead {
+                    tr { th { "Change" } th { "Record" } th { "Version" } th { "Operations" } th { "Revert" } }
+                }
+                tbody {
+                    @for change in &report.changes {
+                        tr {
+                            td { (change.seq) }
+                            td {
+                                a href=(format!("/records/{}", change.record)) { (change.title) }
+                                " "
+                                code { (change.record) }
+                            }
+                            td {
+                                @match change.from_version {
+                                    Some(from) => {
+                                        a href=(format!("/records/{}/diff?from={}&to={}", change.record, from, change.to_version)) {
+                                            "v" (from) "→v" (change.to_version)
+                                        }
+                                    }
+                                    None => { "new v" (change.to_version) }
+                                }
+                            }
+                            td {
+                                @for operation in &change.operations {
+                                    div {
+                                        strong { (operation.op) }
+                                        ": " (operation.reason)
+                                        @if !operation.evidence.is_empty() {
+                                            " [" (operation.evidence.join("; ")) "]"
+                                        }
+                                    }
+                                }
+                            }
+                            td {
+                                @if let Some(reverted) = &change.reverted {
+                                    "reverted at " (reverted.at) " by " (reverted.by)
+                                } @else if changed.get(&change.seq).copied().unwrap_or(false) {
+                                    "changed since the run"
+                                } @else {
+                                    form method="post"
+                                        action=(format!("/consolidation/{}/changes/{}/revert", report.summary.run, change.seq)) {
+                                        input type="hidden" name="csrf" value=(csrf);
+                                        button type="submit" { "Revert this change" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            form method="post" action=(format!("/consolidation/{}/revert", report.summary.run)) {
+                input type="hidden" name="csrf" value=(csrf);
+                button type="submit" { "Revert the whole run" }
+            }
+        }
+        @if !report.gaps.is_empty() {
+            h2 { "Knowledge gaps" }
+            ul {
+                @for gap in &report.gaps {
+                    li { (gap.query) " (" (crate::cli::output::gap_scope(gap)) ")" }
+                }
+            }
+        }
+        @if !report.checks.is_empty() {
+            h2 { "Checks" }
+            ul {
+                @for check in &report.checks {
+                    li {
+                        "job " (check.job) " record " (check.record) " " (check.repo) ": "
+                        (check.outcome.clone().unwrap_or_else(|| check.step.clone()))
+                    }
+                }
+            }
+        }
+        @if !report.conflicts.is_empty() {
+            h2 { "Conflicts" }
+            ul {
+                @for conflict in &report.conflicts { li { (conflict) } }
+            }
+        }
+        @if !report.notes.is_empty() {
+            h2 { "Notes" }
+            ul {
+                @for note in &report.notes { li { (note) } }
+            }
         }
     }
 }
