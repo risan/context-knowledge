@@ -170,6 +170,10 @@ pub fn list_page(_session: &WebSession, state: &ListState<'_>) -> Markup {
                 "Search"
                 input type="search" name="q" value=(state.q.unwrap_or(""));
             }
+            // The repository chosen in the filter form below scopes the search too.
+            @if let Some(scope) = state.scope {
+                input type="hidden" name="scope" value=(scope);
+            }
             label {
                 input type="checkbox" name="all_repos" value="true" checked[state.all_repos];
                 " all repositories"

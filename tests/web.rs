@@ -523,6 +523,14 @@ fn records_list_filters_by_repo_kind_and_status() {
     let by_scope = web.get(&url_with(&[("scope", "github.com/a/b")]));
     assert!(by_scope.body.contains(&repo));
     assert!(!by_scope.body.contains(&global));
+    assert!(
+        by_scope
+            .body
+            .contains(r#"<input type="hidden" name="scope" value="github.com/a/b">"#),
+        "the search form keeps the chosen repository: {}",
+        by_scope.body
+    );
+    assert!(!default.body.contains(r#"type="hidden" name="scope""#));
 
     let by_kind = web.get(&url_with(&[("kind", "decision")]));
     assert!(by_kind.body.contains(&global));
