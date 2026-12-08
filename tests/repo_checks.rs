@@ -532,6 +532,24 @@ fn gather_runs_no_configured_helpers() {
     let server = TestServer::start();
     let root = server.root().to_path_buf();
     let (_bare, clone) = git_fixture(&root.join("fixture"));
+    // origin/HEAD becomes a "signed" commit: a crafted gpgsig header, no real gpg.
+    let tree = git(&root, &clone, &["rev-parse", "refs/remotes/origin/main^{tree}"]);
+    let parent = git(&root, &clone, &["rev-parse", "refs/remotes/origin/main"]);
+    let commit_text = format!(
+        "tree {tree}\nparent {parent}\n\
+         author Fixture <fixture@example.com> 1765000000 +0000\n\
+         committer Fixture <fixture@example.com> 1765000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEEnotarealsignature\n -----END PGP SIGNATURE-----\n\n\
+         signed commit\n"
+    );
+    let commit_file = root.join("signed-commit.txt");
+    std::fs::write(&commit_file, commit_text).unwrap();
+    let signed = git(
+        &root,
+        &clone,
+        &["hash-object", "-t", "commit", "-w", commit_file.to_str().unwrap()],
+    );
+    git(&root, &clone, &["update-ref", "refs/remotes/origin/main", &signed]);
     let marker = root.join("helper-ran");
     let stub = root.join("stub.sh");
     std::fs::write(
@@ -560,7 +578,7 @@ fn gather_runs_no_configured_helpers() {
         &["config", "core.pager", stub.to_str().unwrap()],
     );
     let record = seed_repo_record(&server, "Port", "The API listens on port 7878.");
-    enqueue_gather(&server, &record, &["7878"], &["config.toml"]);
+    let job = enqueue_gather(&server, &record, &["7878"], &["config.toml"]);
     write_client_config(
         &root,
         &format!("[checks]\nrepos = [\"{}\"]\n", clone.display()),
@@ -574,6 +592,14 @@ fn gather_runs_no_configured_helpers() {
     );
 
     assert!(!marker.exists(), "a configured git helper ran");
+    let evidence = &job_progress(&server, job)["evidence"];
+    assert_eq!(evidence["commit"], signed.as_str());
+    assert_eq!(
+        evidence["committed_at"],
+        jiff::Timestamp::from_second(1_765_000_000)
+            .unwrap()
+            .to_string()
+    );
 }
 
 #[test]
