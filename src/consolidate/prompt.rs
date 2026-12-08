@@ -263,10 +263,20 @@ pub fn pack_review(
     })
 }
 
+/// The one query a batch could not ask with all its candidates: `asked` of
+/// `total` were kept because the query was alone in an empty batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CutQuery {
+    pub query: usize,
+    pub asked: usize,
+    pub total: usize,
+}
+
 pub struct QueryPack {
     pub prompt: String,
     pub handles: BTreeMap<String, Base>,
     pub items: Vec<BatchItem>,
+    pub cut: Option<CutQuery>,
 }
 
 pub fn pack_queries(
@@ -283,6 +293,7 @@ pub fn pack_queries(
     let mut items: Vec<Value> = Vec::new();
     let mut batches: Vec<BatchItem> = Vec::new();
     let mut handles: BTreeMap<String, Base> = BTreeMap::new();
+    let mut cut: Option<CutQuery> = None;
     let mut next_record = 1usize;
 
     for (index, (query_index, text, records)) in queries.iter().enumerate() {
@@ -309,16 +320,17 @@ pub fn pack_queries(
             continue;
         }
 
+        let total = records.len().min(QUERY_CANDIDATES);
         let mut candidate_handles: Vec<(String, Base, Value)> = Vec::new();
         for record in records.iter().take(QUERY_CANDIDATES) {
             let handle = format!("r{}", next_record + candidate_handles.len());
-            let (value, cut) = record_json(&handle, record);
+            let (value, truncated) = record_json(&handle, record);
             candidate_handles.push((
                 handle.clone(),
                 Base {
                     id: record.id.clone(),
                     key: super::claim_key(&record.state),
-                    cut,
+                    cut: truncated,
                 },
                 value,
             ));
@@ -336,10 +348,22 @@ pub fn pack_queries(
                 fitted = true;
                 break;
             }
+            if !batches.is_empty() {
+                // The batch already holds a query: defer this one whole, so the
+                // batch stays a prefix and nothing is asked with fewer candidates.
+                break;
+            }
             candidate_handles.pop();
         }
         if !fitted {
             break;
+        }
+        if candidate_handles.len() < total {
+            cut = Some(CutQuery {
+                query: *query_index,
+                asked: candidate_handles.len(),
+                total,
+            });
         }
 
         let mut item_handles = vec![query_handle];
@@ -370,6 +394,7 @@ pub fn pack_queries(
         prompt,
         handles,
         items: batches,
+        cut,
     })
 }
 
@@ -525,5 +550,80 @@ mod tests {
         assert_eq!(message["queries"].as_array().unwrap().len(), 2);
         assert_eq!(pack.items.len(), 2);
         assert!(pack.prompt.chars().count() + ANSWER_SYSTEM.chars().count() <= 32_000);
+    }
+
+    fn long_candidates() -> Vec<StoredRecord> {
+        (0..15)
+            .map(|index| record(&format!("r{index:09}"), "Candidate", &"x".repeat(1_500)))
+            .collect()
+    }
+
+    fn three_queries<'a>(
+        records: &'a [StoredRecord],
+        texts: &'a [&'a str; 3],
+    ) -> Vec<(usize, &'a str, Vec<&'a StoredRecord>)> {
+        (0..3)
+            .map(|index| {
+                (
+                    index,
+                    texts[index],
+                    records[index * 5..index * 5 + 5].iter().collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_query_that_does_not_fit_whole_waits_for_the_next_batch() {
+        let records = long_candidates();
+        let texts = ["first query", "second query", "third query"];
+        let queries = three_queries(&records, &texts);
+        let two = pack_queries(BatchKind::Answer, &queries[..2], 1_000_000)
+            .unwrap()
+            .prompt
+            .chars()
+            .count();
+        let three = pack_queries(BatchKind::Answer, &queries[..3], 1_000_000)
+            .unwrap()
+            .prompt
+            .chars()
+            .count();
+        let max = ANSWER_SYSTEM.chars().count() + 40 + (two + three) / 2;
+
+        let pack = pack_queries(BatchKind::Answer, &queries, max).unwrap();
+
+        assert_eq!(pack.items.len(), 2, "the third query is deferred whole");
+        assert_eq!(pack.handles.len(), 10, "both packed queries keep five");
+        assert_eq!(pack.cut, None);
+        let pack = pack_queries(BatchKind::Answer, &queries[2..], max).unwrap();
+        assert_eq!(pack.items.len(), 1);
+        assert_eq!(pack.handles.len(), 5, "the next batch asks all five");
+        assert_eq!(pack.cut, None);
+    }
+
+    #[test]
+    fn a_query_too_large_alone_is_cut_and_says_how_many() {
+        let records = long_candidates();
+        let texts = ["first query", "second query", "third query"];
+        let queries = three_queries(&records, &texts);
+        let one = pack_queries(BatchKind::Answer, &queries[..1], 1_000_000)
+            .unwrap()
+            .prompt
+            .chars()
+            .count();
+        let max = ANSWER_SYSTEM.chars().count() + 40 + one - 1;
+
+        let pack = pack_queries(BatchKind::Answer, &queries[..1], max).unwrap();
+
+        assert_eq!(pack.items.len(), 1);
+        assert_eq!(pack.handles.len(), 4);
+        assert_eq!(
+            pack.cut,
+            Some(CutQuery {
+                query: 0,
+                asked: 4,
+                total: 5,
+            })
+        );
     }
 }

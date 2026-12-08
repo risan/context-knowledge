@@ -1120,6 +1120,20 @@ pub(crate) fn claim_consolidation(
                 progress.next_answer = work[0].0 + 1;
                 continue;
             };
+            if let Some(cut) = pack.cut {
+                let note = format!(
+                    "query {:?} was asked with {} of {} candidates; {} left out to fit the prompt",
+                    progress.queries[cut.query].text,
+                    cut.asked,
+                    cut.total,
+                    cut.total - cut.asked
+                );
+                if !progress.notes.contains(&note) {
+                    // A cut is bounded by MAX_RUN_QUERIES and the report must say
+                    // what was left out, so the notes cap does not apply.
+                    progress.notes.push(note);
+                }
+            }
             // A batch is a prefix of the work, so the queries after it are
             // collected again for the next batch.
             if let Some(last) = batch_items_queries(&pack.items).max() {

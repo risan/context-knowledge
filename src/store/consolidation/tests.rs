@@ -4283,6 +4283,286 @@ fn a_bound_run_lists_the_passages_its_next_claim_searches() {
     assert!(claimed.is_ok(), "{claimed:?}");
 }
 
+fn long_topic_records(store: &mut Store, count: usize, now: Timestamp) {
+    for index in 0..count {
+        let body = format!(
+            "topicword {index} {}",
+            "lorem ipsum dolor sit amet ".repeat(80)
+        );
+        make_record(
+            store,
+            &format!("Topic {index}"),
+            &body[..1_500],
+            "global",
+            Status::Unverified,
+            Vec::new(),
+            now,
+            None,
+        );
+    }
+}
+
+fn long_topic_queries(store: &mut Store, count: usize) {
+    for index in 0..count {
+        store
+            .conn
+            .execute(
+                "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+                 VALUES (?1, NULL, 0, 0, 'laptop', ?2)",
+                params![format!("topicword question {index}"), T0],
+            )
+            .unwrap();
+    }
+}
+
+fn answer_candidates(prompt: &str) -> Vec<(String, Vec<Value>)> {
+    let message: Value = serde_json::from_str(prompt).unwrap();
+    message["queries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|query| {
+            (
+                query["text"].as_str().unwrap().to_string(),
+                query["candidates"].as_array().cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn first_candidate_answers(prompt: &str) -> String {
+    let message: Value = serde_json::from_str(prompt).unwrap();
+    let answers: Vec<Value> = message["queries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|query| {
+            let candidate = &query["candidates"].as_array().unwrap()[0];
+
+            json!({"query": query["handle"], "record": candidate["handle"], "reason": "same topic"})
+        })
+        .collect();
+
+    json!({"answers": answers}).to_string()
+}
+
+#[test]
+fn deferred_queries_are_asked_later_with_all_their_candidates() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    long_topic_records(&mut store, 8, now);
+    long_topic_queries(&mut store, 8);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let answer_steps = std::cell::RefCell::new(0);
+    let counts = std::cell::RefCell::new(Vec::new());
+
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" | "expand" => "{}".to_string(),
+        "answer" => {
+            *answer_steps.borrow_mut() += 1;
+            for (text, candidates) in answer_candidates(&step.prompt) {
+                asked.borrow_mut().push(text);
+                counts.borrow_mut().push(candidates.len());
+            }
+
+            first_candidate_answers(&step.prompt)
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    assert!(
+        answer_steps.into_inner() >= 2,
+        "the queries fit one batch; the test proves nothing"
+    );
+    let expected: Vec<String> = (0..8)
+        .map(|index| format!("topicword question {index}"))
+        .collect();
+    assert_eq!(
+        asked.into_inner(),
+        expected,
+        "a query was skipped, repeated or asked past a deferral"
+    );
+    assert!(
+        counts.into_inner().iter().all(|count| *count == 5),
+        "a query lost its candidates"
+    );
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(report.gaps.is_empty(), "{:?}", report.gaps);
+}
+
+#[test]
+fn a_deferred_query_survives_lease_replay_and_stale_recompute() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    long_topic_records(&mut store, 8, now);
+    long_topic_queries(&mut store, 8);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let settings = settings();
+    let offers = offers();
+    let mut submitted = Vec::new();
+
+    let (step, chosen_title) = loop {
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .expect("the run continues");
+        if step.step != "answer" {
+            let output = "{}".to_string();
+            store
+                .submit_step(step.job, &step.lease, &output, &settings, now)
+                .unwrap();
+            continue;
+        }
+        let chosen = answer_candidates(&step.prompt)
+            .into_iter()
+            .find(|(text, _)| text == "topicword question 0")
+            .map(|(_, candidates)| candidates[0]["title"].as_str().unwrap().to_string())
+            .expect("the first batch asks query 0");
+        break (step, chosen);
+    };
+    submitted.push(step.prompt.clone());
+    store
+        .submit_step(
+            step.job,
+            &step.lease,
+            &first_candidate_answers(&step.prompt),
+            &settings,
+            now,
+        )
+        .unwrap();
+    let chosen = record_by_title(&store, &chosen_title);
+    rewrite(&mut store, &chosen.id, |state| {
+        state.content.body.push_str(" edited");
+    });
+
+    let second = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .expect("the deferred batch is next");
+    assert_eq!(second.step, "answer");
+    let first_text = answer_candidates(&second.prompt)[0].0.clone();
+    assert_eq!(
+        first_text, "topicword question 3",
+        "packing moved past a deferral"
+    );
+    let later = now + Duration::from_secs(121);
+    let replayed = store
+        .claim_step("worker", &offers, &settings, later)
+        .unwrap()
+        .expect("the expired lease is replayed");
+    assert_eq!(replayed.prompt, second.prompt, "the batch was rewritten");
+    assert_eq!(replayed.step, "answer");
+
+    let mut pending = Some(replayed);
+    while let Some(step) = pending {
+        if step.step == "answer" {
+            assert!(
+                answer_candidates(&step.prompt)
+                    .iter()
+                    .all(|(_, candidates)| candidates.len() == 5),
+                "a submitted answer prompt lost candidates"
+            );
+            submitted.push(step.prompt.clone());
+        }
+        let output = match step.step.as_str() {
+            "review" | "expand" => "{}".to_string(),
+            "answer" => first_candidate_answers(&step.prompt),
+            other => panic!("unexpected step {other}"),
+        };
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, later)
+            .unwrap();
+        pending = store
+            .claim_step("worker", &offers, &settings, later)
+            .unwrap();
+    }
+
+    assert!(
+        submitted.len() > 3,
+        "the stale answer did not cause a second answer pass"
+    );
+    for index in 0..8 {
+        let alias = format!("topicword question {index}");
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM record_aliases WHERE alias_norm = ?1",
+                [&alias],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{alias} was applied {count} times");
+    }
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(report.gaps.is_empty(), "{:?}", report.gaps);
+}
+
+#[test]
+fn a_query_too_large_alone_is_reported_with_its_left_out_candidates() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    long_topic_records(&mut store, 5, now);
+    long_topic_queries(&mut store, 1);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let settings = settings();
+    let small = vec![ProviderOffer {
+        name: "p".to_string(),
+        max_input_chars: 6_000,
+    }];
+    let mut asked = None;
+    loop {
+        let Some(step) = store.claim_step("worker", &small, &settings, now).unwrap() else {
+            break;
+        };
+        let output = match step.step.as_str() {
+            "review" | "expand" => "{}".to_string(),
+            "answer" => {
+                let queries = answer_candidates(&step.prompt);
+                assert_eq!(queries.len(), 1);
+                let count = queries[0].1.len();
+                assert!((1..5).contains(&count), "the query fit whole");
+                asked = Some(count);
+
+                first_candidate_answers(&step.prompt)
+            }
+            other => panic!("unexpected step {other}"),
+        };
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, now)
+            .unwrap();
+    }
+
+    let asked = asked.expect("the run asked its query");
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let expected = format!(
+        "was asked with {asked} of 5 candidates; {} left out",
+        5 - asked
+    );
+    assert!(
+        report.notes.iter().any(|note| note.contains(&expected)),
+        "{:?}",
+        report.notes
+    );
+    let aliases: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM record_aliases WHERE alias_norm = 'topicword question 0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(aliases, 1, "the query's alias was not applied");
+}
+
 fn run_with_records(store: &mut Store, count: usize, now: Timestamp) -> (i64, Vec<String>) {
     let mut ids = Vec::new();
     let mut texts = Vec::new();
