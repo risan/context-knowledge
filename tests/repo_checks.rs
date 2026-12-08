@@ -299,13 +299,21 @@ fn repo_checks_confirm_only_the_default_branch() {
             |row| row.get(0),
         )
         .unwrap();
+    let progress: Value = serde_json::from_str(&progress).unwrap();
+    let evidence = &progress["evidence"];
+    assert!(evidence["commit"].is_string(), "{progress}");
+    let files = evidence["files"].to_string() + &evidence["matches"].to_string();
     assert!(
-        !progress.contains("redis") || progress.contains("cache"),
-        "feature branch content reached the evidence"
+        files.contains("7878"),
+        "the default branch's config.toml is missing: {evidence}"
     );
     assert!(
-        !progress.contains("dirty"),
-        "uncommitted content reached the evidence"
+        !files.contains("redis"),
+        "feature branch content reached the evidence: {evidence}"
+    );
+    assert!(
+        !files.contains("dirty"),
+        "uncommitted content reached the evidence: {evidence}"
     );
 }
 

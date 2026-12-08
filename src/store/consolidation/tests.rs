@@ -2327,6 +2327,61 @@ fn apply_error_fails_the_run_and_frees_the_queue() {
 }
 
 #[test]
+fn apply_error_at_the_last_submit_fails_only_the_run() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let settings = settings();
+    let step = store
+        .claim_step("worker", &offers(), &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "review");
+    // "Release process" is the durable record a successful run creates.
+    let titles: Vec<&str> = all_titles()
+        .into_iter()
+        .filter(|title| *title != "Release process")
+        .collect();
+    let before: Vec<(String, i64)> = titles
+        .iter()
+        .map(|title| (title.to_string(), record_by_title(&store, title).version))
+        .collect();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER boom BEFORE INSERT ON record_versions
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+
+    let outcome = store
+        .submit_step(
+            step.job,
+            &step.lease,
+            &ac1_review(&step.prompt),
+            &settings,
+            now,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.state, crate::api::JobState::Failed);
+    let (state, error) = run_state(&store, run);
+    assert_eq!(state, "failed");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("apply failed:"), "{error}");
+    assert!(error.contains("boom"), "{error}");
+    assert_eq!(change_rows(&store, run), 0);
+    let after: Vec<(String, i64)> = titles
+        .iter()
+        .map(|title| (title.to_string(), record_by_title(&store, title).version))
+        .collect();
+    assert_eq!(after, before);
+}
+
+#[test]
 fn replace_import_leaves_run_progress_alone() {
     let mut store = Store::open_in_memory().unwrap();
     extract_session(

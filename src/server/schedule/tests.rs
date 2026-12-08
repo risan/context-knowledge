@@ -82,4 +82,36 @@ fn export_messages_are_cleaned() {
     );
     assert!(error.chars().count() <= 500, "{error}");
     assert_eq!(error, clean_message(&error));
+
+    let stdout = stderr.trim_start_matches("ck: git push failed: ");
+    let pushed = temp.path().join("pushed.sh");
+    std::fs::write(
+        &pushed,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' 'pushed to {stdout}' '{}'\nexit 0\n",
+            "x".repeat(600)
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&pushed).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&pushed, permissions).unwrap();
+
+    let message = run_export(&pushed, Path::new("/tmp/x.db"), temp.path(), false, 5).unwrap();
+
+    for forbidden in [
+        "bob",
+        "ghp_",
+        "alice",
+        "hunter2pw",
+        "opaqueCredential42",
+        "sk-",
+    ] {
+        assert!(!message.contains(forbidden), "{forbidden} in {message}");
+    }
+    assert!(
+        message.starts_with("pushed to https://[redacted]@example.com/"),
+        "{message}"
+    );
+    assert_eq!(message.chars().count(), 500, "{message}");
 }
