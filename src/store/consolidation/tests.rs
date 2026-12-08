@@ -3115,3 +3115,69 @@ fn an_answer_may_alias_a_conflict_record() {
     );
     assert!(store.consolidation_report(run).unwrap().unwrap().gaps.is_empty());
 }
+
+#[test]
+fn record_changed_before_the_review_answer_is_reviewed_again() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+        &[
+            ("fact", "Deploy cadence", "Deploys happen weekly."),
+            ("fact", "Deploy cadence again", "Deploys happen every week."),
+        ],
+        at(T0),
+    );
+    let target = record_by_title(&store, "Deploy cadence again");
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "review");
+    let (a, b) = pair_in_item(&step.prompt, "Deploy cadence", "Deploy cadence again")
+        .expect("the duplicates share an item");
+
+    // While the model works, the duplicate gets a validity window, so the
+    // merge it is about to propose no longer validates against the head.
+    let head = load_record(&store.conn, &target.id, None).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.content.valid_until = Some(at("2027-06-01T00:00:00Z"));
+    store
+        .write_version(
+            &target.id,
+            head.version,
+            state,
+            &Change {
+                action: Action::Edit,
+                device: Some("laptop".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    let answer = json!({"merges": [{"records": [a, b], "reason": "same cadence"}]}).to_string();
+    store
+        .submit_step(step.job, &step.lease, &answer, &settings, now)
+        .unwrap();
+
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .expect("the changed item is reviewed again");
+    assert_eq!(step.step, "review");
+    store
+        .submit_step(step.job, &step.lease, "{}", &settings, now)
+        .unwrap();
+    drive(&mut store, now, &|_| "{}".to_string());
+    let (state, _) = run_state(&store, run);
+    assert_eq!(state, "done");
+    let target = load_record(&store.conn, &target.id, None).unwrap().unwrap();
+    assert_eq!(target.state.status, Status::Unverified);
+}

@@ -2887,6 +2887,23 @@ pub(crate) fn submit_consolidation(
         }
     }
 
+    // A record that changed after its batch was packed is judged by D6 now,
+    // before validation against its new head can drop a proposal as invalid.
+    let changed: BTreeSet<String> = if batch.kind == BatchKind::Review {
+        batch
+            .handles
+            .values()
+            .filter(|base| {
+                records
+                    .get(&base.id)
+                    .is_none_or(|record| claim_key(&record.state) != base.key)
+            })
+            .map(|base| base.id.clone())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
     let parsed: Result<(), String> = match batch.kind {
         BatchKind::Review => parse_review(output, &batch, &records).map(|(proposals, invalid)| {
             for note in &invalid {
@@ -2894,6 +2911,9 @@ pub(crate) fn submit_consolidation(
             }
             progress.invalid += invalid.len() as i64;
             for proposal in proposals {
+                if proposal.bases.iter().any(|base| changed.contains(&base.id)) {
+                    continue;
+                }
                 if progress.proposals.len() < MAX_PROPOSALS {
                     progress.proposals.push(proposal);
                 } else {
@@ -2979,6 +2999,29 @@ pub(crate) fn submit_consolidation(
 
     progress.redos = 0;
     progress.batch = None;
+    if !changed.is_empty() {
+        if progress.recomputes < MAX_RECOMPUTES {
+            progress.recomputes += 1;
+            for item in &batch.items {
+                let touched = item.handles.iter().any(|handle| {
+                    batch
+                        .handles
+                        .get(handle)
+                        .is_some_and(|base| changed.contains(&base.id))
+                });
+                if let (true, ItemInput::Record(id)) = (touched, &item.input) {
+                    progress.records.push(id.clone());
+                }
+            }
+        } else {
+            for id in &changed {
+                let message = format!("record {id} changed during the run; not applied");
+                if !progress.conflicts.contains(&message) {
+                    progress.conflicts.push(message);
+                }
+            }
+        }
+    }
 
     if progress.next_record < progress.records.len() {
         write_progress(conn, row.id, &progress)?;
