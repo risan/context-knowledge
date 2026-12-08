@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ck::api::{ClaimedStep, JobState, ProviderOffer, StepFailure, StepOutcome, StepResult};
+use ck::api::{ClaimRequest, ClaimedStep, JobState, StepFailure, StepOutcome, StepResult};
 use ck::config::{ProviderConfig, ProviderKind};
 use ck::worker::{HostError, JobHost, WorkerOptions, run_worker};
 use common::provider::FakeProvider;
@@ -17,7 +17,7 @@ struct Scripted {
 }
 
 impl JobHost for Scripted {
-    fn claim(&self, _offers: &[ProviderOffer]) -> Result<Option<ClaimedStep>, HostError> {
+    fn claim(&self, _request: &ClaimRequest) -> Result<Option<ClaimedStep>, HostError> {
         let claim = self.claims.fetch_add(1, Ordering::SeqCst);
         match claim {
             0 => {
@@ -88,6 +88,7 @@ fn preparing_is_retried_for_claims_and_submits() {
         follow: false,
         poll: Duration::from_millis(10),
         job_dir: None,
+        checks: Vec::new(),
         stop: Arc::new(AtomicBool::new(false)),
     };
     let mut reports = Vec::new();

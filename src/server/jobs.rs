@@ -463,6 +463,7 @@ mod tests {
                 name: "fake".to_string(),
                 max_input_chars: 100_000,
             }],
+            repos: Vec::new(),
         })
     }
 

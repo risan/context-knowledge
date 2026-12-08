@@ -203,6 +203,10 @@ pub fn run_worker(
                 Err(HostError::LeaseLost(message)) => {
                     report(format!("job {}: result discarded: {message}", step.job));
                 }
+                Err(HostError::Retry(message)) => {
+                    report(message);
+                    sleep_until_poll(options.poll, &options.stop);
+                }
                 Err(HostError::Failed(message)) => {
                     if !options.follow {
                         return Err(message);
