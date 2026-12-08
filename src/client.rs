@@ -25,6 +25,7 @@ pub enum ClientError {
         status: u16,
         message: String,
     },
+    Preparing(String),
 }
 
 pub struct Client {
@@ -281,6 +282,10 @@ fn error_from_body(status: u16, text: &str) -> ClientError {
         None => text.to_string(),
     };
 
+    if status == 503 && body.as_ref().is_some_and(|body| body.error == "preparing") {
+        return ClientError::Preparing(message);
+    }
+
     match status {
         404 => ClientError::NotFound(message),
         409 => ClientError::Conflict {
@@ -288,5 +293,25 @@ fn error_from_body(status: u16, text: &str) -> ClientError {
             current_version: body.and_then(|body| body.current_version),
         },
         _ => ClientError::Rejected { status, message },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparing_answer_is_its_own_error() {
+        match error_from_body(503, r#"{"error":"preparing","message":"still embedding"}"#) {
+            ClientError::Preparing(message) => assert_eq!(message, "still embedding"),
+            other => panic!("{other:?}"),
+        }
+        match error_from_body(503, r#"{"error":"store_busy","message":"busy"}"#) {
+            ClientError::Rejected { status, message } => {
+                assert_eq!(status, 503);
+                assert_eq!(message, "busy");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

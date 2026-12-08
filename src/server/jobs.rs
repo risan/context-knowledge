@@ -10,7 +10,103 @@ use crate::api::{
 use crate::config::valid_provider_name;
 use crate::model;
 use crate::server::{ApiError, AppState, Device, run_store};
+use crate::store::{Store, StoreError};
 use crate::worker::{HostError, JobHost};
+
+pub(crate) const PREPARE_ROUNDS: usize = 8;
+
+fn preparing(job: i64, done: usize, total: usize) -> StoreError {
+    StoreError::Preparing(format!(
+        "the server is still embedding the findings of job {job} ({done} of {total}); send the request again"
+    ))
+}
+
+/// Runs one claim or submit. Inference for its passages happens before and between
+/// store locks; the step itself runs under a strict guard with lookups only.
+pub(crate) fn run_prepared<T>(
+    store: &std::sync::Mutex<Store>,
+    deadline: Option<std::time::Instant>,
+    first: Option<i64>,
+    list: impl Fn(&Store, i64) -> Result<Vec<String>, StoreError>,
+    mut step: impl FnMut(&mut Store) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let semantic = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .semantic()
+        .cloned();
+    let Some(semantic) = semantic else {
+        let mut store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        return step(&mut store);
+    };
+    let mut keep = Vec::new();
+    if let Some(job) = first {
+        let texts = {
+            let store = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            list(&store, job)?
+        };
+        keep.push(job);
+        match semantic.prepare(job, &texts, deadline) {
+            crate::embedding::Preparation::OutOfTime { done, total } => {
+                return Err(preparing(job, done, total));
+            }
+            crate::embedding::Preparation::Done | crate::embedding::Preparation::NotReady => {}
+        }
+    }
+    let mut last_job = first.unwrap_or(0);
+    for _ in 0..PREPARE_ROUNDS {
+        let mut locked = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(preparing(last_job, 0, 0));
+        }
+        let outcome = {
+            let guard = semantic.strict(&keep);
+            let outcome = step(&mut locked);
+            drop(guard);
+
+            outcome
+        };
+        match outcome {
+            Ok(value) => return Ok(value),
+            Err(StoreError::NotPrepared {
+                job: Some(job),
+                text,
+            }) => {
+                drop(locked);
+                last_job = job;
+                if !keep.contains(&job) {
+                    keep.push(job);
+                }
+                let mut texts = {
+                    let store = store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    list(&store, job)?
+                };
+                if !texts.contains(&text) {
+                    texts.push(text);
+                }
+                match semantic.prepare(job, &texts, deadline) {
+                    crate::embedding::Preparation::OutOfTime { done, total } => {
+                        return Err(preparing(job, done, total));
+                    }
+                    crate::embedding::Preparation::Done
+                    | crate::embedding::Preparation::NotReady => continue,
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+
+    Err(preparing(last_job, 0, 0))
+}
 
 pub async fn claim(
     State(state): State<AppState>,
@@ -44,10 +140,25 @@ pub async fn claim(
     let settings = Arc::clone(&state.jobs);
     let providers = request.providers;
     let worker = device.name;
-    let step = run_store(&state, move |store| {
-        store.claim_step(&worker, &providers, &settings, model::now())
+    let prepare_state = state.clone();
+    let step = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + prepare_state.prepare_budget;
+        run_prepared(
+            &prepare_state.store,
+            Some(deadline),
+            None,
+            |store, job| store.job_passages(job),
+            |store| store.claim_step(&worker, &providers, &settings, model::now()),
+        )
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        ApiError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            format!("the store task failed: {error}"),
+        )
+    })??;
 
     Ok(Json(ClaimResponse { step }))
 }
@@ -58,10 +169,27 @@ pub async fn submit(
     Json(result): Json<StepResult>,
 ) -> Result<Json<StepOutcome>, ApiError> {
     let settings = Arc::clone(&state.jobs);
-    let outcome = run_store(&state, move |store| {
-        store.submit_step(id, &result.lease, &result.output, &settings, model::now())
+    let prepare_state = state.clone();
+    let lease = result.lease.clone();
+    let output = result.output.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + prepare_state.prepare_budget;
+        run_prepared(
+            &prepare_state.store,
+            Some(deadline),
+            Some(id),
+            |store, job| store.submit_passages(job, &lease, &output),
+            |store| store.submit_step(id, &lease, &output, &settings, model::now()),
+        )
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        ApiError::new(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            format!("the store task failed: {error}"),
+        )
+    })??;
 
     Ok(Json(outcome))
 }
@@ -99,6 +227,7 @@ pub struct ServerHost {
 fn host_error(error: crate::store::StoreError) -> HostError {
     match error {
         crate::store::StoreError::LeaseLost(message) => HostError::LeaseLost(message),
+        crate::store::StoreError::Preparing(message) => HostError::Failed(message),
         other => HostError::Failed(other.to_string()),
     }
 }
@@ -108,36 +237,34 @@ impl JobHost for ServerHost {
         &self,
         offers: &[ProviderOffer],
     ) -> Result<Option<crate::api::ClaimedStep>, HostError> {
-        let mut store = self
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        store
-            .claim_step(
-                crate::store::jobs::BUILTIN_WORKER,
-                offers,
-                &self.settings,
-                model::now(),
-            )
-            .map_err(host_error)
+        run_prepared(
+            &self.store,
+            None,
+            None,
+            |store, job| store.job_passages(job),
+            |store| {
+                store.claim_step(
+                    crate::store::jobs::BUILTIN_WORKER,
+                    offers,
+                    &self.settings,
+                    model::now(),
+                )
+            },
+        )
+        .map_err(host_error)
     }
 
     fn submit(&self, job: i64, result: &StepResult) -> Result<crate::api::StepOutcome, HostError> {
-        let mut store = self
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        store
-            .submit_step(
-                job,
-                &result.lease,
-                &result.output,
-                &self.settings,
-                model::now(),
-            )
-            .map_err(host_error)
+        let lease = result.lease.clone();
+        let output = result.output.clone();
+        run_prepared(
+            &self.store,
+            None,
+            Some(job),
+            |store, job| store.submit_passages(job, &lease, &output),
+            |store| store.submit_step(job, &lease, &output, &self.settings, model::now()),
+        )
+        .map_err(host_error)
     }
 
     fn fail(&self, job: i64, failure: &StepFailure) -> Result<crate::api::StepOutcome, HostError> {
@@ -174,4 +301,521 @@ pub fn spawn_builtin_worker(
         let mut report = |line: String| eprintln!("ck serve: {line}");
         let _ = crate::worker::run_worker(host.as_ref(), &providers, &options, &mut report);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+
+    use super::*;
+    use crate::api::{ClaimRequest, ProviderOffer, StepResult};
+    use crate::config::JobSettings;
+    use crate::embedding::{GatedEmbedder, HeldEmbedder, Semantic};
+    use crate::model::{Action, Change, Harness, RecordContent, RecordState, Turn};
+    use crate::server::test_state;
+    use crate::store::sessions::SessionMeta;
+    use crate::store::{Store, StoredRecord};
+
+    fn at(text: &str) -> jiff::Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn seed_session(store: &mut Store, id: &str, turns: &[&str]) {
+        let meta = SessionMeta {
+            harness: Harness::Claude,
+            native_id: id.to_string(),
+            parent: None,
+            cwd: format!("/work/{id}"),
+            repo: None,
+            started_at: at("2026-12-01T00:00:00Z"),
+        };
+        let turns: Vec<Turn> = turns
+            .iter()
+            .map(|text| Turn {
+                author: crate::model::Author::User,
+                at: Some(at("2026-12-01T00:00:00Z")),
+                text: text.to_string(),
+            })
+            .collect();
+        store
+            .append_turns("laptop", &meta, 0, &turns, at("2026-12-01T00:00:00Z"))
+            .expect("cannot seed the session");
+    }
+
+    fn seed_record(store: &mut Store) -> StoredRecord {
+        let content = RecordContent {
+            kind: "fact".to_string(),
+            title: "Deploy day".to_string(),
+            body: "monday".to_string(),
+            aliases: Vec::new(),
+            scope: "global".to_string(),
+            valid_from: None,
+            valid_until: None,
+        };
+        store
+            .create_record(
+                RecordState::new_from_client(content, "seed", at("2026-12-01T00:00:00Z")),
+                &Change {
+                    action: Action::Add,
+                    device: Some("seed".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap()
+    }
+
+    fn extract_output(count: usize) -> String {
+        let findings: Vec<serde_json::Value> = (0..count)
+            .map(|index| {
+                serde_json::json!({
+                    "kind": "fact",
+                    "title": format!("Rilis senin {index}"),
+                    "body": "deploy senin",
+                    "aliases": [],
+                    "valid_from": null,
+                    "valid_until": null,
+                    "links": [],
+                    "quotes": [{"turn": 0, "text": "we deploy", "states_fact": true}],
+                })
+            })
+            .collect();
+
+        serde_json::json!({"summary": "s", "findings": findings}).to_string()
+    }
+
+    fn judge_job(store: &mut Store, findings: usize) -> i64 {
+        seed_record(store);
+        seed_session(store, "s1", &["we deploy on monday"]);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        store
+            .job_tick(&settings, at("2026-12-02T00:00:00Z"))
+            .unwrap();
+        let offers = [ProviderOffer {
+            name: "fake".to_string(),
+            max_input_chars: 100_000,
+        }];
+        let step = store
+            .claim_step("setup", &offers, &settings, at("2026-12-03T00:00:00Z"))
+            .unwrap()
+            .unwrap();
+        let outcome = store
+            .submit_step(
+                1,
+                &step.lease,
+                &extract_output(findings),
+                &settings,
+                at("2026-12-03T00:00:00Z"),
+            )
+            .unwrap();
+        assert_eq!(outcome.step, "judge", "{}", outcome.message);
+
+        1
+    }
+
+    fn last_extract_lease(store: &mut Store) -> (i64, String) {
+        seed_session(store, "s1", &["we deploy on monday"]);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        store
+            .job_tick(&settings, at("2026-12-02T00:00:00Z"))
+            .unwrap();
+        let offers = [ProviderOffer {
+            name: "fake".to_string(),
+            max_input_chars: 100_000,
+        }];
+        let step = store
+            .claim_step("setup", &offers, &settings, at("2026-12-03T00:00:00Z"))
+            .unwrap()
+            .unwrap();
+
+        (step.job, step.lease)
+    }
+
+    fn claim_request() -> Json<ClaimRequest> {
+        Json(ClaimRequest {
+            providers: vec![ProviderOffer {
+                name: "fake".to_string(),
+                max_input_chars: 100_000,
+            }],
+        })
+    }
+
+    fn state_with(
+        mut store: Store,
+        semantic: Arc<Semantic>,
+        budget: Duration,
+    ) -> crate::server::AppState {
+        store.set_semantic(semantic);
+        let mut state = test_state(store);
+        state.prepare_budget = budget;
+
+        state
+    }
+
+    fn create_content() -> RecordContent {
+        RecordContent {
+            kind: "fact".to_string(),
+            title: "During the lock".to_string(),
+            body: "a write".to_string(),
+            aliases: Vec::new(),
+            scope: "global".to_string(),
+            valid_from: None,
+            valid_until: None,
+        }
+    }
+
+    fn job_row(path: &std::path::Path, id: i64) -> (String, Option<String>, i64, String) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(
+            "SELECT state, lease, attempts, progress FROM jobs WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn extract_submit_embeds_outside_the_store_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(gated)),
+            crate::server::PREPARE_BUDGET,
+        );
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            submit(
+                State(handler_state),
+                Path(job),
+                Json(StepResult {
+                    lease,
+                    output: extract_output(1),
+                }),
+            )
+            .await
+        });
+        let _ = texts
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the preparation starts");
+
+        let write_state = state.clone();
+        let write = tokio::spawn(async move {
+            run_store(&write_state, |store| {
+                store.create_record(
+                    RecordState::new_from_client(create_content(), "dev", crate::model::now()),
+                    &Change {
+                        action: Action::Add,
+                        device: Some("dev".to_string()),
+                        restored_from: None,
+                    },
+                )
+            })
+            .await
+        });
+        let raw = tokio::task::spawn_blocking(move || {
+            let conn = crate::store::open_file(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .expect("the store lock was held during preparation")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), raw)
+            .await
+            .expect("the database was locked during preparation")
+            .unwrap();
+
+        permits.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("the submit finished")
+            .unwrap();
+        assert!(
+            result.is_ok(),
+            "{:?}",
+            result.err().map(|error| error.body.message)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn builtin_host_submit_embeds_outside_the_store_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (_job, lease) = last_extract_lease(&mut store);
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(gated)),
+            crate::server::PREPARE_BUDGET,
+        );
+        let host = Arc::new(ServerHost {
+            store: Arc::clone(&state.store),
+            settings: Arc::new(JobSettings {
+                settle_minutes: 0,
+                ..JobSettings::default()
+            }),
+        });
+        let host_task = Arc::clone(&host);
+        let running = tokio::task::spawn_blocking(move || {
+            host_task.submit(
+                1,
+                &StepResult {
+                    lease,
+                    output: extract_output(1),
+                },
+            )
+        });
+        let _ = texts
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the preparation starts");
+        let write_state = state.clone();
+        let write = tokio::spawn(async move {
+            run_store(&write_state, |store| {
+                store.create_record(
+                    RecordState::new_from_client(create_content(), "dev", crate::model::now()),
+                    &Change {
+                        action: Action::Add,
+                        device: Some("dev".to_string()),
+                        restored_from: None,
+                    },
+                )
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .expect("the store lock was held during preparation")
+            .unwrap()
+            .unwrap();
+        permits.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the submit finished")
+            .unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_answers_preparing_without_a_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        judge_job(&mut store, 3);
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(gated)),
+            Duration::from_millis(200),
+        );
+        let before = job_row(&path, 1);
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            claim(
+                State(handler_state),
+                Extension(Device {
+                    name: "worker".to_string(),
+                }),
+                claim_request(),
+            )
+            .await
+        });
+        let _ = texts
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the preparation starts");
+        std::thread::sleep(Duration::from_millis(300));
+        permits.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("the claim answered")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.body.error, "preparing");
+        assert!(
+            error.body.message.contains("1 of 3"),
+            "{}",
+            error.body.message
+        );
+        let after = job_row(&path, 1);
+        assert_eq!(after.0, "pending");
+        assert_eq!(after.1, None);
+        assert_eq!(after.2, before.2);
+        assert_eq!(after.3, before.3);
+
+        let handler_state = state.clone();
+        for _ in 0..3 {
+            permits.send(()).unwrap();
+        }
+        let reply = claim(
+            State(handler_state),
+            Extension(Device {
+                name: "worker".to_string(),
+            }),
+            claim_request(),
+        )
+        .await
+        .unwrap();
+        assert!(reply.0.step.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_preparation_never_runs_the_step() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        judge_job(&mut store, 1);
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(gated)),
+            Duration::from_millis(200),
+        );
+        let before = job_row(&path, 1);
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            claim(
+                State(handler_state),
+                Extension(Device {
+                    name: "worker".to_string(),
+                }),
+                claim_request(),
+            )
+            .await
+        });
+        let _ = texts.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        permits.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("the claim answered")
+            .unwrap()
+            .unwrap_err();
+
+        assert_eq!(error.body.error, "preparing");
+        let after = job_row(&path, 1);
+        assert_eq!(after.0, "pending");
+        assert_eq!(after.1, None);
+        assert_eq!(after.2, before.2);
+        assert_eq!(after.3, before.3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_waits_for_the_session_only_until_its_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        judge_job(&mut store, 1);
+        let held = Arc::new(HeldEmbedder::new());
+        let holder = {
+            let held = Arc::clone(&held);
+            std::thread::spawn(move || {
+                let _session = held
+                    .session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::thread::sleep(Duration::from_millis(600));
+            })
+        };
+        let state = state_with(
+            store,
+            Semantic::with_embedder(held),
+            Duration::from_millis(200),
+        );
+        let before = job_row(&path, 1);
+        let started = Instant::now();
+        let handler_state = state.clone();
+        let error = claim(
+            State(handler_state),
+            Extension(Device {
+                name: "worker".to_string(),
+            }),
+            claim_request(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.error, "preparing");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        holder.join().unwrap();
+        let after = job_row(&path, 1);
+        assert_eq!(after.1, None);
+        assert_eq!(after.2, before.2);
+
+        let handler_state = state.clone();
+        let reply = claim(
+            State(handler_state),
+            Extension(Device {
+                name: "worker".to_string(),
+            }),
+            claim_request(),
+        )
+        .await
+        .unwrap();
+        assert!(reply.0.step.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn submit_answers_preparing_and_the_resend_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(gated)),
+            Duration::from_millis(200),
+        );
+        let before = job_row(&path, job);
+        let output = extract_output(1);
+        let handler_state = state.clone();
+        let result = StepResult {
+            lease: lease.clone(),
+            output: output.clone(),
+        };
+        let handler =
+            tokio::spawn(
+                async move { submit(State(handler_state), Path(job), Json(result)).await },
+            );
+        let _ = texts.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        permits.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("the submit answered")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.body.error, "preparing");
+        let after = job_row(&path, job);
+        assert_eq!(after.1, before.1);
+        assert_eq!(after.2, before.2);
+
+        let handler_state = state.clone();
+        let outcome = submit(
+            State(handler_state),
+            Path(job),
+            Json(StepResult { lease, output }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.0.state, crate::api::JobState::Done);
+        assert!(
+            texts.recv_timeout(Duration::from_millis(100)).is_err(),
+            "a prepared passage is not embedded again"
+        );
+    }
 }

@@ -31,7 +31,10 @@ pub struct AppState {
     pub jobs: Arc<JobSettings>,
     pub semantic: Arc<Semantic>,
     pub usage: Arc<UsageBuffer>,
+    pub prepare_budget: Duration,
 }
+
+pub const PREPARE_BUDGET: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct Device {
@@ -69,6 +72,14 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(message) => ApiError::not_found(message),
+            StoreError::Preparing(message) => {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "preparing", message)
+            }
+            StoreError::NotPrepared { .. } => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "a passage was not prepared outside the store lock",
+            ),
             StoreError::VersionConflict {
                 id,
                 current_version,
@@ -249,6 +260,7 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
         jobs: Arc::clone(&settings),
         semantic,
         usage: Arc::new(UsageBuffer::new()),
+        prepare_budget: PREPARE_BUDGET,
     };
     let app = router(state.clone());
 
@@ -352,12 +364,17 @@ async fn terminate_signal() {
 
 #[cfg(test)]
 pub(crate) fn test_state(store: Store) -> AppState {
+    let semantic = store
+        .semantic()
+        .cloned()
+        .unwrap_or_else(|| Semantic::new("test", EngineState::Disabled));
     AppState {
         store: Arc::new(Mutex::new(store)),
         owner_gate: Arc::new(OwnerGate::new()),
         jobs: Arc::new(JobSettings::default()),
-        semantic: Semantic::new("test", EngineState::Disabled),
+        semantic,
         usage: Arc::new(UsageBuffer::new()),
+        prepare_budget: PREPARE_BUDGET,
     }
 }
 

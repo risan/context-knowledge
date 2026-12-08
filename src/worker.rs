@@ -14,6 +14,7 @@ use crate::providers::run_step;
 #[derive(Debug)]
 pub enum HostError {
     LeaseLost(String),
+    Retry(String),
     Failed(String),
 }
 
@@ -26,6 +27,7 @@ pub trait JobHost {
 fn host_error(error: ClientError, server: &str) -> HostError {
     match error {
         ClientError::Conflict { message, .. } => HostError::LeaseLost(message),
+        ClientError::Preparing(message) => HostError::Retry(message),
         other => HostError::Failed(crate::cli::client_failure(other, server).message),
     }
 }
@@ -117,6 +119,11 @@ pub fn run_worker(
                 report(format!("job: result discarded: {message}"));
                 continue;
             }
+            Err(HostError::Retry(message)) => {
+                report(message);
+                sleep_until_poll(options.poll, &options.stop);
+                continue;
+            }
             Err(HostError::Failed(message)) => {
                 if !options.follow {
                     return Err(message);
@@ -150,13 +157,24 @@ pub fn run_worker(
                         error: "model output is larger than 1 MiB".to_string(),
                     },
                 ),
-                Ok(output) => host.submit(
-                    step.job,
-                    &StepResult {
+                Ok(output) => {
+                    let result = StepResult {
                         lease: step.lease.clone(),
                         output,
-                    },
-                ),
+                    };
+                    loop {
+                        match host.submit(step.job, &result) {
+                            Err(HostError::Retry(message))
+                                if !options.stop.load(Ordering::SeqCst) =>
+                            {
+                                report(message);
+                                sleep_until_poll(options.poll, &options.stop);
+                                continue;
+                            }
+                            other => break other,
+                        }
+                    }
+                }
                 Err(error) => host.fail(
                     step.job,
                     &StepFailure {
@@ -178,12 +196,41 @@ pub fn run_worker(
             Err(HostError::LeaseLost(message)) => {
                 report(format!("job {}: result discarded: {message}", step.job));
             }
+            Err(HostError::Retry(message)) => {
+                report(message);
+                sleep_until_poll(options.poll, &options.stop);
+            }
             Err(HostError::Failed(message)) => {
                 if !options.follow {
                     return Err(message);
                 }
                 report(message);
                 sleep_until_poll(options.poll, &options.stop);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparing_is_a_retry() {
+        match host_error(ClientError::Preparing("still embedding".to_string()), "s") {
+            HostError::Retry(message) => assert_eq!(message, "still embedding"),
+            other => panic!("{other:?}"),
+        }
+        for status in [503, 500, 400] {
+            match host_error(
+                ClientError::Rejected {
+                    status,
+                    message: "no".to_string(),
+                },
+                "s",
+            ) {
+                HostError::Failed(_) => {}
+                other => panic!("{other:?}"),
             }
         }
     }

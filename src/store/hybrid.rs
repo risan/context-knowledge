@@ -15,7 +15,8 @@ use crate::store::{Store, StoreError};
 
 use super::search::SearchParams;
 
-pub const RRF_K: f64 = 60.0;
+pub const RRF_K: f64 = 20.0;
+pub const VECTOR_WEIGHT: f64 = 2.0;
 pub const FUSED_CANDIDATES: usize = 50;
 pub const OR_TERM_MAX_DOCS: i64 = 1_000;
 
@@ -35,7 +36,7 @@ pub fn fuse<T: Clone + Eq + std::hash::Hash + Ord>(keyword: &[T], vector: &[T]) 
     }
     for (rank, item) in vector.iter().enumerate() {
         let entry = scores.entry(item).or_insert((0.0, None));
-        entry.0 += 1.0 / (RRF_K + (rank + 1) as f64);
+        entry.0 += VECTOR_WEIGHT / (RRF_K + (rank + 1) as f64);
     }
     let mut fused: Vec<(&T, f64, Option<usize>)> = scores
         .into_iter()
@@ -107,7 +108,16 @@ impl Store {
         params: &SearchParams,
         now: Timestamp,
     ) -> Result<SearchOutcome, StoreError> {
-        self.search_hybrid_with_max(params, now, OR_TERM_MAX_DOCS)
+        self.search_hybrid_with_max(params, now, OR_TERM_MAX_DOCS, None)
+    }
+
+    pub fn search_hybrid_with(
+        &self,
+        params: &SearchParams,
+        now: Timestamp,
+        query: QueryVector,
+    ) -> Result<SearchOutcome, StoreError> {
+        self.search_hybrid_with_max(params, now, OR_TERM_MAX_DOCS, Some(query))
     }
 
     fn search_hybrid_with_max(
@@ -115,6 +125,7 @@ impl Store {
         params: &SearchParams,
         now: Timestamp,
         max_docs: i64,
+        given: Option<QueryVector>,
     ) -> Result<SearchOutcome, StoreError> {
         let _snapshot = self.read_snapshot()?;
         let limit = params.limit.max(1);
@@ -164,7 +175,7 @@ impl Store {
                 fallback: Some("no embedding engine is attached to this store".to_string()),
             });
         };
-        let query = match semantic.query(trimmed) {
+        let query = match given.unwrap_or_else(|| semantic.query(trimmed)) {
             QueryVector::Vector(vector) => vector,
             QueryVector::NoTokens => {
                 return Ok(SearchOutcome {
@@ -1020,22 +1031,78 @@ mod tests {
     }
 
     #[test]
-    fn fusion_is_rrf() {
+    fn fusion_is_weighted_rrf() {
         assert_eq!(
             fuse(
                 &["a".to_string(), "b".to_string()],
                 &["b".to_string(), "c".to_string()]
             ),
-            vec!["b".to_string(), "a".to_string(), "c".to_string()]
+            vec!["b".to_string(), "c".to_string(), "a".to_string()]
         );
         assert_eq!(
             fuse(&["a".to_string()], &["b".to_string()]),
-            vec!["a".to_string(), "b".to_string()]
+            vec!["b".to_string(), "a".to_string()]
+        );
+        let vector: Vec<String> = (1..=22).map(|index| format!("v{index}")).collect();
+        let fused = fuse(&["a".to_string()], &vector);
+        let position = |item: &str| fused.iter().position(|value| value == item).unwrap();
+        assert!(
+            position("a") < position("v22"),
+            "rank 22 ties and the keyword rank wins"
+        );
+        let vector: Vec<String> = (1..=21).map(|index| format!("v{index}")).collect();
+        let fused = fuse(&["a".to_string()], &vector);
+        let position = |item: &str| fused.iter().position(|value| value == item).unwrap();
+        assert!(
+            position("v21") < position("a"),
+            "rank 21 beats a keyword rank 1"
         );
         assert_eq!(
             fuse(&["a".to_string(), "b".to_string()], &[]),
             vec!["a".to_string(), "b".to_string()]
         );
+    }
+
+    #[test]
+    fn search_hybrid_with_equals_search_hybrid() {
+        let mut store = Store::open_in_memory().unwrap();
+        let semantic = semantic_for(&[&["deploy", "ship"], &["monday", "senin"]]);
+        store.set_semantic(Arc::clone(&semantic));
+        let record = create(
+            &mut store,
+            "Widgets deploys run on Mondays",
+            "Production deploys happen on Mondays",
+            "global",
+        );
+        drain(&mut store, &semantic);
+        let queries = [
+            record.id.clone(),
+            "widgets deploy".to_string(),
+            "ship senin".to_string(),
+            "!!!".to_string(),
+            "monday".to_string(),
+        ];
+        for query in queries {
+            let params = params(&query, None);
+            let given = semantic.query(&query);
+            let inside = store.search_hybrid(&params, model::now()).unwrap();
+            let outside = store
+                .search_hybrid_with(&params, model::now(), given)
+                .unwrap();
+
+            assert_eq!(outside.hits, inside.hits, "{query}");
+            assert_eq!(outside.fallback, inside.fallback, "{query}");
+        }
+
+        semantic.set_state(crate::embedding::EngineState::Indexing);
+        let params = params("monday", None);
+        let given = semantic.query("monday");
+        let inside = store.search_hybrid(&params, model::now()).unwrap();
+        let outside = store
+            .search_hybrid_with(&params, model::now(), given)
+            .unwrap();
+        assert_eq!(outside.hits, inside.hits);
+        assert_eq!(outside.fallback, inside.fallback);
     }
 
     #[test]
@@ -1074,7 +1141,7 @@ mod tests {
         let mut search = params("widget unique", None);
         search.limit = 10;
         let hits = semantic_store
-            .search_hybrid_with_max(&search, model::now(), 2)
+            .search_hybrid_with_max(&search, model::now(), 2, None)
             .unwrap()
             .hits;
         assert!(hits.iter().any(|hit| hit.id == both.id), "{hits:?}");

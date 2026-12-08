@@ -267,6 +267,9 @@ pub fn client_failure(error: ClientError, server: &str) -> Failure {
         ClientError::Rejected { status, message } => {
             Failure::error(format!("{message} (server {server}, HTTP {status})"))
         }
+        ClientError::Preparing(message) => {
+            Failure::error(format!("{message} (server {server}, HTTP 503)"))
+        }
     }
 }
 

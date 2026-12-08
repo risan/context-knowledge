@@ -70,11 +70,41 @@ impl Embedding {
     }
 }
 
+#[derive(Debug)]
+pub struct Expired;
+
 pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;
     fn dims(&self) -> usize;
     /// `None` means the text has no token the model knows.
     fn embed(&self, text: &str) -> Option<Embedding>;
+    fn embed_query(&self, text: &str) -> Option<Embedding> {
+        self.embed(text)
+    }
+    fn embed_until(
+        &self,
+        text: &str,
+        _deadline: std::time::Instant,
+    ) -> Result<Option<Embedding>, Expired> {
+        Ok(self.embed(text))
+    }
+    fn min_cosine(&self) -> f32 {
+        VECTOR_MIN_COSINE
+    }
+}
+
+pub const PREPARED_JOBS: usize = 64;
+
+#[derive(Debug)]
+pub struct NotPrepared {
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preparation {
+    Done,
+    OutOfTime { done: usize, total: usize },
+    NotReady,
 }
 
 /// The text of a record that is embedded: the fields and joins of `records_fts`,
@@ -134,6 +164,58 @@ impl Embedder for GatedEmbedder {
         let _ = permits.recv();
 
         self.inner.embed(text)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct HeldEmbedder {
+    inner: crate::embedding::test_hash::TestHash,
+    pub(crate) session: std::sync::Mutex<()>,
+}
+
+#[cfg(test)]
+impl HeldEmbedder {
+    pub(crate) fn new() -> HeldEmbedder {
+        HeldEmbedder {
+            inner: crate::embedding::test_hash::TestHash::new(&[]),
+            session: std::sync::Mutex::new(()),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Embedder for HeldEmbedder {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+
+    fn dims(&self) -> usize {
+        self.inner.dims()
+    }
+
+    fn embed(&self, text: &str) -> Option<Embedding> {
+        let _session = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        self.inner.embed(text)
+    }
+
+    fn embed_until(
+        &self,
+        text: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Option<Embedding>, Expired> {
+        loop {
+            if let Ok(_session) = self.session.try_lock() {
+                return Ok(self.inner.embed(text));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Expired);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
@@ -277,6 +359,320 @@ mod tests {
         assert!(matches!(semantic.state(), EngineState::Failed(_)));
     }
 
+    struct SplitEmbedder;
+
+    impl Embedder for SplitEmbedder {
+        fn model_id(&self) -> &str {
+            "split"
+        }
+
+        fn dims(&self) -> usize {
+            2
+        }
+
+        fn embed(&self, _text: &str) -> Option<Embedding> {
+            Embedding::from_f32(&[0.0, 1.0])
+        }
+
+        fn embed_query(&self, _text: &str) -> Option<Embedding> {
+            Embedding::from_f32(&[1.0, 0.0])
+        }
+    }
+
+    #[test]
+    fn query_uses_embed_query_and_passage_uses_embed() {
+        let semantic = Semantic::with_embedder(Arc::new(SplitEmbedder));
+        let a = Embedding::from_f32(&[1.0, 0.0]).unwrap();
+        let b = Embedding::from_f32(&[0.0, 1.0]).unwrap();
+
+        assert_eq!(semantic.query("x"), QueryVector::Vector(a));
+        assert_eq!(semantic.passage("x").unwrap(), QueryVector::Vector(b));
+    }
+
+    struct CountingEmbedder {
+        inner: crate::embedding::test_hash::TestHash,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingEmbedder {
+        fn new() -> (CountingEmbedder, Arc<std::sync::atomic::AtomicUsize>) {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            (
+                CountingEmbedder {
+                    inner: crate::embedding::test_hash::TestHash::new(&[]),
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl Embedder for CountingEmbedder {
+        fn model_id(&self) -> &str {
+            self.inner.model_id()
+        }
+
+        fn dims(&self) -> usize {
+            self.inner.dims()
+        }
+
+        fn embed(&self, text: &str) -> Option<Embedding> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            self.inner.embed(text)
+        }
+    }
+
+    #[test]
+    fn strict_passage_only_looks_up() {
+        let (embedder, calls) = CountingEmbedder::new();
+        let semantic = Semantic::with_embedder(Arc::new(embedder));
+        {
+            let guard = semantic.strict(&[]);
+            let NotPrepared { text } = semantic.passage("x").unwrap_err();
+            assert_eq!(text, "x");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(
+                semantic.prepare(7, &["x".to_string()], None),
+                Preparation::Done
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(semantic.passage("x").is_ok());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            semantic.set_state(EngineState::Indexing);
+            assert!(matches!(
+                semantic.passage("x").unwrap(),
+                QueryVector::NotReady(_)
+            ));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            semantic.set_state(EngineState::Ready);
+            drop(guard);
+        }
+        let _ = semantic.passage("y").unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn prepare_embeds_a_text_once() {
+        let (embedder, calls) = CountingEmbedder::new();
+        let semantic = Semantic::with_embedder(Arc::new(embedder));
+        let a = "a".to_string();
+        let b = "b".to_string();
+
+        assert_eq!(
+            semantic.prepare(1, &[a.clone(), b.clone()], None),
+            Preparation::Done
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            semantic.prepare(1, &[a.clone(), b.clone()], None),
+            Preparation::Done
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(semantic.prepare(2, &[a], None), Preparation::Done);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        semantic.set_state(EngineState::Indexing);
+        assert_eq!(
+            semantic.prepare(3, &["c".to_string()], None),
+            Preparation::NotReady
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn prepare_stops_at_its_deadline_and_keeps_its_work() {
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let semantic = Semantic::with_embedder(Arc::new(gated));
+        let texts_to_prepare: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|text| text.to_string())
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let thread = {
+            let semantic = Arc::clone(&semantic);
+            std::thread::spawn(move || semantic.prepare(1, &texts_to_prepare, Some(deadline)))
+        };
+        assert_eq!(
+            texts
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "a"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        permits.send(()).unwrap();
+        assert_eq!(
+            thread.join().unwrap(),
+            Preparation::OutOfTime { done: 1, total: 3 }
+        );
+        assert!(
+            texts
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
+        );
+
+        let thread = {
+            let semantic = Arc::clone(&semantic);
+            std::thread::spawn(move || {
+                semantic.prepare(
+                    1,
+                    &["a".to_string(), "b".to_string(), "c".to_string()],
+                    None,
+                )
+            })
+        };
+        assert_eq!(
+            texts
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "b"
+        );
+        permits.send(()).unwrap();
+        assert_eq!(
+            texts
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "c"
+        );
+        permits.send(()).unwrap();
+        assert_eq!(thread.join().unwrap(), Preparation::Done);
+    }
+
+    #[test]
+    fn strict_keeps_the_request_jobs_and_the_most_recent() {
+        let (embedder, _calls) = CountingEmbedder::new();
+        let semantic = Semantic::with_embedder(Arc::new(embedder));
+        for job in 1..=70 {
+            semantic.prepare(job, &[format!("text {job}")], None);
+        }
+        {
+            let _guard = semantic.strict(&[1]);
+
+            assert!(semantic.passage("text 1").is_ok());
+            assert!(semantic.passage("text 70").is_ok());
+            assert!(semantic.passage("text 8").is_ok());
+            assert!(matches!(
+                semantic.passage("text 2"),
+                Err(NotPrepared { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn preparing_never_removes_a_guarded_steps_passages() {
+        let semantic =
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[])));
+        semantic.prepare(1, &["text 1".to_string()], None);
+        let guard = semantic.strict(&[1]);
+        for job in 2..=200 {
+            semantic.prepare(job, &[format!("text {job}")], None);
+        }
+
+        assert!(semantic.passage("text 1").is_ok());
+        drop(guard);
+    }
+
+    struct Renamed(Arc<crate::embedding::test_hash::TestHash>);
+
+    impl Embedder for Renamed {
+        fn model_id(&self) -> &str {
+            "renamed"
+        }
+
+        fn dims(&self) -> usize {
+            self.0.dims()
+        }
+
+        fn embed(&self, text: &str) -> Option<Embedding> {
+            self.0.embed(text)
+        }
+    }
+
+    #[test]
+    fn another_model_misses() {
+        let (embedder, calls) = CountingEmbedder::new();
+        let semantic = Semantic::with_embedder(Arc::new(embedder));
+        semantic.prepare(1, &["x".to_string()], None);
+        let renamed = Renamed(Arc::new(crate::embedding::test_hash::TestHash::new(&[])));
+        semantic.install(Arc::new(renamed), crate::embedding::VectorIndex::new(1024));
+        {
+            let _guard = semantic.strict(&[]);
+            assert!(matches!(semantic.passage("x"), Err(NotPrepared { .. })));
+        }
+        assert_eq!(
+            semantic.prepare(1, &["x".to_string()], None),
+            Preparation::Done
+        );
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn large_jobs_have_no_capacity_limit() {
+        let semantic =
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[])));
+        let texts: Vec<String> = (0..5_000).map(|index| format!("text {index}")).collect();
+
+        assert_eq!(semantic.prepare(1, &texts, None), Preparation::Done);
+        {
+            let _guard = semantic.strict(&[1]);
+            for text in &texts {
+                assert!(semantic.passage(text).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn passage_panic_fails_the_engine() {
+        let semantic = Semantic::with_embedder(Arc::new(PanickingEmbedder));
+
+        assert!(matches!(
+            semantic.passage("boom").unwrap(),
+            QueryVector::NotReady(_)
+        ));
+        assert!(matches!(semantic.state(), EngineState::Failed(_)));
+        assert_eq!(
+            semantic.prepare(1, &["boom".to_string()], None),
+            Preparation::NotReady
+        );
+    }
+
+    struct FloorEmbedder;
+
+    impl Embedder for FloorEmbedder {
+        fn model_id(&self) -> &str {
+            "floor"
+        }
+
+        fn dims(&self) -> usize {
+            2
+        }
+
+        fn embed(&self, _text: &str) -> Option<Embedding> {
+            Embedding::from_f32(&[1.0, 0.0])
+        }
+
+        fn min_cosine(&self) -> f32 {
+            0.9
+        }
+    }
+
+    #[test]
+    fn floor_comes_from_the_embedder() {
+        let semantic = Semantic::with_embedder(Arc::new(FloorEmbedder));
+        let query = Embedding::from_f32(&[1.0, 0.0]).unwrap();
+        let neighbor = Embedding::from_f32(&[0.85, 0.526_782_9]).unwrap();
+        semantic.apply(&[crate::embedding::index::IndexChange::Upsert {
+            id: "n".to_string(),
+            scope: "global".to_string(),
+            status: crate::model::Status::Confirmed,
+            valid_until: None,
+            embedding: neighbor,
+        }]);
+
+        assert!(semantic.nearest(&query, 5, &|_, _, _| true).is_empty());
+        assert!(semantic.min_cosine() > 0.85);
+    }
+
     #[test]
     fn record_text_joins_and_cuts() {
         assert_eq!(
@@ -313,11 +709,46 @@ pub struct Semantic {
     model: String,
     state: std::sync::Mutex<EngineState>,
     engine: std::sync::RwLock<Option<Engine>>,
+    prepared: std::sync::Mutex<Prepared>,
+    strict: std::sync::atomic::AtomicBool,
 }
 
 struct Engine {
     embedder: Arc<dyn Embedder>,
     index: VectorIndex,
+}
+
+struct Prepared {
+    model: String,
+    clock: u64,
+    jobs: std::collections::HashMap<i64, JobPassages>,
+}
+
+struct JobPassages {
+    touched: u64,
+    map: std::collections::HashMap<[u8; 32], Option<Embedding>>,
+}
+
+impl Prepared {
+    fn empty() -> Prepared {
+        Prepared {
+            model: String::new(),
+            clock: 0,
+            jobs: std::collections::HashMap::new(),
+        }
+    }
+}
+
+pub struct StrictGuard<'a> {
+    semantic: &'a Semantic,
+}
+
+impl Drop for StrictGuard<'_> {
+    fn drop(&mut self) {
+        self.semantic
+            .strict
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for Semantic {
@@ -335,6 +766,8 @@ impl Semantic {
             model: model.to_string(),
             state: std::sync::Mutex::new(state),
             engine: std::sync::RwLock::new(None),
+            prepared: std::sync::Mutex::new(Prepared::empty()),
+            strict: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -347,6 +780,8 @@ impl Semantic {
                 embedder,
                 index: VectorIndex::new(dims),
             })),
+            prepared: std::sync::Mutex::new(Prepared::empty()),
+            strict: std::sync::atomic::AtomicBool::new(false),
         };
 
         Arc::new(semantic)
@@ -358,6 +793,11 @@ impl Semantic {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *engine = Some(Engine { embedder, index });
+        drop(engine);
+        *self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Prepared::empty();
     }
 
     pub fn set_state(&self, state: EngineState) {
@@ -404,7 +844,7 @@ impl Semantic {
             return QueryVector::NotReady(self.reason());
         };
         let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| embedder.embed(text)));
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| embedder.embed_query(text)));
         match result {
             Ok(Some(embedding)) => QueryVector::Vector(embedding),
             Ok(None) => QueryVector::NoTokens,
@@ -430,9 +870,188 @@ impl Semantic {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match engine.as_ref() {
-            Some(engine) => engine.index.nearest(query, k, VECTOR_MIN_COSINE, accept),
+            Some(engine) => engine.index.nearest(query, k, self.min_cosine(), accept),
             None => Vec::new(),
         }
+    }
+
+    pub fn min_cosine(&self) -> f32 {
+        self.embedder()
+            .map(|embedder| embedder.min_cosine())
+            .unwrap_or(VECTOR_MIN_COSINE)
+    }
+
+    /// A stored text: on the server it is a lookup of a prepared passage only.
+    pub fn passage(&self, text: &str) -> Result<QueryVector, NotPrepared> {
+        if self.state() != EngineState::Ready {
+            return Ok(QueryVector::NotReady(self.reason()));
+        }
+        let Some(embedder) = self.embedder() else {
+            return Ok(QueryVector::NotReady(self.reason()));
+        };
+        let key = passage_key(text);
+        if self.strict.load(std::sync::atomic::Ordering::SeqCst) {
+            let prepared = self
+                .prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if prepared.model == embedder.model_id() {
+                for job in prepared.jobs.values() {
+                    if let Some(entry) = job.map.get(&key) {
+                        return Ok(match entry {
+                            Some(embedding) => QueryVector::Vector(embedding.clone()),
+                            None => QueryVector::NoTokens,
+                        });
+                    }
+                }
+            }
+
+            return Err(NotPrepared {
+                text: text.to_string(),
+            });
+        }
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| embedder.embed(text)));
+        match result {
+            Ok(Some(embedding)) => Ok(QueryVector::Vector(embedding)),
+            Ok(None) => Ok(QueryVector::NoTokens),
+            Err(payload) => {
+                let message = panic_message(payload.as_ref());
+                self.set_state(EngineState::Failed(format!(
+                    "embedding panicked: {message}"
+                )));
+
+                Ok(QueryVector::NotReady(self.reason()))
+            }
+        }
+    }
+
+    /// Embeds missing passages outside any caller's lock. Additions never remove
+    /// an entry; only `strict` drops whole jobs.
+    pub fn prepare(
+        &self,
+        job: i64,
+        texts: &[String],
+        deadline: Option<std::time::Instant>,
+    ) -> Preparation {
+        if self.state() != EngineState::Ready {
+            return Preparation::NotReady;
+        }
+        let Some(embedder) = self.embedder() else {
+            return Preparation::NotReady;
+        };
+        let model = embedder.model_id().to_string();
+        {
+            let mut prepared = self
+                .prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if prepared.model != model {
+                *prepared = Prepared::empty();
+                prepared.model = model.clone();
+            }
+        }
+        let total = texts.len();
+        let mut done = 0;
+        for text in texts {
+            let key = passage_key(text);
+            let existing = {
+                let prepared = self
+                    .prepared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                prepared
+                    .jobs
+                    .values()
+                    .find_map(|job| job.map.get(&key).cloned())
+            };
+            if let Some(entry) = existing {
+                self.insert_prepared(job, key, entry);
+                done += 1;
+                continue;
+            }
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return Preparation::OutOfTime { done, total };
+            }
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match deadline {
+                    Some(deadline) => embedder.embed_until(text, deadline),
+                    None => Ok(embedder.embed(text)),
+                }));
+            let entry = match result {
+                Ok(Ok(entry)) => entry,
+                Ok(Err(Expired)) => return Preparation::OutOfTime { done, total },
+                Err(payload) => {
+                    let message = panic_message(payload.as_ref());
+                    self.set_state(EngineState::Failed(format!(
+                        "embedding panicked: {message}"
+                    )));
+
+                    return Preparation::NotReady;
+                }
+            };
+            self.insert_prepared(job, key, entry);
+            done += 1;
+        }
+
+        Preparation::Done
+    }
+
+    fn insert_prepared(&self, job: i64, key: [u8; 32], entry: Option<Embedding>) {
+        let mut prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prepared.clock += 1;
+        let clock = prepared.clock;
+        let passages = prepared.jobs.entry(job).or_insert_with(|| JobPassages {
+            touched: clock,
+            map: std::collections::HashMap::new(),
+        });
+        passages.touched = clock;
+        passages.map.insert(key, entry);
+    }
+
+    /// Runs a step with passage lookups only, after keeping the request's jobs and
+    /// the most recently prepared others.
+    pub fn strict(&self, keep: &[i64]) -> StrictGuard<'_> {
+        debug_assert!(
+            !self.strict.load(std::sync::atomic::Ordering::SeqCst),
+            "a strict guard is already live"
+        );
+        let mut prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(embedder) = self.embedder()
+            && prepared.model != embedder.model_id()
+        {
+            *prepared = Prepared::empty();
+            prepared.model = embedder.model_id().to_string();
+        }
+        if prepared.jobs.len() > PREPARED_JOBS {
+            let mut order: Vec<(i64, u64, bool)> = prepared
+                .jobs
+                .iter()
+                .map(|(job, passages)| (*job, passages.touched, keep.contains(job)))
+                .collect();
+            order.sort_by_key(|(_, touched, kept)| (std::cmp::Reverse(*kept), *touched));
+            let keep_count = order.iter().filter(|(_, _, kept)| *kept).count();
+            let drop_count = order.len() - PREPARED_JOBS.max(keep_count);
+            let doomed: Vec<i64> = order
+                .iter()
+                .filter(|(_, _, kept)| !*kept)
+                .take(drop_count)
+                .map(|(job, _, _)| *job)
+                .collect();
+            for job in doomed {
+                prepared.jobs.remove(&job);
+            }
+        }
+        drop(prepared);
+        self.strict.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        StrictGuard { semantic: self }
     }
 
     pub fn apply(&self, changes: &[index::IndexChange]) {
@@ -489,6 +1108,16 @@ impl Semantic {
             EngineState::Ready => String::new(),
         }
     }
+}
+
+fn passage_key(text: &str) -> [u8; 32] {
+    use sha2::Digest;
+
+    let digest = sha2::Sha256::digest(text.as_bytes());
+    let mut key = [0_u8; 32];
+    key.copy_from_slice(&digest);
+
+    key
 }
 
 pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {

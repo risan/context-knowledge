@@ -193,9 +193,20 @@ pub async fn search_response(
         history: query.history,
         limit,
     };
-    let semantic = query.semantic;
+    let semantic_requested = query.semantic;
+    let semantic = std::sync::Arc::clone(&state.semantic);
+    let query_text = text.clone();
+    let query_vector = tokio::task::spawn_blocking(move || semantic.query(&query_text))
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                format!("the store task failed: {error}"),
+            )
+        })?;
     let outcome = run_store(state, move |store| {
-        store.search_hybrid(&params, model::now())
+        store.search_hybrid_with(&params, model::now(), query_vector)
     })
     .await?;
     let fallback = outcome.fallback.is_some();
@@ -204,7 +215,7 @@ pub async fn search_response(
         .into_iter()
         .map(|mut hit| {
             // An older client cannot parse `semantic`; give it a kind it knows.
-            if !semantic && hit.match_kind == crate::api::MatchKind::Semantic {
+            if !semantic_requested && hit.match_kind == crate::api::MatchKind::Semantic {
                 hit.match_kind = crate::api::MatchKind::Keyword;
             }
 
@@ -535,4 +546,114 @@ pub async fn restore(
         changed,
         record: view,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::api::SearchQuery;
+    use crate::embedding::{GatedEmbedder, Semantic};
+    use crate::model::Status;
+    use crate::model::{Action, Change, RecordContent, RecordState};
+    use crate::server::test_state;
+    use crate::store::Store;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_embedding_runs_outside_the_store_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("ck.db")).unwrap();
+        let content = RecordContent {
+            kind: "fact".to_string(),
+            title: "Deploy day".to_string(),
+            body: "monday".to_string(),
+            aliases: Vec::new(),
+            scope: "global".to_string(),
+            valid_from: None,
+            valid_until: None,
+        };
+        store
+            .create_record(
+                RecordState::new_from_client(content, "dev", model::now()),
+                &Change {
+                    action: Action::Add,
+                    device: Some("dev".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap();
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let semantic = Semantic::with_embedder(Arc::new(gated));
+        store.set_semantic(Arc::clone(&semantic));
+        let state = test_state(store);
+        let search_state = state.clone();
+        let query = SearchQuery {
+            q: "monday".to_string(),
+            repo: None,
+            all_repos: false,
+            history: false,
+            semantic: true,
+            limit: Some(5),
+        };
+        let handler =
+            tokio::spawn(async move { super::search_response(&search_state, query).await });
+        let _ = texts
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the query embedding starts");
+        let write_state = state.clone();
+        let write = tokio::spawn(async move {
+            run_store(&write_state, |store| {
+                store.create_record(
+                    RecordState::new_from_client(
+                        RecordContent {
+                            kind: "fact".to_string(),
+                            title: "During the lock".to_string(),
+                            body: "a write".to_string(),
+                            aliases: Vec::new(),
+                            scope: "global".to_string(),
+                            valid_from: None,
+                            valid_until: None,
+                        },
+                        "dev",
+                        model::now(),
+                    ),
+                    &Change {
+                        action: Action::Add,
+                        device: Some("dev".to_string()),
+                        restored_from: None,
+                    },
+                )
+            })
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), write)
+            .await
+            .expect("the store lock was held during the query embedding")
+            .unwrap()
+            .unwrap();
+        permits.send(()).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), handler)
+            .await
+            .expect("the search answered")
+            .unwrap()
+            .unwrap();
+        let params = SearchParams {
+            query: "monday".to_string(),
+            repo: None,
+            all_repos: false,
+            history: false,
+            limit: 5,
+        };
+        permits.send(()).unwrap();
+        let inside = run_store(&state, move |store| {
+            store.search_hybrid(&params, model::now())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(response.results, inside.hits);
+        assert_eq!(response.fallback, inside.fallback.is_some());
+        assert_eq!(response.results[0].status, Status::Unverified);
+    }
 }

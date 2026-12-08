@@ -2,9 +2,7 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::embedding::{
-    Embedding, EngineState, QueryVector, Semantic, VECTOR_MIN_COSINE, record_text,
-};
+use crate::embedding::{Embedding, EngineState, QueryVector, Semantic, record_text};
 use crate::extract::Finding;
 use crate::model::{self, RecordContent, Status};
 use crate::store::hybrid::fuse;
@@ -100,7 +98,7 @@ pub fn candidates(
     let mut vector = Vec::new();
     if let Some(semantic) = semantic {
         let text = record_text(&query.title, &query.aliases.join("\n"), &query.body);
-        if let QueryVector::Vector(query_vector) = semantic.query(&text) {
+        if let QueryVector::Vector(query_vector) = semantic.passage(&text)? {
             for (id, _) in semantic.nearest(&query_vector, 16, &|candidate_scope, status, _| {
                 candidate_scope == scope
                     && matches!(
@@ -176,7 +174,7 @@ pub fn fill_job_findings(
                 &finding.content.aliases.join("\n"),
                 &finding.content.body,
             );
-            if let QueryVector::Vector(embedding) = semantic.query(&text) {
+            if let QueryVector::Vector(embedding) = semantic.passage(&text)? {
                 conn.execute(
                     "INSERT INTO temp.job_finding_vectors (idx, scale, vector) VALUES (?1, ?2, ?3)",
                     params![
@@ -277,7 +275,7 @@ pub fn job_candidates(
                     continue;
                 };
                 let cosine = query_vector.cosine(&embedding);
-                if cosine >= VECTOR_MIN_COSINE && !seen.contains(&earlier) {
+                if cosine >= semantic.min_cosine() && !seen.contains(&earlier) {
                     scored.push((earlier, cosine));
                 }
             }
@@ -779,6 +777,120 @@ mod tests {
             job_candidates(&store.conn, Some(&semantic), &progress.findings, 1, 5).unwrap(),
             vec![0]
         );
+    }
+
+    struct PairEmbedder {
+        floor: f32,
+    }
+
+    impl crate::embedding::Embedder for PairEmbedder {
+        fn model_id(&self) -> &str {
+            "pair"
+        }
+
+        fn dims(&self) -> usize {
+            2
+        }
+
+        fn embed(&self, text: &str) -> Option<Embedding> {
+            if text.contains('b') {
+                Embedding::from_f32(&[0.85, 0.526_782_9])
+            } else {
+                Embedding::from_f32(&[1.0, 0.0])
+            }
+        }
+
+        fn min_cosine(&self) -> f32 {
+            self.floor
+        }
+    }
+
+    #[test]
+    fn job_candidates_use_the_embedder_floor() {
+        let store = Store::open_in_memory().unwrap();
+        let mut progress = Progress::start(0);
+        finding(&mut progress, "aaa", "aaa");
+        finding(&mut progress, "bbb", "bbb");
+        let strict = Semantic::with_embedder(std::sync::Arc::new(PairEmbedder { floor: 0.9 }));
+        let loose = Semantic::with_embedder(std::sync::Arc::new(PairEmbedder { floor: 0.1 }));
+        fill_job_findings(&store.conn, Some(&strict), &progress.findings).unwrap();
+        assert!(
+            job_candidates(&store.conn, Some(&strict), &progress.findings, 1, 5)
+                .unwrap()
+                .is_empty()
+        );
+        fill_job_findings(&store.conn, Some(&loose), &progress.findings).unwrap();
+        assert_eq!(
+            job_candidates(&store.conn, Some(&loose), &progress.findings, 1, 5).unwrap(),
+            vec![0]
+        );
+    }
+
+    struct ThrowingQueryEmbedder(crate::embedding::test_hash::TestHash);
+
+    impl crate::embedding::Embedder for ThrowingQueryEmbedder {
+        fn model_id(&self) -> &str {
+            self.0.model_id()
+        }
+
+        fn dims(&self) -> usize {
+            self.0.dims()
+        }
+
+        fn embed(&self, text: &str) -> Option<Embedding> {
+            self.0.embed(text)
+        }
+
+        fn embed_query(&self, _text: &str) -> Option<Embedding> {
+            panic!("query embedding must not run for passages")
+        }
+    }
+
+    #[test]
+    fn findings_embed_as_passages() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = create(
+            &mut store,
+            "Deploy day is Monday",
+            "Production deploys on Monday",
+        );
+        let semantic = Semantic::with_embedder(std::sync::Arc::new(ThrowingQueryEmbedder(
+            crate::embedding::test_hash::TestHash::new(&[]),
+        )));
+        embed_all(&mut store, &semantic);
+        let query = query("Deploy day is Monday", "Production deploys on Monday");
+
+        let found = candidates(&store.conn, Some(&semantic), "global", &query, 5).unwrap();
+        assert!(ids(&found).contains(&record.id));
+        let mut progress = Progress::start(0);
+        finding(
+            &mut progress,
+            "Deploy day is Monday",
+            "Production deploys on Monday",
+        );
+        fill_job_findings(&store.conn, Some(&semantic), &progress.findings).unwrap();
+        assert_eq!(semantic.state(), crate::embedding::EngineState::Ready);
+    }
+
+    #[test]
+    fn strict_miss_is_a_store_error() {
+        let store = Store::open_in_memory().unwrap();
+        let semantic = Semantic::with_embedder(std::sync::Arc::new(
+            crate::embedding::test_hash::TestHash::new(&[]),
+        ));
+        let mut progress = Progress::start(0);
+        finding(&mut progress, "Deploy day", "deploys");
+        let _guard = semantic.strict(&[]);
+
+        let error =
+            fill_job_findings(&store.conn, Some(&semantic), &progress.findings).unwrap_err();
+
+        match error {
+            StoreError::NotPrepared { job: None, text } => {
+                assert_eq!(text, record_text("Deploy day", "", "deploys"))
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
