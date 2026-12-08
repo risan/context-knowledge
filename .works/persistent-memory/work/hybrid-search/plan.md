@@ -1376,6 +1376,9 @@ Commands as in Tests (`…` = `timeout 30m unshare -Urpf --mount-proc`). The sui
 - `check`: the test tokenizer writes a 4-byte charsmap trie size, with a test that normalizes through the serialized form.
 - `check`: `ck status` shows an all-repos zero-result search as "all repos" even when it carried a repo.
 - `check`: added the missing S8 and S13 tests (`import_reset_then_hybrid_final_check_rejudges`, `judge_submit_with_changed_earlier_candidates_stays_undecided`, `old_judge_batch_resumes_to_done`, `claim_prepares_only_the_selected_job`).
+- `check`: the keyword and vector candidate queries fetch `FUSED_CANDIDATES` plus the number of `seen` ids and keep the first `FUSED_CANDIDATES` new ones, so excluded ids no longer use up a pass's budget (C5).
+- `check`: `resend_while_preparing` returns the last `preparing` answer when the bench stops during its wait instead of sending again.
+- `check`: `submit_passages_are_what_decide_embeds` and `job_passages_are_what_claim_embeds` compare the guarded step with an unguarded store copy; `job_passages_cover_the_extract_again_path` adds the claim `Again` case (S13).
 
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 7 Major, 1 Minor. All 8 accepted after checking the cited code; no push-back, no escalation.
