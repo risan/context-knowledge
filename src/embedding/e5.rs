@@ -185,6 +185,16 @@ enum Admission {
 }
 
 impl E5Model {
+    /// The session when it is free; a session poisoned by an earlier panic is
+    /// recovered, as every other lock is.
+    fn try_session(&self) -> Option<std::sync::MutexGuard<'_, Session>> {
+        match self.session.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn vector(&self, prefixed: &str, admission: Admission) -> Result<Option<Embedding>, Expired> {
         let ids = self.tokenizer.encode(prefixed, self.max_tokens);
         let length = ids.len();
@@ -210,20 +220,20 @@ impl E5Model {
             }
             Admission::Background => loop {
                 if self.waiting_queries.load(Ordering::SeqCst) == 0
-                    && let Ok(guard) = self.session.try_lock()
+                    && let Some(guard) = self.try_session()
                 {
                     break guard;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             },
             Admission::Until(deadline) => loop {
-                if self.waiting_queries.load(Ordering::SeqCst) == 0
-                    && let Ok(guard) = self.session.try_lock()
-                {
-                    break guard;
-                }
                 if std::time::Instant::now() >= deadline {
                     return Err(Expired);
+                }
+                if self.waiting_queries.load(Ordering::SeqCst) == 0
+                    && let Some(guard) = self.try_session()
+                {
+                    break guard;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             },
@@ -472,6 +482,40 @@ mod tests {
                 .embed_until("x", started + std::time::Duration::from_secs(5))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn expired_deadline_starts_no_inference_on_a_free_session() {
+        let (_temp, model) = model();
+        let deadline = std::time::Instant::now();
+
+        assert!(matches!(model.embed_until("x", deadline), Err(Expired)));
+    }
+
+    #[test]
+    fn background_admission_recovers_a_poisoned_session() {
+        let (_temp, model) = model();
+        let model = Arc::new(model);
+        let poisoner = Arc::clone(&model);
+        let _ = std::thread::spawn(move || {
+            let _session = poisoner.session.lock().unwrap();
+            panic!("an inference panicked while it held the session");
+        })
+        .join();
+        assert!(model.session.is_poisoned());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let background = Arc::clone(&model);
+        std::thread::spawn(move || {
+            let embedded = background.embed("x").is_some();
+            let _ = sender.send(embedded);
+        });
+        assert_eq!(
+            receiver.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        assert!(matches!(model.embed_until("x", deadline), Ok(Some(_))));
     }
 
     #[test]
