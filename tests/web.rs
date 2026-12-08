@@ -1004,6 +1004,54 @@ fn body_whitespace_survives_in_record_conflict_and_diff_views() {
 }
 
 #[test]
+fn other_pages_use_panels() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+
+    let login = web.get("/login");
+    assert!(
+        login.body.contains("<section class=\"panel login\">"),
+        "{}",
+        login.body
+    );
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let error = web.get("/records?status=bogus");
+    assert_eq!(error.status, 400);
+    assert!(error.body.contains("<section class=\"panel\">"), "{}", error.body);
+
+    let diff = web.get(&format!("/records/{id}/diff?from=1&to=2"));
+    assert!(diff.body.contains("<section class=\"panel\">"), "{}", diff.body);
+
+    let index = web.get("/consolidation");
+    assert!(index.body.contains("<section class=\"panel\">"), "{}", index.body);
+
+    let run_page = web.get(&format!("/consolidation/{run}"));
+    assert!(
+        run_page.body.contains("<section class=\"panel\">"),
+        "{}",
+        run_page.body
+    );
+
+    let edit = web.get(&format!("/records/{id}/edit"));
+    assert!(edit.body.contains("class=\"fields\""), "{}", edit.body);
+
+    let changes_at = run_page
+        .body
+        .find("<div class=\"head\"><h2>Changes</h2>")
+        .unwrap_or_else(|| panic!("no Changes head in {}", run_page.body));
+    let revert_at = run_page
+        .body
+        .find(&format!("action=\"/consolidation/{run}/revert\""))
+        .unwrap_or_else(|| panic!("no whole-run revert in {}", run_page.body));
+    assert!(changes_at < revert_at, "{}", run_page.body);
+}
+
+#[test]
 fn pages_never_contain_secrets_or_scripts() {
     let server = TestServer::start();
     let mut web = Web::new(server.url());

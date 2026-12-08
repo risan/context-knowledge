@@ -91,3 +91,20 @@ escaping, link-direction, history and correction-form tests still pass
 unchanged.
 
 Deviations: none.
+
+## S6 — Diff, edit, consolidation, login and error pages [R5]
+
+Files:
+- `src/web/view.rs`: `diff_body` and `change_list` wrap their sections in
+  panels; `edit_body` uses a `.fields` form with the body textarea at 16 rows
+  and a `.submit` row; `consolidation_list` wraps Schedules and Runs in panels
+  and marks the Runs table `list`; `consolidation_report` puts the whole-run
+  revert in the Changes head, wraps changes/gaps/checks/conflicts/notes in
+  panels, and marks check ids and repos `code`; `login_form` and `error_body`
+  use panels.
+- `tests/web.rs`: `other_pages_use_panels` (new).
+
+Existing tests changed: none. `web_run_page_shows_unfinished_sweeps` and
+`a_run_with_only_open_checks_offers_the_whole_run_revert` still pass unchanged.
+
+Deviations: none.

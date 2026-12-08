@@ -186,25 +186,29 @@ pub fn plain_layout(title: &str, body: Markup) -> Markup {
 
 pub fn login_form(message: Option<&str>) -> Markup {
     html! {
-        h1 { "Context Knowledge" }
-        @if let Some(message) = message {
-            p class="error" { (message) }
-        }
-        form method="post" action="/login" {
-            label {
-                "Owner password"
-                input type="password" name="password" autocomplete="current-password";
+        section class="panel login" {
+            h1 { "Context Knowledge" }
+            @if let Some(message) = message {
+                p class="error" { (message) }
             }
-            button type="submit" { "Log in" }
+            form method="post" action="/login" {
+                label {
+                    "Owner password"
+                    input type="password" name="password" autocomplete="current-password";
+                }
+                button type="submit" class="primary" { "Log in" }
+            }
         }
     }
 }
 
 pub fn error_body(message: &str) -> Markup {
     html! {
-        h1 { "Error" }
-        p class="error" { (message) }
-        p { a href="/records" { "Back to the records" } }
+        section class="panel" {
+            h1 { "Error" }
+            p class="error" { (message) }
+            p { a href="/records" { "Back to the records" } }
+        }
     }
 }
 
@@ -826,16 +830,18 @@ fn change_list<T: PartialEq + Clone>(
     let (added, removed) = changes;
 
     html! {
-        h2 { (title) }
-        @if added.is_empty() && removed.is_empty() {
-            p { "No change." }
-        } @else {
-            ul {
-                @for item in added {
-                    li { "added: " (render(item)) }
-                }
-                @for item in removed {
-                    li { "removed: " (render(item)) }
+        section class="panel" {
+            h2 { (title) }
+            @if added.is_empty() && removed.is_empty() {
+                p { "No change." }
+            } @else {
+                ul {
+                    @for item in added {
+                        li { "added: " (render(item)) }
+                    }
+                    @for item in removed {
+                        li { "removed: " (render(item)) }
+                    }
                 }
             }
         }
@@ -857,24 +863,28 @@ pub fn diff_body(id: &str, old: &StoredRecord, new: &StoredRecord) -> Markup {
             },
         ))
         h1 { "Difference v" (old.version) " → v" (new.version) }
-        h2 { "Fields" }
-        @if fields.is_empty() {
-            p { "No field changed." }
-        } @else {
-            table {
-                thead { tr { th { "Field" } th { "Old" } th { "New" } } }
-                tbody {
-                    @for field in &fields {
-                        tr { td { (field.field) } td { (field.old) } td { (field.new) } }
+        section class="panel" {
+            h2 { "Fields" }
+            @if fields.is_empty() {
+                p { "No field changed." }
+            } @else {
+                table {
+                    thead { tr { th { "Field" } th { "Old" } th { "New" } } }
+                    tbody {
+                        @for field in &fields {
+                            tr { td { (field.field) } td { (field.old) } td { (field.new) } }
+                        }
                     }
                 }
             }
         }
-        h2 { "Body" }
-        table class="diff" {
-            tbody {
-                @for row in &rows {
-                    (diff_row(row))
+        section class="panel" {
+            h2 { "Body" }
+            table class="diff" {
+                tbody {
+                    @for row in &rows {
+                        (diff_row(row))
+                    }
                 }
             }
         }
@@ -935,18 +945,22 @@ pub fn edit_body(
         @if let Some(message) = message {
             p class="error" { (message) }
         }
-        form method="post" action=(format!("/records/{id}/edit")) {
-            input type="hidden" name="csrf" value=(session.csrf);
-            input type="hidden" name="base_version" value=(base_version);
-            input type="hidden" name="base_fingerprint" value=(base_fingerprint);
-            label { "Kind" input name="kind" value=(values.kind); }
-            label { "Title" input name="title" value=(values.title); }
-            label { "Repository" input name="scope" value=(values.scope); }
-            label { "Aliases (one per line)" (textarea("aliases", &values.aliases, 4)) }
-            label { "Valid from (YYYY-MM-DD or RFC 3339)" input name="valid_from" value=(values.valid_from); }
-            label { "Valid until (YYYY-MM-DD or RFC 3339)" input name="valid_until" value=(values.valid_until); }
-            label { "Body" (textarea("body", &values.body, 12)) }
-            button type="submit" { "Save" }
+        section class="panel" {
+            form method="post" action=(format!("/records/{id}/edit")) class="fields" {
+                input type="hidden" name="csrf" value=(session.csrf);
+                input type="hidden" name="base_version" value=(base_version);
+                input type="hidden" name="base_fingerprint" value=(base_fingerprint);
+                label { "Kind" input name="kind" value=(values.kind); }
+                label { "Title" input name="title" value=(values.title); }
+                label { "Repository" input name="scope" value=(values.scope); }
+                label { "Aliases (one per line)" (textarea("aliases", &values.aliases, 4)) }
+                label { "Valid from (YYYY-MM-DD or RFC 3339)" input name="valid_from" value=(values.valid_from); }
+                label { "Valid until (YYYY-MM-DD or RFC 3339)" input name="valid_until" value=(values.valid_until); }
+                label { "Body" (textarea("body", &values.body, 16)) }
+                div class="submit" {
+                    button type="submit" class="primary" { "Save" }
+                }
+            }
         }
     }
 }
@@ -954,29 +968,33 @@ pub fn edit_body(
 pub fn consolidation_list(schedules: &[ScheduleStatus], runs: &[RunSummary]) -> Markup {
     html! {
         h1 { "Consolidation" }
-        h2 { "Schedules" }
-        ul {
-            @for schedule in schedules {
-                li { (crate::cli::output::schedule_line(schedule)) }
+        section class="panel" {
+            h2 { "Schedules" }
+            ul {
+                @for schedule in schedules {
+                    li { (crate::cli::output::schedule_line(schedule)) }
+                }
             }
         }
-        h2 { "Runs" }
-        @if runs.is_empty() {
-            p { "No runs yet." }
-        } @else {
-            table {
-                thead {
-                    tr { th { "Run" } th { "State" } th { "Created" } th { "Changes" } th { "Gaps" } th { "Checks" } }
-                }
-                tbody {
-                    @for run in runs {
-                        tr {
-                            td { a href=(format!("/consolidation/{}", run.run)) { (run.run) } }
-                            td { (run.state.as_str()) }
-                            td { (run.created_at) }
-                            td { (run.changes) }
-                            td { (run.gaps) }
-                            td { (run.checks) }
+        section class="panel" {
+            h2 { "Runs" }
+            @if runs.is_empty() {
+                p { "No runs yet." }
+            } @else {
+                table class="list" {
+                    thead {
+                        tr { th { "Run" } th { "State" } th { "Created" } th { "Changes" } th { "Gaps" } th { "Checks" } }
+                    }
+                    tbody {
+                        @for run in runs {
+                            tr {
+                                td { a href=(format!("/consolidation/{}", run.run)) { (run.run) } }
+                                td { (run.state.as_str()) }
+                                td { (run.created_at) }
+                                td { (run.changes) }
+                                td { (run.gaps) }
+                                td { (run.checks) }
+                            }
                         }
                     }
                 }
@@ -1001,7 +1019,7 @@ pub fn consolidation_report(
     html! {
         (crumbs(Section::Consolidation, html! { "run " (report.summary.run) }))
         h1 { "Consolidation run " (report.summary.run) }
-        p {
+        p class="muted" {
             (report.summary.state.as_str()) " at " (report.summary.created_at) ": "
             (report.summary.changes) " changes, " (report.summary.gaps) " gaps, "
             (report.summary.checks) " checks, " (report.summary.conflicts) " conflicts"
@@ -1012,54 +1030,64 @@ pub fn consolidation_report(
         @if let Some(error) = &report.summary.last_error {
             p class="error" { (error) }
         }
-        h2 { "Changes" }
-        @if report.changes.is_empty() {
-            p { "No changes." }
-        } @else {
-            table {
-                thead {
-                    tr { th { "Change" } th { "Record" } th { "Version" } th { "Operations" } th { "Revert" } }
+        section class="panel" {
+            div class="head" {
+                h2 { "Changes" }
+                @if revertible {
+                    form method="post" action=(format!("/consolidation/{}/revert", report.summary.run)) {
+                        input type="hidden" name="csrf" value=(csrf);
+                        button type="submit" { "Revert the whole run" }
+                    }
                 }
-                tbody {
-                    @for change in &report.changes {
-                        tr {
-                            td { (change.seq) }
-                            td {
-                                a href=(format!("/records/{}", change.record)) { (change.title) }
-                                " "
-                                code { (change.record) }
-                            }
-                            td {
-                                @match change.from_version {
-                                    Some(from) => {
-                                        a href=(format!("/records/{}/diff?from={}&to={}", change.record, from, change.to_version)) {
-                                            "v" (from) "→v" (change.to_version)
-                                        }
-                                    }
-                                    None => { "new v" (change.to_version) }
+            }
+            @if report.changes.is_empty() {
+                p { "No changes." }
+            } @else {
+                table {
+                    thead {
+                        tr { th { "Change" } th { "Record" } th { "Version" } th { "Operations" } th { "Revert" } }
+                    }
+                    tbody {
+                        @for change in &report.changes {
+                            tr {
+                                td { (change.seq) }
+                                td {
+                                    a href=(format!("/records/{}", change.record)) { (change.title) }
+                                    " "
+                                    code { (change.record) }
                                 }
-                            }
-                            td {
-                                @for operation in &change.operations {
-                                    div {
-                                        strong { (operation.op) }
-                                        ": " (operation.reason)
-                                        @if !operation.evidence.is_empty() {
-                                            " [" (operation.evidence.join("; ")) "]"
+                                td {
+                                    @match change.from_version {
+                                        Some(from) => {
+                                            a href=(format!("/records/{}/diff?from={}&to={}", change.record, from, change.to_version)) {
+                                                "v" (from) "→v" (change.to_version)
+                                            }
                                         }
+                                        None => { "new v" (change.to_version) }
                                     }
                                 }
-                            }
-                            td {
-                                @if let Some(reverted) = &change.reverted {
-                                    "reverted at " (reverted.at) " by " (reverted.by)
-                                } @else if let Some(reason) = blocked.get(&change.seq) {
-                                    (reason)
-                                } @else {
-                                    form method="post"
-                                        action=(format!("/consolidation/{}/changes/{}/revert", report.summary.run, change.seq)) {
-                                        input type="hidden" name="csrf" value=(csrf);
-                                        button type="submit" { "Revert this change" }
+                                td {
+                                    @for operation in &change.operations {
+                                        div {
+                                            strong { (operation.op) }
+                                            ": " (operation.reason)
+                                            @if !operation.evidence.is_empty() {
+                                                " [" (operation.evidence.join("; ")) "]"
+                                            }
+                                        }
+                                    }
+                                }
+                                td {
+                                    @if let Some(reverted) = &change.reverted {
+                                        "reverted at " (reverted.at) " by " (reverted.by)
+                                    } @else if let Some(reason) = blocked.get(&change.seq) {
+                                        (reason)
+                                    } @else {
+                                        form method="post"
+                                            action=(format!("/consolidation/{}/changes/{}/revert", report.summary.run, change.seq)) {
+                                            input type="hidden" name="csrf" value=(csrf);
+                                            button type="submit" { "Revert this change" }
+                                        }
                                     }
                                 }
                             }
@@ -1068,41 +1096,43 @@ pub fn consolidation_report(
                 }
             }
         }
-        @if revertible {
-            form method="post" action=(format!("/consolidation/{}/revert", report.summary.run)) {
-                input type="hidden" name="csrf" value=(csrf);
-                button type="submit" { "Revert the whole run" }
-            }
-        }
         @if !report.gaps.is_empty() {
-            h2 { "Knowledge gaps" }
-            ul {
-                @for gap in &report.gaps {
-                    li { (gap.query) " (" (crate::cli::output::gap_scope(gap)) ")" }
+            section class="panel" {
+                h2 { "Knowledge gaps" }
+                ul {
+                    @for gap in &report.gaps {
+                        li { (gap.query) " (" (crate::cli::output::gap_scope(gap)) ")" }
+                    }
                 }
             }
         }
         @if !report.checks.is_empty() {
-            h2 { "Checks" }
-            ul {
-                @for check in &report.checks {
-                    li {
-                        "job " (check.job) " record " (check.record) " " (check.repo) ": "
-                        (crate::cli::output::check_state(check))
+            section class="panel" {
+                h2 { "Checks" }
+                ul {
+                    @for check in &report.checks {
+                        li {
+                            "job " (check.job) " record " code { (check.record) } " " code { (check.repo) } ": "
+                            (crate::cli::output::check_state(check))
+                        }
                     }
                 }
             }
         }
         @if !report.conflicts.is_empty() {
-            h2 { "Conflicts" }
-            ul {
-                @for conflict in &report.conflicts { li { (conflict) } }
+            section class="panel" {
+                h2 { "Conflicts" }
+                ul {
+                    @for conflict in &report.conflicts { li { (conflict) } }
+                }
             }
         }
         @if !report.notes.is_empty() {
-            h2 { "Notes" }
-            ul {
-                @for note in &report.notes { li { (note) } }
+            section class="panel" {
+                h2 { "Notes" }
+                ul {
+                    @for note in &report.notes { li { (note) } }
+                }
             }
         }
     }
