@@ -868,8 +868,12 @@ impl Semantic {
             .engine
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The floor comes from the engine already borrowed: a second read of
+        // `self.engine` would queue behind a waiting writer and deadlock.
         match engine.as_ref() {
-            Some(engine) => engine.index.nearest(query, k, self.min_cosine(), accept),
+            Some(engine) => engine
+                .index
+                .nearest(query, k, engine.embedder.min_cosine(), accept),
             None => Vec::new(),
         }
     }
