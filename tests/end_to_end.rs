@@ -16,7 +16,8 @@ use common::sessions::{
     CollectHome, FixtureTurn, append_claude, append_codex, append_omp, append_opencode,
     claude_session, codex_session, omp_session, opencode_db, opencode_session,
 };
-use common::{TestServer, ck_bin};
+use common::web::{Web, input_value};
+use common::{OWNER_PASSWORD, TestServer, ck_bin};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
@@ -216,6 +217,40 @@ fn quote_counts(server: &TestServer, ids: &[String]) -> BTreeMap<String, usize> 
         .collect()
 }
 
+fn get_json(server: &TestServer, id: &str) -> Value {
+    let output = server.ck(server.root(), &["get", id, "--json"]);
+    assert!(
+        output.status.success(),
+        "get {id} failed: {}",
+        stderr_of(&output)
+    );
+    serde_json::from_slice(&output.stdout).expect("a JSON record view")
+}
+
+fn get_version_json(server: &TestServer, id: &str, version: i64) -> Value {
+    let version = version.to_string();
+    let output = server.ck(server.root(), &["get", id, "--version", &version, "--json"]);
+    assert!(
+        output.status.success(),
+        "get {id} v{version} failed: {}",
+        stderr_of(&output)
+    );
+    serde_json::from_slice(&output.stdout).expect("a JSON record view")
+}
+
+fn has_session_source(view: &Value, harness: &str, session: &str) -> bool {
+    view["sources"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .any(|source| {
+            source["type"] == "session"
+                && source["harness"] == harness
+                && source["session"] == session
+        })
+}
+
 fn record_titles(server: &TestServer) -> BTreeSet<String> {
     let store = server.store();
     store
@@ -261,45 +296,8 @@ fn one_finding(user: &Value, marker: &str, title: &str, body: &str) -> String {
 }
 
 fn fixture_provider(fake: &FakeProvider) {
-    fake.on_with(CLAUDE_FACT, |user| {
-        extract_json(
-            "the fixture session mentions a cache flush and a scratch note",
-            json!([
-                finding_json(
-                    "fact",
-                    CLAUDE_TITLE,
-                    CLAUDE_BODY,
-                    json!([turn_quote(user, CLAUDE_FACT)])
-                ),
-                finding_json(
-                    "fact",
-                    SCRATCH_TITLE,
-                    SCRATCH_BODY,
-                    json!([turn_quote(user, SCRATCH_MARKER)])
-                ),
-            ]),
-        )
-    });
-    fake.on_with(CODEX_FACT, |user| {
-        one_finding(user, CODEX_FACT, CODEX_TITLE, CODEX_BODY)
-    });
-    fake.on_with(OMP_FACT, |user| {
-        one_finding(user, OMP_FACT, OMP_TITLE, OMP_BODY)
-    });
-    fake.on_with(OPENCODE_FACT, |user| {
-        one_finding(user, OPENCODE_FACT, OPENCODE_TITLE, OPENCODE_BODY)
-    });
-    for marker in [
-        CLAUDE_APPENDED,
-        CODEX_APPENDED,
-        OMP_APPENDED,
-        OPENCODE_APPENDED,
-    ] {
-        fake.on(
-            marker,
-            &extract_json("appended fixture turns hold no new finding", json!([])),
-        );
-    }
+    // These prompts repeat recorded quotes, which hold the extraction markers,
+    // so the correction and consolidation rules must come first.
     fake.on_judge_all_new();
     fake.on_with(CORRECT_MARKER, |user| {
         let title = user["record"]["title"].as_str().unwrap_or("");
@@ -344,6 +342,45 @@ fn fixture_provider(fake: &FakeProvider) {
             None => review_answer(&[], &[]),
         }
     });
+    fake.on_with(CLAUDE_FACT, |user| {
+        extract_json(
+            "the fixture session mentions a cache flush and a scratch note",
+            json!([
+                finding_json(
+                    "fact",
+                    CLAUDE_TITLE,
+                    CLAUDE_BODY,
+                    json!([turn_quote(user, CLAUDE_FACT)])
+                ),
+                finding_json(
+                    "fact",
+                    SCRATCH_TITLE,
+                    SCRATCH_BODY,
+                    json!([turn_quote(user, SCRATCH_MARKER)])
+                ),
+            ]),
+        )
+    });
+    fake.on_with(CODEX_FACT, |user| {
+        one_finding(user, CODEX_FACT, CODEX_TITLE, CODEX_BODY)
+    });
+    fake.on_with(OMP_FACT, |user| {
+        one_finding(user, OMP_FACT, OMP_TITLE, OMP_BODY)
+    });
+    fake.on_with(OPENCODE_FACT, |user| {
+        one_finding(user, OPENCODE_FACT, OPENCODE_TITLE, OPENCODE_BODY)
+    });
+    for marker in [
+        CLAUDE_APPENDED,
+        CODEX_APPENDED,
+        OMP_APPENDED,
+        OPENCODE_APPENDED,
+    ] {
+        fake.on(
+            marker,
+            &extract_json("appended fixture turns hold no new finding", json!([])),
+        );
+    }
 }
 
 fn session_rows(server: &TestServer) -> Vec<ck::api::SessionSummary> {
@@ -701,4 +738,62 @@ fn session_to_restored_export() {
     assert_eq!(version_total(&server, &ids_after), versions_before);
     assert_eq!(quote_counts(&server, &ids_after), quotes_before);
     assert_eq!(record_titles(&server), titles_before);
+
+    // D4: one web correction and one ck flag each add one version. The web
+    // correction's note does not state the replacement, so it stays
+    // unverified; a flag is agent-originated and stays unverified even when
+    // the response claims the note states the change.
+    let codex_id = record_by_title(&server, CODEX_TITLE);
+    let omp_id = record_by_title(&server, OMP_TITLE);
+    let web_note = "the ledger cadence needs a review";
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{codex_id}"));
+    let pairs = vec![
+        ("csrf".to_string(), input_value(&page.body, "csrf")),
+        (
+            "base_version".to_string(),
+            input_value(&page.body, "base_version"),
+        ),
+        (
+            "base_fingerprint".to_string(),
+            input_value(&page.body, "base_fingerprint"),
+        ),
+        ("note".to_string(), web_note.to_string()),
+        ("line".to_string(), "1".to_string()),
+    ];
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let response = web.post(&format!("/records/{codex_id}/corrections"), &refs);
+    assert_eq!(response.status, 303, "{}", response.body);
+    let flag_note = "the quota is actually triples";
+    let output = server.ck(server.root(), &["flag", &omp_id, "--note", flag_note]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("queued"),
+        "{}",
+        stdout_of(&output)
+    );
+    drain_jobs(&home, &server);
+
+    let view = get_json(&server, &codex_id);
+    assert_eq!(view["id"], codex_id);
+    assert_eq!(view["version"], 2, "{view}");
+    assert_eq!(view["current_version"], 2, "{view}");
+    assert_eq!(view["status"], "unverified", "{view}");
+    assert_eq!(view["body"], CODEX_CORRECTED, "{view}");
+    assert!(has_session_source(&view, "codex", "codex-1"), "{view}");
+    assert_eq!(view["updated_by"]["action"], "correct", "{view}");
+    assert_eq!(get_version_json(&server, &codex_id, 1)["body"], CODEX_BODY);
+
+    let view = get_json(&server, &omp_id);
+    assert_eq!(view["id"], omp_id);
+    assert_eq!(view["version"], 2, "{view}");
+    assert_eq!(view["status"], "unverified", "{view}");
+    assert_eq!(view["body"], OMP_CORRECTED, "{view}");
+    assert!(has_session_source(&view, "omp", "omp-1"), "{view}");
+    assert_eq!(view["updated_by"]["action"], "correct", "{view}");
+    assert_eq!(get_version_json(&server, &omp_id, 1)["body"], OMP_BODY);
 }
