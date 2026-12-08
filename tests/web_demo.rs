@@ -166,6 +166,9 @@ fn checksum_line() -> String {
     format!("checksum:{}", "a".repeat(183))
 }
 
+/// Seeds the demo records. Run it only while no `ck serve` uses the same database:
+/// the failed correction is claimed at past times, so its leases are already
+/// expired and a running server's ticker would release them before `fail_step`.
 fn seed_demo(store: &mut Store, db: &Path) -> Demo {
     seed_list_rows(store);
 
