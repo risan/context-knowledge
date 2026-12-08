@@ -629,10 +629,18 @@ mod tests {
             QueryVector::NotReady(_)
         ));
         assert!(matches!(semantic.state(), EngineState::Failed(_)));
+
+        // `prepare` on a ready engine catches the panic itself.
+        let fresh = Semantic::with_embedder(Arc::new(PanickingEmbedder));
+        assert_eq!(fresh.state(), EngineState::Ready);
         assert_eq!(
-            semantic.prepare(1, &["boom".to_string()], None),
+            fresh.prepare(1, &["boom".to_string()], None),
             Preparation::NotReady
         );
+        assert!(matches!(
+            fresh.state(),
+            EngineState::Failed(message) if message.contains("embedding panicked")
+        ));
     }
 
     struct FloorEmbedder;
