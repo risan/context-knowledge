@@ -1379,6 +1379,8 @@ Commands as in Tests (`…` = `timeout 30m unshare -Urpf --mount-proc`). The sui
 - `check`: the keyword and vector candidate queries fetch `FUSED_CANDIDATES` plus the number of `seen` ids and keep the first `FUSED_CANDIDATES` new ones, so excluded ids no longer use up a pass's budget (C5).
 - `check`: `resend_while_preparing` returns the last `preparing` answer when the bench stops during its wait instead of sending again.
 - `check`: `submit_passages_are_what_decide_embeds` and `job_passages_are_what_claim_embeds` compare the guarded step with an unguarded store copy; `job_passages_cover_the_extract_again_path` adds the claim `Again` case (S13).
+- `check` (orchestrator): C10's filler vocabulary now includes every lowercased word of the fixture's titles, bodies and aliases, not only the questions' words; the body cut lands on a char boundary and ignores trailing whitespace the store trims. R8 is re-measured on this corpus (build-report.md).
+- C9 exception (orchestrator decision, recorded for the owner): `eval/questions.toml` v1 has 5 cross-language paraphrases (C9 asks for 6), and some paraphrases reuse title words. D20 freezes the measured v1 set, so it stays as built; a v2 question set with 6 cross-language items and stricter paraphrases is a follow-up with its own R6 run. HOLD 0.80 remains the honest estimate for new paraphrases.
 
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 7 Major, 1 Minor. All 8 accepted after checking the cited code; no push-back, no escalation.
