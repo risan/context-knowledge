@@ -336,6 +336,8 @@ impl Store {
                     hints,
                 )?;
             }
+            // Both tiers together give at most one budget of keyword candidates.
+            keyword.truncate(FUSED_CANDIDATES);
         }
 
         let repo = params.repo.clone();
@@ -1149,6 +1151,53 @@ mod tests {
         // alone, so a record with only the rare term is still a keyword hit.
         let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
         assert_eq!(ids, vec![both.id.as_str(), rare.id.as_str()], "{hits:?}");
+    }
+
+    #[test]
+    fn keyword_tiers_share_one_budget() {
+        let mut store = Store::open_in_memory().unwrap();
+        let filler = "filler ".repeat(200);
+        for index in 0..10 {
+            create(
+                &mut store,
+                &format!("Plain record {index}"),
+                &format!("alpha beta {filler}"),
+                "global",
+            );
+        }
+        // Title matches outrank the long AND matches in the OR tier, so the OR
+        // tier alone brings a full budget of new ids. Unrelated records keep
+        // `alpha` from being a common term.
+        for index in 0..60 {
+            create(
+                &mut store,
+                &format!("Alpha note {index}"),
+                "short",
+                "global",
+            );
+        }
+        for index in 0..500 {
+            create(&mut store, &format!("Other {index}"), "unrelated", "global");
+        }
+        let terms = search_terms("alpha beta");
+        let or_terms = store.or_terms(&terms, OR_TERM_MAX_DOCS).unwrap();
+        let query = crate::embedding::Embedding::from_f32(&[1.0, 0.0]).unwrap();
+
+        let rows = store
+            .group_candidates(
+                &params("alpha beta", None),
+                &query,
+                &terms,
+                &or_terms,
+                Freshness::Current,
+                model::now(),
+                &std::collections::HashSet::new(),
+                &std::collections::HashSet::new(),
+                &mut std::collections::HashMap::new(),
+            )
+            .unwrap();
+
+        assert_eq!(rows.current.len(), FUSED_CANDIDATES);
     }
 
     #[test]
