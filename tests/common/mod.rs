@@ -683,10 +683,22 @@ pub fn run_tty(
     typed: &[&str],
     secs: u64,
 ) -> TtyRun {
+    run_tty_cols(program, args, env, cwd, typed, secs, 80)
+}
+
+pub fn run_tty_cols(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    cwd: &Path,
+    typed: &[&str],
+    secs: u64,
+    cols: u16,
+) -> TtyRun {
     let pair = portable_pty::native_pty_system()
         .openpty(portable_pty::PtySize {
             rows: 24,
-            cols: 80,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })

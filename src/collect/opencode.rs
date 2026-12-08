@@ -112,10 +112,10 @@ fn schema_is_supported(conn: &Connection) -> Result<bool, String> {
     Ok(supported)
 }
 
-pub fn discover(db: &Path) -> Discovery {
+pub fn discover(db: &Path, on_session: &mut dyn FnMut(usize)) -> Discovery {
     let mut discovery = Discovery::new(db.is_file());
     if discovery.installed
-        && let Err(error) = read_discovery(db, &mut discovery)
+        && let Err(error) = read_discovery(db, &mut discovery, on_session)
     {
         discovery.error = Some(error);
     }
@@ -123,7 +123,11 @@ pub fn discover(db: &Path) -> Discovery {
     discovery
 }
 
-fn read_discovery(db: &Path, discovery: &mut Discovery) -> Result<(), String> {
+fn read_discovery(
+    db: &Path,
+    discovery: &mut Discovery,
+    on_session: &mut dyn FnMut(usize),
+) -> Result<(), String> {
     let conn = open_read_only(db)?;
     if !schema_is_supported(&conn)? {
         discovery.unknown.push(UnknownFormatSession {
@@ -178,6 +182,7 @@ fn read_discovery(db: &Path, discovery: &mut Discovery) -> Result<(), String> {
                 version: Some(version),
             });
             discovery.unknown_headers.push(header);
+            on_session(discovery.sessions());
 
             continue;
         }
@@ -190,6 +195,7 @@ fn read_discovery(db: &Path, discovery: &mut Discovery) -> Result<(), String> {
             },
             end: max_seq.unwrap_or(-1),
         });
+        on_session(discovery.sessions());
     }
 
     Ok(())
@@ -604,7 +610,7 @@ CREATE TABLE session_part (
         );
         add_part(&conn, "m2", "s1", 1, "text", json!({"text":"hello"}));
 
-        let discovery = discover(&db);
+        let discovery = discover(&db, &mut |_| {});
         assert!(discovery.installed);
         assert_eq!(discovery.found.len(), 1);
         assert_eq!(discovery.found[0].header.native_id, "s1");
@@ -856,6 +862,20 @@ CREATE TABLE session_part (
     }
 
     #[test]
+    fn discover_reports_sessions_found_so_far() {
+        let (_temp, db, conn) = fixture();
+        add_session(&conn, "p1", None, "2.4.5", "2026-12-01T10:00:00Z");
+        add_session(&conn, "c1", Some("p1"), "2.4.5", "2026-12-01T10:00:02Z");
+        let mut counts = Vec::new();
+
+        let discovery = discover(&db, &mut |count| counts.push(count));
+
+        assert_eq!(counts, vec![1, 2]);
+        assert_eq!(counts.last().copied(), Some(discovery.sessions()));
+        assert_eq!(discovery.sessions(), 2);
+    }
+
+    #[test]
     fn child_session_has_parent_and_assistant_prompts() {
         let (_temp, db, conn) = fixture();
         add_session(&conn, "p1", None, "2.4.5", "2026-12-01T10:00:00Z");
@@ -870,7 +890,7 @@ CREATE TABLE session_part (
             json!({"text":"prompt"}),
         );
 
-        let discovery = discover(&db);
+        let discovery = discover(&db, &mut |_| {});
         let child = discovery
             .found
             .iter()
@@ -893,7 +913,7 @@ CREATE TABLE session_part (
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch("CREATE TABLE other (id TEXT)").unwrap();
 
-        let discovery = discover(&db);
+        let discovery = discover(&db, &mut |_| {});
 
         assert!(discovery.installed);
         assert!(discovery.found.is_empty());
@@ -907,7 +927,7 @@ CREATE TABLE session_part (
         let (_temp, db, conn) = fixture();
         add_session(&conn, "s1", None, "3.0.0", "2026-12-01T10:00:00Z");
 
-        let discovery = discover(&db);
+        let discovery = discover(&db, &mut |_| {});
 
         assert!(discovery.found.is_empty());
         assert_eq!(discovery.unknown.len(), 1);
@@ -919,7 +939,7 @@ CREATE TABLE session_part (
     fn missing_database_is_not_installed() {
         let temp = tempfile::tempdir().unwrap();
 
-        let discovery = discover(&temp.path().join("missing.db"));
+        let discovery = discover(&temp.path().join("missing.db"), &mut |_| {});
 
         assert!(!discovery.installed);
         assert!(discovery.found.is_empty());
@@ -952,7 +972,7 @@ CREATE TABLE session_part (
             .unwrap();
 
         let started = Instant::now();
-        let discovery = discover(&db);
+        let discovery = discover(&db, &mut |_| {});
         let read = read_turns(&source(&db, "s1"), -1, false).unwrap();
         let elapsed = started.elapsed();
 
@@ -989,7 +1009,7 @@ CREATE TABLE session_part (
         drop(conn);
 
         let before = hash(&db);
-        discover(&db);
+        discover(&db, &mut |_| {});
         read_turns(&source(&db, "s1"), -1, false).unwrap();
         let after = hash(&db);
 

@@ -71,7 +71,10 @@ pub struct ScopeRules {
     pub job_dir: PathForms,
     pub exclude_paths: Vec<PathForms>,
     pub exclude_repos: Vec<String>,
+    pub exclude_owners: Vec<String>,
     pub include: Vec<PathForms>,
+    pub include_repos: Vec<String>,
+    pub include_owners: Vec<String>,
 }
 
 impl ScopeRules {
@@ -86,11 +89,14 @@ impl ScopeRules {
             job_dir: PathForms::of(&paths.job_dir),
             exclude_paths,
             exclude_repos: config.exclude_repos.clone(),
+            exclude_owners: config.exclude_owners.clone(),
             include: config
                 .include
                 .iter()
                 .map(|path| PathForms::of(path))
                 .collect(),
+            include_repos: config.include_repos.clone(),
+            include_owners: config.include_owners.clone(),
         }
     }
 
@@ -127,22 +133,39 @@ impl ScopeRules {
                 return Err(SkipReason::Excluded);
             }
             if let Some(identity) = identity_of(header)
-                && self.exclude_repos.contains(&identity)
+                && (self.exclude_repos.contains(&identity)
+                    || self
+                        .exclude_owners
+                        .iter()
+                        .any(|prefix| crate::repo::matches_owner(&identity, prefix)))
             {
                 return Err(SkipReason::Excluded);
             }
         }
 
         let root = chain.last().copied().unwrap_or(session);
-        if !self.include.is_empty() {
+        if !self.include.is_empty()
+            || !self.include_repos.is_empty()
+            || !self.include_owners.is_empty()
+        {
             let cwd = PathForms::of(Path::new(&root.cwd));
             let under = self
                 .include
                 .iter()
                 .any(|include| forms_under(&cwd, include));
-            let known_repo =
-                identity_of(root).is_some_and(|identity| repos_under_includes.contains(&identity));
-            if !under && !known_repo {
+            let identity = identity_of(root);
+            let known_repo = identity
+                .as_ref()
+                .is_some_and(|identity| repos_under_includes.contains(identity));
+            let listed = identity
+                .as_ref()
+                .is_some_and(|identity| self.include_repos.contains(identity));
+            let matches_owner = identity.as_ref().is_some_and(|identity| {
+                self.include_owners
+                    .iter()
+                    .any(|prefix| crate::repo::matches_owner(identity, prefix))
+            });
+            if !under && !known_repo && !listed && !matches_owner {
                 return Err(SkipReason::OutsideInclude);
             }
         }
@@ -312,8 +335,38 @@ pub fn repos_under(roots: &[PathBuf], max_dirs: usize) -> (BTreeSet<String>, Opt
     (repos, error)
 }
 
+/// The include-root walk runs at most once per collection run and only when
+/// there are path roots to walk.
+#[derive(Debug, Default)]
+pub struct IncludeWalk {
+    repos: Option<BTreeSet<String>>,
+}
+
+impl IncludeWalk {
+    pub fn repos(
+        &mut self,
+        roots: &[PathBuf],
+        walk: impl FnOnce(&[PathBuf]) -> (BTreeSet<String>, Option<String>),
+        refused: &mut Vec<String>,
+    ) -> Option<&BTreeSet<String>> {
+        if roots.is_empty() {
+            return None;
+        }
+        if self.repos.is_none() {
+            let (repos, error) = walk(roots);
+            if let Some(error) = error {
+                refused.push(error);
+            }
+            self.repos = Some(repos);
+        }
+
+        self.repos.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::{BTreeSet, HashMap};
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -359,7 +412,10 @@ mod tests {
                 forms("/srv/scratch"),
             ],
             exclude_repos: vec!["github.com/acme/secret".to_string()],
+            exclude_owners: Vec::new(),
             include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
         }
     }
 
@@ -448,7 +504,10 @@ mod tests {
             job_dir: PathForms::of(&job_dir),
             exclude_paths: vec![PathForms::of(&excluded_real)],
             exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
             include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
         };
         let map = HashMap::new();
 
@@ -569,7 +628,10 @@ mod tests {
             job_dir: forms("/work/jobs"),
             exclude_paths: vec![forms("/tmp")],
             exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
             include: vec![forms("/home/u/code")],
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
         };
         let map = HashMap::new();
         assert_eq!(
@@ -680,6 +742,502 @@ mod tests {
                 setup
             ),
             Err(SkipReason::BeforeSetup)
+        );
+    }
+
+    #[test]
+    fn exclude_owner_wins_over_every_include() {
+        let setup = Some(ts("2026-12-01T12:00:00Z"));
+        let rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: vec![forms("/tmp")],
+            exclude_repos: Vec::new(),
+            exclude_owners: vec!["github.com/acme".to_string()],
+            include: vec![forms("/home/u/code")],
+            include_repos: vec!["github.com/acme/widgets".to_string()],
+            include_owners: vec!["github.com/acme".to_string()],
+        };
+
+        // Matches the include root, an include identity and an include pattern.
+        let map = identities(&[("/home/u/code/widgets", "github.com/acme/widgets")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/home/u/code/widgets"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::Excluded)
+        );
+
+        // A parent that matches the exclude pattern.
+        let map = identities(&[
+            ("/w/x", "github.com/other/x"),
+            ("/w/widgets", "github.com/acme/widgets"),
+        ]);
+        let parent = header("parent", "/w/widgets");
+        assert_eq!(
+            rules.decide(
+                &child("s1", "parent", "/w/x"),
+                &[&parent],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::Excluded)
+        );
+
+        // An intermediate ancestor that matches the exclude pattern.
+        let map = identities(&[
+            ("/w/x", "github.com/other/x"),
+            ("/w/team", "github.com/acme/team/tool"),
+            ("/w/y", "github.com/other/y"),
+        ]);
+        let parent = header("parent", "/w/team");
+        let root = header("root", "/w/y");
+        assert_eq!(
+            rules.decide(
+                &child("s1", "parent", "/w/x"),
+                &[&parent, &root],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::Excluded)
+        );
+
+        // An exclude identity beats an include pattern.
+        let rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: vec!["github.com/acme/widgets".to_string()],
+            exclude_owners: Vec::new(),
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: vec!["github.com/acme".to_string()],
+        };
+        let map = identities(&[("/w/widgets", "github.com/acme/widgets")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/w/widgets"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                setup
+            ),
+            Err(SkipReason::Excluded)
+        );
+    }
+
+    #[test]
+    fn include_owner_judges_the_chain_root() {
+        let rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: vec!["github.com/acme".to_string()],
+        };
+
+        let map = identities(&[("/w/widgets", "github.com/acme/widgets")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/w/widgets"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+        let map = identities(&[("/w/x", "github.com/other/x")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/w/x"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/w/no-repo"),
+                &[],
+                &identity_of(&HashMap::new()),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+
+        // The chain root decides, not the session.
+        let map = identities(&[
+            ("/w/x", "github.com/other/x"),
+            ("/w/widgets", "github.com/acme/widgets"),
+        ]);
+        let root = header("root", "/w/widgets");
+        assert_eq!(
+            rules.decide(
+                &child("s1", "root", "/w/x"),
+                &[&root],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+        let map = identities(&[
+            ("/w/x", "github.com/acme/widgets"),
+            ("/w/y", "github.com/other/x"),
+        ]);
+        let root = header("root", "/w/y");
+        assert_eq!(
+            rules.decide(
+                &child("s1", "root", "/w/x"),
+                &[&root],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+
+        // An included exact identity.
+        let rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
+            include: Vec::new(),
+            include_repos: vec!["github.com/acme/widgets".to_string()],
+            include_owners: Vec::new(),
+        };
+        let map = identities(&[("/w/widgets", "github.com/acme/widgets")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/w/widgets"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+        let map = identities(&[("/w/other", "github.com/acme/other")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/w/other"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+    }
+
+    #[test]
+    fn mixed_include_admits_through_any_alternative() {
+        let rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
+            include: vec![forms("/home/u/code")],
+            include_repos: vec!["github.com/beta/one".to_string()],
+            include_owners: vec!["github.com/acme".to_string()],
+        };
+
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/home/u/code/x"),
+                &[],
+                &identity_of(&HashMap::new()),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+        let map = identities(&[("/elsewhere/one", "github.com/beta/one")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/elsewhere/one"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+        let map = identities(&[("/elsewhere/w", "github.com/acme/w")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/elsewhere/w"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+
+        let map = identities(&[("/elsewhere/wt", "github.com/gamma/wt")]);
+        let mut found = BTreeSet::new();
+        found.insert("github.com/gamma/wt".to_string());
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/elsewhere/wt"),
+                &[],
+                &identity_of(&map),
+                &found,
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/elsewhere/wt"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+
+        let map = identities(&[("/elsewhere/z", "github.com/zeta/z")]);
+        assert_eq!(
+            rules.decide(
+                &header("s1", "/elsewhere/z"),
+                &[],
+                &identity_of(&map),
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+    }
+
+    #[test]
+    fn codex_hint_meets_owner_patterns() {
+        if !in_clean_environment("codex_hint_meets_owner_patterns") {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+
+        let include_rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: vec!["github.com/acme".to_string()],
+        };
+        let exclude_rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: Vec::new(),
+            exclude_owners: vec!["github.com/acme".to_string()],
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
+        };
+
+        // (1) A non-git cwd judged by its hint.
+        let plain = home.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let mut session = header("s1", plain.to_str().unwrap());
+        session.repo_hint = Some("github.com/acme/x".to_string());
+        let identities = RefCell::new(Identities::new());
+        let identity_of = |header: &SessionHeader| {
+            identities
+                .borrow_mut()
+                .identity(header, &include_rules.include)
+        };
+        assert_eq!(
+            include_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
+            Ok(())
+        );
+        assert_eq!(
+            exclude_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
+            Err(SkipReason::Excluded)
+        );
+
+        // (2) Git detection wins over the hint.
+        let repo = repo(home, "other-y", "git@github.com:other/y.git");
+        let mut session = header("s1", repo.to_str().unwrap());
+        session.repo_hint = Some("github.com/acme/x".to_string());
+        let identities = RefCell::new(Identities::new());
+        let identity_of = |header: &SessionHeader| {
+            identities
+                .borrow_mut()
+                .identity(header, &include_rules.include)
+        };
+        assert_eq!(
+            include_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
+            Err(SkipReason::OutsideInclude)
+        );
+        assert_eq!(
+            exclude_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
+            Ok(())
+        );
+
+        // (3) One cwd, two hints, one identity cache.
+        let plain = home.join("plain");
+        let mut hinted_acme = header("codex-1", plain.to_str().unwrap());
+        hinted_acme.repo_hint = Some("github.com/acme/x".to_string());
+        let mut hinted_other = header("codex-2", plain.to_str().unwrap());
+        hinted_other.repo_hint = Some("github.com/other/y".to_string());
+        let identities = RefCell::new(Identities::new());
+        let identity_of = |header: &SessionHeader| {
+            identities
+                .borrow_mut()
+                .identity(header, &include_rules.include)
+        };
+        assert_eq!(
+            include_rules.decide(
+                &hinted_acme,
+                &[],
+                &identity_of,
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            include_rules.decide(
+                &hinted_other,
+                &[],
+                &identity_of,
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Err(SkipReason::OutsideInclude)
+        );
+        assert_eq!(
+            include_rules.decide(
+                &hinted_acme,
+                &[],
+                &identity_of,
+                &no_walk(),
+                false,
+                true,
+                None
+            ),
+            Ok(())
+        );
+
+        // (4) A deleted cwd without include path roots still uses the hint.
+        let mut session = header("s1", home.join("deleted/x").to_str().unwrap());
+        session.repo_hint = Some("github.com/acme/x".to_string());
+        let identities = RefCell::new(Identities::new());
+        let identity_of = |header: &SessionHeader| {
+            identities
+                .borrow_mut()
+                .identity(header, &include_rules.include)
+        };
+        assert_eq!(
+            include_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
+            Ok(())
+        );
+        assert_eq!(
+            exclude_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
+            Err(SkipReason::Excluded)
+        );
+    }
+
+    #[test]
+    fn include_walk_never_starts_without_path_roots() {
+        let mut include_walk = IncludeWalk::default();
+        let mut refused = Vec::new();
+        let mut calls = 0;
+        let mut walker = |_: &[PathBuf]| {
+            calls += 1;
+
+            (BTreeSet::new(), None)
+        };
+
+        assert_eq!(include_walk.repos(&[], &mut walker, &mut refused), None);
+        assert_eq!(include_walk.repos(&[], &mut walker, &mut refused), None);
+        assert_eq!(calls, 0);
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn include_walk_starts_once_and_reports_its_error_once() {
+        let roots = vec![PathBuf::from("/x")];
+        let mut include_walk = IncludeWalk::default();
+        let mut refused = Vec::new();
+        let mut calls = 0;
+        let mut walker = |walked: &[PathBuf]| {
+            calls += 1;
+            assert_eq!(walked, roots.as_slice());
+            let mut repos = BTreeSet::new();
+            repos.insert("github.com/acme/a".to_string());
+
+            (
+                repos,
+                Some("include-root walk stopped after 3 directories".to_string()),
+            )
+        };
+
+        for _ in 0..3 {
+            let repos = include_walk
+                .repos(&roots, &mut walker, &mut refused)
+                .unwrap();
+            assert!(repos.contains("github.com/acme/a"));
+        }
+
+        assert_eq!(calls, 1);
+        assert_eq!(
+            refused,
+            vec!["include-root walk stopped after 3 directories"]
         );
     }
 

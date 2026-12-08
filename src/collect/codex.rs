@@ -122,7 +122,11 @@ fn is_subagent_source(source: Option<&Value>) -> bool {
     matches!(source, Some(Value::Object(map)) if map.contains_key("subagent"))
 }
 
-pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
+pub fn discover(
+    root: &Path,
+    state: &mut CollectState,
+    on_session: &mut dyn FnMut(usize),
+) -> Discovery {
     let mut discovery = Discovery::new(root.is_dir());
     if !discovery.installed {
         return discovery;
@@ -178,6 +182,7 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
                 }
             }
         }
+        on_session(discovery.sessions());
     }
 
     discovery
@@ -514,7 +519,7 @@ mod tests {
 
     fn found_header(root: &Path) -> SessionHeader {
         let mut state = CollectState::open_in_memory().unwrap();
-        let discovery = discover(root, &mut state);
+        let discovery = discover(root, &mut state, &mut |_| {});
 
         discovery.found[0].header.clone()
     }
@@ -706,6 +711,29 @@ mod tests {
     }
 
     #[test]
+    fn discover_reports_sessions_found_so_far() {
+        let temp = temp();
+        let root = temp.path().join("sessions");
+        write_lines(
+            &root.join("2026/12/08/rollout-good.jsonl"),
+            &[session_meta("c1", None, json!("exec"), None)],
+        );
+        write_lines(
+            &root.join("2026/12/08/rollout-a.jsonl"),
+            &[response_item("2026-12-01T10:00:01Z", message("user", "hi"))],
+        );
+        let mut state = CollectState::open_in_memory().unwrap();
+        let mut counts = Vec::new();
+
+        let discovery = discover(&root, &mut state, &mut |count| counts.push(count));
+
+        assert_eq!(counts, vec![1, 2]);
+        assert_eq!(counts.last().copied(), Some(discovery.sessions()));
+        assert_eq!(discovery.found.len(), 1);
+        assert_eq!(discovery.unknown.len(), 1);
+    }
+
+    #[test]
     fn first_line_not_session_meta_is_unknown_format() {
         let temp = temp();
         let root = temp.path().join("sessions");
@@ -716,7 +744,7 @@ mod tests {
         );
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert!(discovery.found.is_empty());
         assert_eq!(discovery.unknown.len(), 1);
@@ -735,7 +763,7 @@ mod tests {
         write_lines(&path, &[line]);
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert!(discovery.found.is_empty());
         assert_eq!(discovery.unknown.len(), 1);
@@ -825,7 +853,7 @@ mod tests {
         write_lines(&path, &[session_meta("c2", None, json!("cli"), None)]);
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert_eq!(discovery.found.len(), 1);
         assert_eq!(discovery.found[0].header.native_id, "c2");

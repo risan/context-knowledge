@@ -21,6 +21,21 @@ fn stderr_of(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
+fn final_clear(output: &str) -> usize {
+    let index = output
+        .rfind("\r\x1b[K")
+        .unwrap_or_else(|| panic!("no progress clear in {output:?}"));
+    let rest = &output[index..];
+    for marker in ["scanning ", "looking for repositories", "uploading "] {
+        assert!(
+            !rest.contains(marker),
+            "{marker:?} after the final clear in {output:?}"
+        );
+    }
+
+    index
+}
+
 fn turn_texts(
     server: &TestServer,
     harness: ck::model::Harness,
@@ -103,6 +118,54 @@ fn four_harnesses(
 
     (claude, codex, omp, conn)
 }
+
+fn one_session(home: &CollectHome) {
+    let repo = home.repo("widgets", "git@github.com:acme/widgets.git");
+    claude_session(
+        home.home(),
+        repo.to_str().unwrap(),
+        "claude-1",
+        ts("2026-12-01T10:00:00Z"),
+        &[FixtureTurn::User("hi")],
+    );
+}
+
+fn mixed_outcomes(home: &CollectHome, server: &TestServer) {
+    let repo = home.repo("widgets", "git@github.com:acme/widgets.git");
+    let cwd = repo.to_str().unwrap().to_string();
+    let start = ts("2026-12-01T10:00:00Z");
+    claude_session(home.home(), &cwd, "dup", start, &[FixtureTurn::User("dup")]);
+
+    let output = home.ck(server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    std::fs::remove_dir_all(home.home().join(".local/state/ck")).unwrap();
+
+    claude_session(
+        home.home(),
+        &cwd,
+        "kept",
+        start,
+        &[FixtureTurn::User("kept")],
+    );
+    claude_session(
+        home.home(),
+        &cwd,
+        "private",
+        start,
+        &[FixtureTurn::User("<private>gone</private>")],
+    );
+    claude_session(
+        home.home(),
+        &format!("/{}", "a".repeat(4096)),
+        "too-long",
+        start,
+        &[FixtureTurn::User("refused")],
+    );
+}
+
+const ONE_SESSION_SUMMARY: &str = "claude: 1 sessions, 1 turns\ncodex: not installed\nomp: not installed\nopencode: not installed\nskipped: 0 excluded, 0 own jobs, 0 outside include roots, 0 before setup, 0 with unknown parent\nuploaded 1 sessions, 1 turns\n";
+
+const MIXED_SUMMARY: &str = "claude: 4 sessions, 3 turns\ncodex: not installed\nomp: not installed\nopencode: not installed\nskipped: 0 excluded, 0 own jobs, 0 outside include roots, 0 before setup, 0 with unknown parent\nuploaded 1 sessions, 1 turns\n";
 
 #[test]
 fn collect_sees_only_the_test_home() {
@@ -374,6 +437,187 @@ fn include_root_collects_repo_and_worktree_only() {
             .unwrap()
             .iter()
             .all(|row| row.session != "omp-1")
+    );
+}
+
+#[test]
+fn include_owner_pattern_collects_only_chains_rooted_in_that_owner() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    home.write_config("[collect]\ninclude = [\"github.com/acme/*\"]\n");
+    let widgets = home.repo("widgets", "git@github.com:acme/widgets.git");
+    let other = home.repo("other-x", "git@github.com:other/x.git");
+    let widgets_cwd = widgets.to_str().unwrap().to_string();
+    let other_cwd = other.to_str().unwrap().to_string();
+    let start = ts("2026-12-01T10:00:00Z");
+
+    let acme = claude_session(
+        home.home(),
+        &widgets_cwd,
+        "acme-1",
+        start,
+        &[FixtureTurn::User("acme work")],
+    );
+    claude_subagent(
+        &acme,
+        "a",
+        &other_cwd,
+        start,
+        &[FixtureTurn::Assistant("other work")],
+    );
+    let outside = claude_session(
+        home.home(),
+        &other_cwd,
+        "other-1",
+        start,
+        &[FixtureTurn::User("outside work")],
+    );
+    claude_subagent(
+        &outside,
+        "b",
+        &widgets_cwd,
+        start,
+        &[FixtureTurn::Assistant("widgets work")],
+    );
+
+    let output = home.ck(&server, &["collect", "--history", "--dry-run"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        stdout_of(&output),
+        "would collect claude github.com/acme/widgets: 1 sessions\n\
+         would collect claude github.com/other/x: 1 sessions\n\
+         skipped: 0 excluded, 0 own jobs, 2 outside include roots, 0 before setup, 0 with unknown parent\n\
+         would collect 2 sessions; nothing uploaded\n"
+    );
+    assert!(server.store().list_sessions(false, 500).unwrap().is_empty());
+
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let text = stdout_of(&output);
+    assert!(text.contains("2 outside include roots"), "{text}");
+    assert!(text.contains("uploaded 2 sessions, 2 turns"), "{text}");
+
+    let sessions = server.store().list_sessions(false, 500).unwrap();
+    let mut ids: Vec<&str> = sessions.iter().map(|row| row.session.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["acme-1", "acme-1/agent-a"]);
+    assert_eq!(
+        session_row(&server, ck::model::Harness::Claude, "acme-1")
+            .repo
+            .as_deref(),
+        Some("github.com/acme/widgets")
+    );
+    assert_eq!(
+        session_row(&server, ck::model::Harness::Claude, "acme-1/agent-a")
+            .repo
+            .as_deref(),
+        Some("github.com/other/x")
+    );
+}
+
+#[test]
+fn exclude_owner_pattern_uploads_nothing_from_that_owner() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    home.write_config("[collect]\nexclude = [\"github.com/acme/*\"]\n");
+    let widgets = home.repo("widgets", "git@github.com:acme/widgets.git");
+    let team_tool = home.repo("team-tool", "git@github.com:acme/team/tool.git");
+    let other = home.repo("other-x", "git@github.com:other/x.git");
+    let widgets_cwd = widgets.to_str().unwrap().to_string();
+    let other_cwd = other.to_str().unwrap().to_string();
+    let start = ts("2026-12-01T10:00:00Z");
+
+    claude_session(
+        home.home(),
+        &widgets_cwd,
+        "w-1",
+        start,
+        &[FixtureTurn::User("acme root")],
+    );
+    claude_session(
+        home.home(),
+        team_tool.to_str().unwrap(),
+        "t-1",
+        start,
+        &[FixtureTurn::User("acme team")],
+    );
+    let visible = claude_session(
+        home.home(),
+        &other_cwd,
+        "o-1",
+        start,
+        &[FixtureTurn::User("visible work")],
+    );
+    claude_subagent(
+        &visible,
+        "c",
+        &widgets_cwd,
+        start,
+        &[FixtureTurn::Assistant("acme child")],
+    );
+    let widgets_file = home
+        .home()
+        .join(".claude/projects")
+        .join(widgets_cwd.replace(['/', '.'], "-"))
+        .join("w-1.jsonl");
+    claude_subagent(
+        &widgets_file,
+        "d",
+        &other_cwd,
+        start,
+        &[FixtureTurn::Assistant("outside child")],
+    );
+    let gone = home
+        .home()
+        .join(".claude/projects")
+        .join(widgets_cwd.replace(['/', '.'], "-"))
+        .join("gone.jsonl");
+    claude_subagent(
+        &gone,
+        "x",
+        &widgets_cwd,
+        start,
+        &[FixtureTurn::Assistant("orphan")],
+    );
+
+    let output = home.ck(&server, &["collect", "--history"], None);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let text = stdout_of(&output);
+    assert!(text.contains("4 excluded"), "{text}");
+    assert!(text.contains("1 with unknown parent"), "{text}");
+    let sessions = server.store().list_sessions(false, 500).unwrap();
+    let ids: Vec<&str> = sessions.iter().map(|row| row.session.as_str()).collect();
+    assert_eq!(ids, ["o-1"]);
+    assert_eq!(all_turn_texts(&server), ["visible work"]);
+}
+
+#[test]
+fn plain_run_writes_the_exact_summary_and_nothing_on_stderr() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    one_session(&home);
+
+    let output = home.ck(&server, &["collect", "--history"], None);
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), ONE_SESSION_SUMMARY);
+    assert_eq!(stderr_of(&output), "");
+}
+
+#[test]
+fn summary_counts_cleaned_unchanged_and_refused_sessions() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    mixed_outcomes(&home, &server);
+
+    let output = home.ck(&server, &["collect", "--history"], None);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr_of(&output));
+    assert_eq!(stdout_of(&output), MIXED_SUMMARY);
+    assert_eq!(
+        stderr_of(&output),
+        "ck: 1 sessions were refused or a harness failed; see ck status\n"
     );
 }
 
@@ -1620,4 +1864,259 @@ fn omp_child_is_collected_as_a_child() {
         turn_texts(&server, ck::model::Harness::Omp, "child-Watcher"),
         vec![(ck::model::Author::Assistant, "child prompt".to_string())]
     );
+}
+
+#[test]
+fn terminal_stderr_shows_progress_and_stdout_is_unchanged() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    one_session(&home);
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history >out </dev/null");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert!(run.output.contains("scanning claude"), "{}", run.output);
+    assert!(
+        run.output.contains("uploading 1/1 sessions, 1 turns"),
+        "{}",
+        run.output
+    );
+    final_clear(&run.output);
+    assert_eq!(
+        std::fs::read_to_string(home.home().join("out")).unwrap(),
+        ONE_SESSION_SUMMARY
+    );
+}
+
+#[test]
+fn stderr_to_a_file_gets_no_progress() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    one_session(&home);
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history 2>err");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert_eq!(
+        std::fs::read_to_string(home.home().join("err")).unwrap(),
+        ""
+    );
+    assert!(
+        run.output.contains("uploaded 1 sessions, 1 turns"),
+        "{}",
+        run.output
+    );
+    assert!(!run.output.contains("\x1b[K"), "{}", run.output);
+    assert!(!run.output.contains("scanning "), "{}", run.output);
+}
+
+#[test]
+fn dry_run_shows_scanning_but_no_upload() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    one_session(&home);
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history --dry-run");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert!(run.output.contains("scanning claude"), "{}", run.output);
+    assert!(!run.output.contains("uploading "), "{}", run.output);
+    let cleared = final_clear(&run.output);
+    assert!(
+        run.output[cleared..].contains("would collect 1 sessions; nothing uploaded"),
+        "{}",
+        run.output
+    );
+}
+
+#[test]
+fn failed_upload_clears_the_line_before_the_error() {
+    let home = CollectHome::new();
+    one_session(&home);
+    let url = free_port_url();
+    let env = [("CK_SERVER", url.as_str()), ("CK_TOKEN", "x")];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(2), "{}", run.output);
+    assert!(
+        run.output.contains("uploading 0/1 sessions, 0 turns"),
+        "{}",
+        run.output
+    );
+    let cleared = final_clear(&run.output);
+    let error = run.output.rfind("ck: ").expect("the error line");
+    assert!(cleared < error, "{}", run.output);
+}
+
+#[test]
+fn zero_candidates_show_no_upload_phase_and_still_report() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert!(run.output.contains("scanning claude"), "{}", run.output);
+    assert!(!run.output.contains("uploading "), "{}", run.output);
+    final_clear(&run.output);
+    assert_eq!(server.store().collect_runs().unwrap().len(), 1);
+}
+
+#[test]
+fn outside_root_worktree_shows_the_repository_walk() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    home.write_config("[collect]\ninclude = [\"~/code\"]\n");
+    let repo = home.repo("code/a/b/c/d/deep", "git@github.com:acme/deep.git");
+    let worktree = home.home().join("elsewhere/deep-wt");
+    std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+    home.worktree(&repo, &worktree);
+    codex_session(
+        home.home(),
+        worktree.to_str().unwrap(),
+        "codex-1",
+        ts("2026-12-01T10:00:00Z"),
+        &[FixtureTurn::User("deep worktree")],
+        None,
+        None,
+    );
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert!(
+        run.output
+            .contains("looking for repositories under include roots"),
+        "{}",
+        run.output
+    );
+    final_clear(&run.output);
+    assert_eq!(
+        session_row(&server, ck::model::Harness::Codex, "codex-1")
+            .repo
+            .as_deref(),
+        Some("github.com/acme/deep")
+    );
+}
+
+#[test]
+fn owner_only_include_never_shows_the_repository_walk() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    home.write_config("[collect]\ninclude = [\"github.com/acme/*\"]\n");
+    let other = home.repo("other-x", "git@github.com:other/x.git");
+    claude_session(
+        home.home(),
+        other.to_str().unwrap(),
+        "claude-1",
+        ts("2026-12-01T10:00:00Z"),
+        &[FixtureTurn::User("outside")],
+    );
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    assert!(
+        run.output.contains("1 outside include roots"),
+        "{}",
+        run.output
+    );
+    assert!(
+        !run.output.contains("looking for repositories"),
+        "{}",
+        run.output
+    );
+}
+
+#[test]
+fn upload_counts_cover_cleaned_unchanged_and_refused_sessions() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    mixed_outcomes(&home, &server);
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty(&env, "\"$CK\" collect --history >out </dev/null");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(2), "{}", run.output);
+    assert!(
+        run.output.contains("uploading 0/4 sessions, 0 turns"),
+        "{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("uploading 4/4 sessions, 1 turns"),
+        "{}",
+        run.output
+    );
+    let cleared = final_clear(&run.output);
+    let error = run.output.rfind("ck: ").expect("the error line");
+    assert!(cleared < error, "{}", run.output);
+    assert_eq!(
+        std::fs::read_to_string(home.home().join("out")).unwrap(),
+        MIXED_SUMMARY
+    );
+}
+
+#[test]
+fn narrow_terminal_keeps_one_line() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    home.write_config("[collect]\ninclude = [\"~/code\"]\n");
+    let repo = home.repo("code/a/b/c/d/deep", "git@github.com:acme/deep.git");
+    let worktree = home.home().join("elsewhere/deep-wt");
+    std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+    home.worktree(&repo, &worktree);
+    codex_session(
+        home.home(),
+        worktree.to_str().unwrap(),
+        "codex-1",
+        ts("2026-12-01T10:00:00Z"),
+        &[FixtureTurn::User("deep worktree")],
+        None,
+        None,
+    );
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
+
+    let run = home.ck_tty_cols(30, &env, "\"$CK\" collect --history >out </dev/null");
+
+    assert!(!run.timed_out, "{}", run.output);
+    assert_eq!(run.exit_code, Some(0), "{}", run.output);
+    for piece in run.output.split('\r') {
+        if let Some(before) = piece.split("\x1b[K").next()
+            && piece.contains("\x1b[K")
+        {
+            assert!(
+                before.chars().count() <= 29,
+                "{before:?} in {:?}",
+                run.output
+            );
+        }
+    }
+    assert!(
+        run.output.contains("looking for reposito"),
+        "{}",
+        run.output
+    );
+    assert!(
+        !run.output
+            .contains("looking for repositories under include roots"),
+        "{}",
+        run.output
+    );
+    final_clear(&run.output);
 }

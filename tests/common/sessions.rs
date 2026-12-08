@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-use super::{TestServer, ck_bin, ck_command, finish_stdin};
+use super::{TestServer, TtyRun, ck_bin, ck_command, finish_stdin};
 
 pub struct CollectHome {
     dir: tempfile::TempDir,
@@ -65,6 +65,24 @@ impl CollectHome {
             .env("CK_TOKEN", server.token());
 
         finish_stdin(command, "ck", stdin)
+    }
+
+    pub fn ck_tty(&self, env: &[(&str, &str)], script: &str) -> TtyRun {
+        self.ck_tty_cols(80, env, script)
+    }
+
+    pub fn ck_tty_cols(&self, cols: u16, env: &[(&str, &str)], script: &str) -> TtyRun {
+        let mut owned = super::test_env(self.home());
+        owned.push(("CK".to_string(), super::ck_bin().to_string()));
+        for (key, value) in env {
+            owned.push((key.to_string(), value.to_string()));
+        }
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+
+        super::run_tty_cols("sh", &["-c", script], &refs, self.home(), &[], 20, cols)
     }
 
     pub fn ck_plain(&self, args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> Output {

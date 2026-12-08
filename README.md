@@ -339,7 +339,11 @@ turns exactly once. A rerun uploads nothing already accepted; turns appended
 later arrive on a later run. Without `--history`, only sessions that started
 after `ck setup` are collected; `--history` collects older ones, and
 `--history --dry-run` lists what it would upload and contacts no server. A run
-never blocks a harness: OpenCode's database is read read-only.
+never blocks a harness: OpenCode's database is read read-only. Whenever stderr
+is a terminal, `ck collect` shows one progress line on stderr — scanning,
+looking for repositories, then `uploading N/M sessions` — and clears it before
+the summary or an error, even when stdout is redirected. With stderr redirected
+to a pipe or file (as under the timer) there is no progress output.
 
 ### What counts as your work
 
@@ -348,14 +352,24 @@ ck's own job directory. `~/.config/ck/config.toml` can tighten this:
 
 ```toml
 [collect]
-include = ["~/code"]                  # optional roots
-exclude = ["~/scratch", "github.com/acme/secret"]   # paths or repo identities
+include = ["~/code", "github.com/acme/widgets"]          # paths, identities or owner patterns
+exclude = ["~/scratch", "github.com/acme/secret", "gitlab.com/acme/*"]
 ```
 
-With `include`, a session counts only when its working directory is under a root
-or its repository identity is a repository found under a root, so a worktree
-elsewhere still counts. `exclude` entries are added to the built-in exclusions,
-never replace them.
+To collect only one organisation's repositories:
+
+```toml
+[collect]
+include = ["github.com/acme/*"]
+```
+
+`include` and `exclude` take paths, repo identities, and owner patterns
+`host/owner/*` (`*` only as the whole last segment; it matches every repository
+under that owner or group at any depth, case-folded like identities for
+github.com, gitlab.com and bitbucket.org). With `include`, a session chain
+counts when its top-most session's directory is under a root, or its repository
+is found under a root, listed, or matches a pattern; exclusions always win.
+`exclude` entries are added to the built-in exclusions, never replace them.
 
 ### Privacy
 
