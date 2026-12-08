@@ -5,10 +5,11 @@ use serde_json::Value;
 
 use super::jsonl::JsonlReader;
 use super::state::CollectState;
+use super::touched;
 use super::{
     ContentValue, Discovery, Found, IN_MEMORY_LINE, READ_CHUNK_TURNS, SessionHeader, SourceRecord,
-    SourceRef, TurnsRead, content_text, major_version, make_turn, parse_timestamp, tool_input_text,
-    tool_text,
+    SourceRef, ToolCall, TurnsRead, content_text, major_version, make_turn, parse_timestamp,
+    tool_input_text, tool_text,
 };
 use crate::api::UnknownFormatSession;
 use crate::model::{Author, Harness};
@@ -350,6 +351,7 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
             continue;
         };
         let mut turns = Vec::new();
+        let mut calls = Vec::new();
         let is_record = match kind {
             "message" => {
                 let Some(role) = payload.role.as_deref() else {
@@ -389,6 +391,15 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
                 {
                     turns.push(turn);
                 }
+                if let Some(arguments) = payload.arguments.as_ref() {
+                    let candidates = touched::encoded_candidates(arguments);
+                    if !candidates.is_empty() {
+                        calls.push(ToolCall {
+                            turn: turns.len() - 1,
+                            candidates,
+                        });
+                    }
+                }
 
                 true
             }
@@ -397,6 +408,15 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
                     && let Some(turn) = make_turn(Author::Tool, at, text)
                 {
                     turns.push(turn);
+                }
+                if let Some(input) = payload.input.as_ref() {
+                    let candidates = touched::custom_candidates(payload.name.as_deref(), input);
+                    if !candidates.is_empty() {
+                        calls.push(ToolCall {
+                            turn: turns.len() - 1,
+                            candidates,
+                        });
+                    }
                 }
 
                 true
@@ -425,6 +445,7 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
             end: line_end,
             message: line_end.to_string(),
             turns,
+            calls,
         });
         if chunk_turns >= READ_CHUNK_TURNS {
             read.more = true;
@@ -857,5 +878,112 @@ mod tests {
 
         assert_eq!(discovery.found.len(), 1);
         assert_eq!(discovery.found[0].header.native_id, "c2");
+    }
+
+    #[test]
+    fn function_call_arguments_give_call_candidates() {
+        let temp = temp();
+        let path = temp.path().join("2026/12/08/rollout-a.jsonl");
+        write_lines(
+            &path,
+            &[
+                session_meta("c1", None, json!("exec"), None),
+                response_item(
+                    "2026-12-01T10:00:01Z",
+                    json!({
+                        "type":"function_call",
+                        "name":"shell",
+                        "arguments":"{\"command\":[\"bash\",\"-lc\",\"cd ../c && make\"],\"workdir\":\"/w\"}"
+                    }),
+                ),
+                response_item(
+                    "2026-12-01T10:00:02Z",
+                    json!({
+                        "type":"function_call",
+                        "name":"exec_command",
+                        "arguments":"{\"cmd\":\"ls /abs/x\"}"
+                    }),
+                ),
+            ],
+        );
+
+        let read = read(&path, 0);
+
+        assert_eq!(
+            read.records[0].calls,
+            vec![ToolCall {
+                turn: 0,
+                candidates: vec!["../c".to_string(), "/w".to_string()],
+            }]
+        );
+        assert_eq!(
+            read.records[1].calls,
+            vec![ToolCall {
+                turn: 0,
+                candidates: vec!["/abs/x".to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn apply_patch_headers_give_call_candidates() {
+        let temp = temp();
+        let path = temp.path().join("2026/12/08/rollout-a.jsonl");
+        write_lines(
+            &path,
+            &[
+                session_meta("c1", None, json!("exec"), None),
+                response_item(
+                    "2026-12-01T10:00:01Z",
+                    json!({
+                        "type":"custom_tool_call",
+                        "name":"apply_patch",
+                        "input":"*** Begin Patch\n*** Update File: ../patch/src/lib.rs\n+*** Update File: evil.rs\n*** End Patch\n"
+                    }),
+                ),
+            ],
+        );
+
+        let read = read(&path, 0);
+
+        assert_eq!(
+            read.records[0].calls,
+            vec![ToolCall {
+                turn: 0,
+                candidates: vec!["../patch/src/lib.rs".to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn malformed_arguments_and_outputs_give_no_calls() {
+        let temp = temp();
+        let path = temp.path().join("2026/12/08/rollout-a.jsonl");
+        write_lines(
+            &path,
+            &[
+                session_meta("c1", None, json!("exec"), None),
+                response_item(
+                    "2026-12-01T10:00:01Z",
+                    json!({"type":"function_call","name":"shell","arguments":"{\"path\":\"/abs/x\""}),
+                ),
+                response_item(
+                    "2026-12-01T10:00:02Z",
+                    json!({"type":"function_call_output","output":"{\"file_path\": \"/abs/x\"}"}),
+                ),
+                response_item(
+                    "2026-12-01T10:00:03Z",
+                    json!({
+                        "type":"custom_tool_call_output",
+                        "output":[{"type":"input_text","text":"{\"file_path\": \"/abs/x\"}"}]
+                    }),
+                ),
+                response_item("2026-12-01T10:00:04Z", message("user", "see /abs/x")),
+            ],
+        );
+
+        let read = read(&path, 0);
+
+        assert!(read.records.iter().all(|record| record.calls.is_empty()));
     }
 }

@@ -52,7 +52,11 @@ impl CollectHome {
         let mut command = ck_command(self.home());
         command
             .current_dir(self.home())
-            .env("PATH", self.path_env());
+            .env("PATH", self.path_env())
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                self.home().parent().unwrap_or(Path::new("/")),
+            );
 
         command
     }
@@ -194,6 +198,18 @@ impl CollectHome {
     pub fn worktree(&self, repo: &Path, path: &Path) {
         self.git(repo, &["worktree", "add", "-q", path.to_str().unwrap()]);
     }
+}
+
+/// Leaves the state an earlier client version leaves: no touched tables in the
+/// client state and no stored session repositories on the server.
+pub fn forget_touched(home: &CollectHome, server: &TestServer) {
+    let path = home.home().join(".local/state/ck/collect.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE touched_repos; DROP TABLE touched; PRAGMA user_version = 1;")
+        .unwrap();
+    drop(conn);
+    let conn = Connection::open(server.db_path()).unwrap();
+    conn.execute("DELETE FROM session_repos", []).unwrap();
 }
 
 pub enum FixtureTurn<'a> {

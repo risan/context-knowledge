@@ -4,6 +4,7 @@ pub mod consolidation;
 pub mod embedding;
 pub mod portable;
 pub mod provider;
+pub mod proxy;
 pub mod sessions;
 pub mod web;
 

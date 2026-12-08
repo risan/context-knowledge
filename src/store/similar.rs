@@ -205,8 +205,11 @@ pub fn job_candidates(
 
     let mut results = Vec::new();
     let mut seen = HashSet::new();
-    for (earlier, finding) in findings.iter().enumerate().take(index) {
-        let content = &finding.content;
+    for (earlier, candidate) in findings.iter().enumerate().take(index) {
+        let content = &candidate.content;
+        if content.scope != finding.content.scope {
+            continue;
+        }
         let equal = keys.contains(&model::normalize_key(&content.title))
             || content
                 .aliases
@@ -227,14 +230,21 @@ pub fn job_candidates(
         let mut statement = conn.prepare(
             "SELECT rowid FROM temp.job_findings
              WHERE job_findings MATCH ?1 AND rowid < ?2
-             ORDER BY bm25(job_findings, 10.0, 8.0, 1.0)
-             LIMIT ?3",
+             ORDER BY bm25(job_findings, 10.0, 8.0, 1.0)",
         )?;
-        let rows = statement.query_map(params![expression, index as i64, limit as i64], |row| {
+        let rows = statement.query_map(params![expression, index as i64], |row| {
             row.get::<_, i64>(0)
         })?;
+        let mut same_scope_rows = 0;
         for row in rows {
+            if same_scope_rows >= limit {
+                break;
+            }
             let earlier = usize::try_from(row?).unwrap_or(usize::MAX);
+            if findings[earlier].content.scope != finding.content.scope {
+                continue;
+            }
+            same_scope_rows += 1;
             if seen.insert(earlier) {
                 keyword.push(earlier);
             }
@@ -265,7 +275,10 @@ pub fn job_candidates(
                     continue;
                 };
                 let cosine = query_vector.cosine(&embedding);
-                if cosine >= semantic.min_cosine() && !equal_group.contains(&earlier) {
+                if cosine >= semantic.min_cosine()
+                    && !equal_group.contains(&earlier)
+                    && findings[earlier].content.scope == finding.content.scope
+                {
                     scored.push((earlier, cosine));
                 }
             }
@@ -913,6 +926,46 @@ mod tests {
         assert_eq!(
             job_candidates(&store.conn, None, &progress.findings, 2, 5).unwrap(),
             vec![0, 1]
+        );
+    }
+    #[test]
+    fn job_candidates_stay_in_the_finding_scope() {
+        let store = Store::open_in_memory().unwrap();
+        let mut progress = Progress::start(0);
+        let mut scoped = |title: &str, body: &str, scope: &str| {
+            let mut content = content(title, body);
+            content.scope = scope.to_string();
+            progress.findings.push(Finding {
+                content: content.normalize().unwrap(),
+                links: Vec::new(),
+                quotes: Vec::new(),
+                confirmed: false,
+            });
+        };
+        scoped(
+            "Deploy day is Monday",
+            "production deploys on monday",
+            "github.com/acme/a",
+        );
+        scoped(
+            "Deploy day is Monday",
+            "production deploys on monday",
+            "github.com/acme/b",
+        );
+        scoped(
+            "Deploy day for widgets is Friday",
+            "widgets deploys happen on friday",
+            "github.com/acme/a",
+        );
+        fill_job_findings(&store.conn, None, &progress.findings).unwrap();
+
+        assert_eq!(
+            job_candidates(&store.conn, None, &progress.findings, 1, 5).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            job_candidates(&store.conn, None, &progress.findings, 2, 5).unwrap(),
+            vec![0]
         );
     }
 }

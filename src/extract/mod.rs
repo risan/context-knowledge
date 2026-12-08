@@ -37,6 +37,10 @@ pub struct Progress {
     pub redos: i64,
     pub rejected: i64,
     pub invalid: i64,
+    /// The exact offered repositories of the current extract step (`None` when
+    /// repository choices are disabled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offered: Option<Vec<String>>,
 }
 
 impl Progress {

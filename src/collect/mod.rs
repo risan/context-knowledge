@@ -7,10 +7,11 @@ pub mod privacy;
 pub mod progress;
 pub mod scope;
 pub mod state;
+pub mod touched;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jiff::{Timestamp, Unit};
 use serde::de::{self, SeqAccess, Visitor};
@@ -26,9 +27,11 @@ use crate::model::{self, Author, Harness, Turn};
 use self::privacy::{PrivateScan, clean_turn};
 use self::progress::Progress;
 use self::scope::{
-    Identities, IncludeWalk, MAX_WALK_DIRS, ScopeRules, SkipReason, ancestors, repos_under,
+    Identities, IncludeWalk, MAX_WALK_DIRS, RepoFinder, ScopeRules, SkipReason, ancestors,
+    repos_under,
 };
 use self::state::{CollectState, Position, RunLock};
+use self::touched::Touched;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHeader {
@@ -89,6 +92,15 @@ pub struct SourceRecord {
     pub end: i64,
     pub message: String,
     pub turns: Vec<Turn>,
+    /// Tool calls whose input named path candidates, with the turn index of the
+    /// call's own tool turn.
+    pub calls: Vec<ToolCall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub turn: usize,
+    pub candidates: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,7 +486,22 @@ fn upload_line(done: usize, total: usize, turns: i64) -> String {
     format!("uploading {done}/{total} sessions, {turns} turns")
 }
 
-fn clean_records(read: &TurnsRead, start: &Position) -> (Vec<AckRecord>, Vec<NumberedTurn>) {
+#[derive(Clone, Debug)]
+struct RecordCalls {
+    end: i64,
+    calls: Vec<CleanedCall>,
+}
+
+#[derive(Clone, Debug)]
+struct CleanedCall {
+    candidates: Vec<String>,
+    unchanged: bool,
+}
+
+fn clean_records(
+    read: &TurnsRead,
+    start: &Position,
+) -> (Vec<AckRecord>, Vec<NumberedTurn>, Vec<RecordCalls>) {
     let mut scan = PrivateScan::default();
     let mut scan_message: Option<String> = None;
     if let Some(carry) = &start.carry
@@ -490,6 +517,7 @@ fn clean_records(read: &TurnsRead, start: &Position) -> (Vec<AckRecord>, Vec<Num
 
     let mut records = Vec::new();
     let mut numbered = Vec::new();
+    let mut calls_per_record = Vec::new();
     let mut next_number = start.turns;
     for record in &read.records {
         if scan_message.as_deref() != Some(record.message.as_str()) {
@@ -497,8 +525,13 @@ fn clean_records(read: &TurnsRead, start: &Position) -> (Vec<AckRecord>, Vec<Num
             scan_message = Some(record.message.clone());
         }
         let mut count = 0;
-        for turn in &record.turns {
-            for piece in clean_turn(&mut scan, turn.clone()) {
+        let mut cleaned_calls = Vec::new();
+        for (index, turn) in record.turns.iter().enumerate() {
+            let raw = turn.text.clone();
+            let pieces = clean_turn(&mut scan, turn.clone());
+            let cleaned: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+            let unchanged = cleaned == raw;
+            for piece in pieces {
                 numbered.push(NumberedTurn {
                     seq: next_number,
                     turn: piece,
@@ -506,7 +539,17 @@ fn clean_records(read: &TurnsRead, start: &Position) -> (Vec<AckRecord>, Vec<Num
                 next_number += 1;
                 count += 1;
             }
+            for call in record.calls.iter().filter(|call| call.turn == index) {
+                cleaned_calls.push(CleanedCall {
+                    candidates: call.candidates.clone(),
+                    unchanged,
+                });
+            }
         }
+        calls_per_record.push(RecordCalls {
+            end: record.end,
+            calls: cleaned_calls,
+        });
         records.push(AckRecord {
             end: record.end,
             message: record.message.clone(),
@@ -515,7 +558,46 @@ fn clean_records(read: &TurnsRead, start: &Position) -> (Vec<AckRecord>, Vec<Num
         });
     }
 
-    (records, numbered)
+    (records, numbered, calls_per_record)
+}
+
+fn count_source(
+    harness: Harness,
+    found: &Found,
+    touched: &mut Touched,
+    finder: &mut RepoFinder,
+    home: &Path,
+) -> Result<bool, String> {
+    let mut changed = false;
+    loop {
+        let start = touched.position.clone();
+        let read = read_harness(harness, &found.source, start.offset, found.header.child)?;
+        let (records, numbered, calls) = clean_records(&read, &start);
+        for record in &calls {
+            let _ = record.end;
+            for call in &record.calls {
+                if !call.unchanged {
+                    continue;
+                }
+                let mut identities = Vec::new();
+                for candidate in &call.candidates {
+                    let path = touched::resolve(candidate, Path::new(&found.header.cwd), home);
+                    if let Some(identity) = finder.identity(&path) {
+                        identities.push(identity);
+                    }
+                }
+                changed |= touched.add_call(&identities);
+            }
+        }
+        let next = checkpoint(&start, &records, read.end, numbered.len() as i64);
+        changed |= next.offset != start.offset;
+        touched.position = next.clone();
+        if read.unknown_version.is_some() || !read.more || next.offset == start.offset {
+            break;
+        }
+    }
+
+    Ok(changed)
 }
 
 pub fn run(
@@ -541,6 +623,8 @@ pub fn run(
     }
 
     let rules = ScopeRules::new(paths, config);
+    let key = rules.exclusion_key();
+    let mut finder = RepoFinder::new(&rules);
     let mut harness_runs = Vec::new();
     for harness in Harness::ALL {
         progress.phase(&scan_line(harness, 0));
@@ -662,6 +746,16 @@ pub fn run(
                 None => Position::start(harness),
                 Some(position) if found.end < position.offset => Position::start(harness),
                 Some(position) if found.end != position.offset => position,
+                Some(position)
+                    if !state.touched_current(
+                        harness,
+                        &found.header.native_id,
+                        &key,
+                        found.end,
+                    ) =>
+                {
+                    position
+                }
                 Some(_) => continue,
             };
             let identity = identity_of(&found.header);
@@ -727,132 +821,180 @@ pub fn run(
         let mut session_turns = 0;
         let mut session_malformed = 0;
 
-        'read: loop {
-            let read = match read_harness(harness, &found.source, start.offset, found.header.child)
-            {
-                Ok(read) => read,
+        let mut touched = state
+            .touched(harness, &found.header.native_id)
+            .unwrap_or_else(|| Touched::start(harness, &key));
+        if touched.rules_key != key || found.end < touched.position.offset {
+            touched = Touched::start(harness, &key);
+        }
+        let counted = match count_source(harness, &found, &mut touched, &mut finder, &paths.home) {
+            Ok(_) => match state.save_touched(harness, &found.header.native_id, &touched) {
+                Ok(()) => true,
                 Err(error) => {
-                    refused.push(format!(
-                        "{} {}: {error}",
-                        harness.as_str(),
-                        found.header.native_id
-                    ));
+                    aborted = Some(error);
 
-                    break;
+                    false
                 }
-            };
-            session_malformed += read.malformed;
-            let (records, numbered) = clean_records(&read, &start);
-            session_turns += numbered.len() as i64;
+            },
+            Err(error) => {
+                refused.push(format!(
+                    "{} {}: {error}",
+                    harness.as_str(),
+                    found.header.native_id
+                ));
 
-            loop {
-                let mut batch: Vec<Turn> = Vec::new();
-                let mut first_turn = None;
-                let mut bytes = 0;
-                for turn in numbered.iter().filter(|turn| turn.seq >= known) {
-                    if batch.len() == MAX_BATCH_TURNS {
-                        break;
+                false
+            }
+        };
+        let list = touched.ranked(identity.as_deref(), |id| rules.excludes_identity(id));
+
+        if counted {
+            'read: loop {
+                let read =
+                    match read_harness(harness, &found.source, start.offset, found.header.child) {
+                        Ok(read) => read,
+                        Err(error) => {
+                            refused.push(format!(
+                                "{} {}: {error}",
+                                harness.as_str(),
+                                found.header.native_id
+                            ));
+
+                            break;
+                        }
+                    };
+                session_malformed += read.malformed;
+                let (records, numbered, _calls) = clean_records(&read, &start);
+                session_turns += numbered.len() as i64;
+
+                loop {
+                    let mut batch: Vec<Turn> = Vec::new();
+                    let mut first_turn = None;
+                    let mut bytes = 0;
+                    for turn in numbered.iter().filter(|turn| turn.seq >= known) {
+                        if batch.len() == MAX_BATCH_TURNS {
+                            break;
+                        }
+                        if !batch.is_empty() && bytes + turn.turn.text.len() > MAX_BATCH_BYTES {
+                            break;
+                        }
+                        if first_turn.is_none() {
+                            first_turn = Some(turn.seq);
+                        }
+                        bytes += turn.turn.text.len();
+                        batch.push(turn.turn.clone());
                     }
-                    if !batch.is_empty() && bytes + turn.turn.text.len() > MAX_BATCH_BYTES {
-                        break;
-                    }
-                    if first_turn.is_none() {
-                        first_turn = Some(turn.seq);
-                    }
-                    bytes += turn.turn.text.len();
-                    batch.push(turn.turn.clone());
-                }
-                let Some(first_turn) = first_turn else {
-                    break;
-                };
-                let upload = SessionUpload {
-                    harness,
-                    session: found.header.native_id.clone(),
-                    parent: found.header.parent.clone(),
-                    cwd: found.header.cwd.clone(),
-                    repo: identity.clone(),
-                    started_at: found.header.started_at,
-                    first_turn,
-                    turns: batch,
-                };
-                match client.upload_session(&upload) {
-                    Ok(response) => {
-                        if response.turn_count < first_turn {
-                            if gap_seen {
-                                refused.push(format!(
-                                    "{} {}: the server lost turns again",
-                                    harness.as_str(),
-                                    found.header.native_id
-                                ));
+                    let (first_turn, batch) = match first_turn {
+                        Some(first_turn) => (first_turn, batch),
+                        None => {
+                            if touched.delivered || read.more {
+                                break;
+                            }
+
+                            (known, Vec::new())
+                        }
+                    };
+                    let upload = SessionUpload {
+                        harness,
+                        session: found.header.native_id.clone(),
+                        parent: found.header.parent.clone(),
+                        cwd: found.header.cwd.clone(),
+                        repo: identity.clone(),
+                        started_at: found.header.started_at,
+                        first_turn,
+                        turns: batch,
+                        touched_repos: list.clone(),
+                    };
+                    match client.upload_session(&upload) {
+                        Ok(response) => {
+                            if response.turn_count < first_turn {
+                                if gap_seen {
+                                    refused.push(format!(
+                                        "{} {}: the server lost turns again",
+                                        harness.as_str(),
+                                        found.header.native_id
+                                    ));
+
+                                    break 'read;
+                                }
+                                gap_seen = true;
+                                known = response.turn_count;
+                                start = Position::start(harness);
+
+                                continue 'read;
+                            }
+                            known = response.turn_count;
+                            if response.accepted > 0 {
+                                session_uploaded = true;
+                                uploaded_turns += response.accepted;
+                            }
+                            if !touched.delivered {
+                                touched.delivered = true;
+                                if let Err(error) =
+                                    state.save_touched(harness, &found.header.native_id, &touched)
+                                {
+                                    aborted = Some(error);
+
+                                    break 'read;
+                                }
+                            }
+                            progress.update(&upload_line(done, total, uploaded_turns));
+                            let next = checkpoint(&start, &records, read.end, known - start.turns);
+                            if let Err(error) =
+                                state.save_position(harness, &found.header.native_id, &next)
+                            {
+                                aborted = Some(error);
 
                                 break 'read;
                             }
-                            gap_seen = true;
-                            known = response.turn_count;
-                            start = Position::start(harness);
+                        }
+                        Err(ClientError::Rejected {
+                            status: 400,
+                            message,
+                        }) => {
+                            refused.push(format!(
+                                "{} {}: {message}",
+                                harness.as_str(),
+                                found.header.native_id
+                            ));
 
-                            continue 'read;
+                            break 'read;
                         }
-                        known = response.turn_count;
-                        if response.accepted > 0 {
-                            session_uploaded = true;
-                            uploaded_turns += response.accepted;
-                        }
-                        progress.update(&upload_line(done, total, uploaded_turns));
-                        let next = checkpoint(&start, &records, read.end, known - start.turns);
-                        if let Err(error) =
-                            state.save_position(harness, &found.header.native_id, &next)
-                        {
-                            aborted = Some(error);
+                        Err(error) => {
+                            aborted = Some(client_message(client, error));
 
                             break 'read;
                         }
                     }
-                    Err(ClientError::Rejected {
-                        status: 400,
-                        message,
-                    }) => {
-                        refused.push(format!(
-                            "{} {}: {message}",
-                            harness.as_str(),
-                            found.header.native_id
-                        ));
-
-                        break 'read;
-                    }
-                    Err(error) => {
-                        aborted = Some(client_message(client, error));
-
-                        break 'read;
-                    }
                 }
-            }
 
-            if let Some(version) = &read.unknown_version {
-                harness_runs[harness_index].0.unknown_format += 1;
-                unknown_format_sessions.push(UnknownFormatSession {
-                    harness,
-                    session: found.header.native_id.clone(),
-                    version: Some(version.clone()),
-                });
+                if let Some(version) = &read.unknown_version {
+                    harness_runs[harness_index].0.unknown_format += 1;
+                    unknown_format_sessions.push(UnknownFormatSession {
+                        harness,
+                        session: found.header.native_id.clone(),
+                        version: Some(version.clone()),
+                    });
+                    let next = checkpoint(&start, &records, read.end, known - start.turns);
+                    if let Err(error) = state.save_position(harness, &found.header.native_id, &next)
+                    {
+                        aborted = Some(error);
+                    }
+
+                    break;
+                }
+
                 let next = checkpoint(&start, &records, read.end, known - start.turns);
                 if let Err(error) = state.save_position(harness, &found.header.native_id, &next) {
                     aborted = Some(error);
+
+                    break;
                 }
-
-                break;
+                if !read.more || next.offset == start.offset {
+                    break;
+                }
+                start = next;
             }
-
-            let next = checkpoint(&start, &records, read.end, known - start.turns);
-            if let Err(error) = state.save_position(harness, &found.header.native_id, &next) {
-                aborted = Some(error);
-
-                break;
-            }
-            if !read.more || next.offset == start.offset {
-                break;
-            }
-            start = next;
         }
 
         if session_uploaded {
@@ -1031,6 +1173,67 @@ mod tests {
         assert_eq!(
             tool_input_text(&value),
             "{\"cmd\":\"say \"hi\"\nnext\",\"header\":\"Authorization:\tBearer\tabcdefgh12345678\",\"list\":[\"a\tb\",null],\"n\":3,\"ok\":true}"
+        );
+    }
+    #[test]
+    fn calls_count_only_when_cleaning_left_them_unchanged() {
+        use crate::model::Author;
+
+        let start = Position {
+            offset: 0,
+            turns: 0,
+            carry: None,
+        };
+        let turn = |author: Author, text: &str| crate::model::Turn {
+            author,
+            at: None,
+            text: text.to_string(),
+        };
+        let record = |end: i64, message: &str, text: &str, candidates: Vec<&str>| SourceRecord {
+            end,
+            message: message.to_string(),
+            turns: vec![turn(Author::Tool, text)],
+            calls: if candidates.is_empty() {
+                Vec::new()
+            } else {
+                vec![ToolCall {
+                    turn: 0,
+                    candidates: candidates.iter().map(|value| value.to_string()).collect(),
+                }]
+            },
+        };
+        let read = TurnsRead {
+            records: vec![
+                record(10, "m0", "Bash {\"command\":\"ls /abs/x\"}", vec!["/abs/x"]),
+                record(20, "m1", "before <private>alpha", Vec::new()),
+                record(30, "m1", "Read {\"file_path\":\"/abs/p\"}", vec!["/abs/p"]),
+                record(
+                    40,
+                    "m2",
+                    "Read {\"api_token\":\"ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+                    vec!["/abs/k"],
+                ),
+            ],
+            end: 40,
+            malformed: 0,
+            unknown_version: None,
+            more: false,
+        };
+
+        let (_, _, calls) = clean_records(&read, &start);
+        let flattened: Vec<(Vec<String>, bool)> = calls
+            .iter()
+            .flat_map(|record| record.calls.iter())
+            .map(|call| (call.candidates.clone(), call.unchanged))
+            .collect();
+
+        assert_eq!(
+            flattened,
+            vec![
+                (vec!["/abs/x".to_string()], true),
+                (vec!["/abs/p".to_string()], false),
+                (vec!["/abs/k".to_string()], false),
+            ]
         );
     }
 }

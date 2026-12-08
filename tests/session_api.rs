@@ -263,3 +263,121 @@ fn run_report_is_stored_and_shown_in_status() {
         );
     }
 }
+
+#[test]
+fn upload_canonicalizes_touched_repos() {
+    let server = TestServer::start();
+    let mut body = upload("s1");
+    body["touched_repos"] = json!(["github.com/Acme/W.git"]);
+
+    let (status, response) =
+        server.api("POST", "/api/v1/sessions", Some(server.token()), Some(body));
+
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Claude, "s1")
+            .unwrap(),
+        vec!["github.com/acme/w".to_string()]
+    );
+}
+
+#[test]
+fn upload_rejects_bad_touched_repos_and_stores_nothing() {
+    let server = TestServer::start();
+    let many: Vec<String> = (0..21)
+        .map(|index| format!("github.com/acme/r{index:02}"))
+        .collect();
+
+    for list in [
+        json!(["https://github.com/a/b"]),
+        json!(["/home/u/code/a"]),
+        json!(many),
+    ] {
+        let mut body = upload("s1");
+        body["touched_repos"] = list;
+
+        let (status, response) =
+            server.api("POST", "/api/v1/sessions", Some(server.token()), Some(body));
+
+        assert_eq!(status, 400, "{response}");
+        assert!(
+            server
+                .store()
+                .session_turns(ck::model::Harness::Claude, "s1", 0)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn upload_without_touched_repos_behaves_as_today() {
+    let server = TestServer::start();
+    let (status, body) = server.api(
+        "POST",
+        "/api/v1/sessions",
+        Some(server.token()),
+        Some(upload("s1")),
+    );
+
+    assert_eq!(status, 200);
+    assert_eq!(parsed(&body), json!({"turn_count": 2, "accepted": 2}));
+    assert!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Claude, "s1")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn metadata_only_upload_keeps_updated_at_over_http() {
+    let server = TestServer::start();
+    let (status, _) = server.api(
+        "POST",
+        "/api/v1/sessions",
+        Some(server.token()),
+        Some(upload("s1")),
+    );
+    assert_eq!(status, 200);
+    let before = server.store().list_sessions(false, 10).unwrap()[0].updated_at;
+
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let mut metadata = upload("s1");
+    metadata["first_turn"] = json!(2);
+    metadata["turns"] = json!([]);
+    metadata["touched_repos"] = json!(["github.com/acme/other"]);
+    let (status, response) = server.api(
+        "POST",
+        "/api/v1/sessions",
+        Some(server.token()),
+        Some(metadata),
+    );
+    assert_eq!(status, 200, "{response}");
+    let session = &server.store().list_sessions(false, 10).unwrap()[0];
+    assert_eq!(session.updated_at, before);
+    assert_eq!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Claude, "s1")
+            .unwrap(),
+        vec!["github.com/acme/other".to_string()]
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let mut newer = upload("s1");
+    newer["first_turn"] = json!(2);
+    newer["turns"] = json!([turn("user", "three")]);
+    let (status, _) = server.api(
+        "POST",
+        "/api/v1/sessions",
+        Some(server.token()),
+        Some(newer),
+    );
+    assert_eq!(status, 200);
+    let session = &server.store().list_sessions(false, 10).unwrap()[0];
+    assert!(session.updated_at > before);
+}

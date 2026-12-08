@@ -4,8 +4,8 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 
 use crate::api::{
-    CollectRunReport, CollectRunView, ConfirmRequest, EditRequest, LinkRequest, RecordView,
-    RelatedResponse, RestoreRequest, SearchQuery, SearchResponse, SessionListQuery,
+    CollectRunReport, CollectRunView, ConfirmRequest, EditRequest, LinkRequest, MAX_TOUCHED_REPOS,
+    RecordView, RelatedResponse, RestoreRequest, SearchQuery, SearchResponse, SessionListQuery,
     SessionListResponse, SessionUpload, StatusResponse, UploadResponse, WriteResponse,
 };
 use crate::model::{self, Action, Change, Link, RecordState, validate_link_type};
@@ -100,6 +100,16 @@ pub async fn upload_session(
         ),
         None => None,
     };
+    if upload.touched_repos.len() > MAX_TOUCHED_REPOS {
+        return Err(ApiError::invalid("at most 20 touched repos per upload"));
+    }
+    let mut touched_repos = Vec::with_capacity(upload.touched_repos.len());
+    for entry in &upload.touched_repos {
+        let identity = repo::canonical_identity(entry).ok_or_else(|| {
+            ApiError::invalid(format!("touched repo {entry} is not a repo identity"))
+        })?;
+        touched_repos.push(identity);
+    }
     if upload.first_turn < 0 {
         return Err(ApiError::invalid("first_turn must not be negative"));
     }
@@ -122,7 +132,14 @@ pub async fn upload_session(
     };
     let name = device.name;
     let response = run_store(&state, move |store| {
-        store.append_turns(&name, &meta, upload.first_turn, &upload.turns, model::now())
+        store.append_upload(
+            &name,
+            &meta,
+            upload.first_turn,
+            &upload.turns,
+            &touched_repos,
+            model::now(),
+        )
     })
     .await?;
 

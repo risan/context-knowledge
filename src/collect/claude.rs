@@ -4,9 +4,11 @@ use serde::Deserialize;
 
 use super::jsonl::JsonlReader;
 use super::state::CollectState;
+use super::touched;
 use super::{
     ContentValue, Discovery, Found, IN_MEMORY_LINE, READ_CHUNK_TURNS, SessionHeader, SourceRecord,
-    SourceRef, TurnsRead, content_text, major_version, make_turn, parse_timestamp, tool_text,
+    SourceRef, ToolCall, TurnsRead, content_text, major_version, make_turn, parse_timestamp,
+    tool_text,
 };
 use crate::api::UnknownFormatSession;
 use crate::model::{Author, Harness};
@@ -383,6 +385,7 @@ pub(crate) fn read_with_limit(
         .unwrap_or_else(|| format!("line:{line_end}"));
 
         let mut turns = Vec::new();
+        let mut calls = Vec::new();
         if let Some(text) = content.text {
             let author = text_author(&kind, &text, child);
             if let Some(turn) = make_turn(author, at, text) {
@@ -405,6 +408,15 @@ pub(crate) fn read_with_limit(
                         {
                             turns.push(turn);
                         }
+                        if let Some(input) = block.input.as_ref() {
+                            let candidates = touched::input_candidates(input);
+                            if !candidates.is_empty() {
+                                calls.push(ToolCall {
+                                    turn: turns.len() - 1,
+                                    candidates,
+                                });
+                            }
+                        }
                     }
                     Some("tool_result") => {
                         if let Some(text) = block.content.as_ref().and_then(content_text)
@@ -423,6 +435,7 @@ pub(crate) fn read_with_limit(
             end: line_end,
             message: message_key,
             turns,
+            calls,
         });
         if chunk_turns >= READ_CHUNK_TURNS {
             read.more = true;
@@ -1003,5 +1016,67 @@ mod tests {
                 (Author::User, "four".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn tool_use_inputs_give_call_candidates() {
+        let temp = temp();
+        let path = temp.path().join("-work-widgets/s1.jsonl");
+        write_lines(
+            &path,
+            &[
+                user("u1", "2026-12-01T10:00:01Z", json!("hi")),
+                assistant(
+                    "a1",
+                    "2026-12-01T10:00:02Z",
+                    json!([
+                        {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/abs/a/x.rs"}},
+                        {"type":"tool_use","id":"t2","name":"Bash","input":{"command":"cd ../c && make"}}
+                    ]),
+                ),
+            ],
+        );
+
+        let read = read(&path, 0, false);
+
+        assert_eq!(
+            read.records[1].calls,
+            vec![
+                ToolCall {
+                    turn: 0,
+                    candidates: vec!["/abs/a/x.rs".to_string()],
+                },
+                ToolCall {
+                    turn: 1,
+                    candidates: vec!["../c".to_string()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_results_and_text_give_no_calls() {
+        let temp = temp();
+        let path = temp.path().join("-work-widgets/s1.jsonl");
+        write_lines(
+            &path,
+            &[
+                user(
+                    "u1",
+                    "2026-12-01T10:00:01Z",
+                    json!([{"type":"tool_result","tool_use_id":"t1","content":"{\"file_path\": \"/abs/x\"}"}]),
+                ),
+                user("u2", "2026-12-01T10:00:02Z", json!("see /abs/x")),
+                assistant(
+                    "a1",
+                    "2026-12-01T10:00:03Z",
+                    json!([{"type":"text","text":"look at /abs/x"}]),
+                ),
+            ],
+        );
+
+        let read = read(&path, 0, false);
+
+        assert!(read.records.iter().all(|record| record.calls.is_empty()));
     }
 }
