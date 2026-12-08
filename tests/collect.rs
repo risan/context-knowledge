@@ -2,8 +2,8 @@ mod common;
 
 use common::sessions::{
     CollectHome, FixtureTurn, append_claude, append_codex, append_omp, append_opencode, append_raw,
-    claude_session, claude_subagent, codex_session, omp_child, omp_session, opencode_db,
-    opencode_session,
+    claude_session, claude_subagent, codex_session, forget_touched, omp_child, omp_session,
+    opencode_db, opencode_session,
 };
 use common::proxy::RecordingProxy;
 use common::{TEST_DEVICE, TestServer, free_port_url};
@@ -2524,4 +2524,518 @@ fn ranking_counts_the_whole_source_before_the_first_upload() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let retried = proxy.bodies("/api/v1/sessions").last().cloned().unwrap();
     assert_eq!(retried["touched_repos"], wanted["touched_repos"]);
+}
+
+fn positions(
+    home: &CollectHome,
+    ids: &[(ck::model::Harness, &str)],
+) -> Vec<Option<ck::collect::state::Position>> {
+    let path = home.home().join(".local/state/ck/collect.db");
+    let state = ck::collect::state::CollectState::open(&path).unwrap();
+    ids.iter()
+        .map(|(harness, id)| state.position(*harness, id))
+        .collect()
+}
+
+fn backfill_sessions(home: &CollectHome, cwd: &str, start: Timestamp) {
+    let root = home.home().display().to_string();
+    let b = format!("{root}/code/b/f");
+    let claude = claude_session(
+        home.home(),
+        cwd,
+        "claude-1",
+        start,
+        &[
+            FixtureTurn::User("start"),
+            FixtureTurn::ToolCall("Read", json!({"file_path": b})),
+        ],
+    );
+    let assistant = |text: &str, offset: &str| {
+        json!({"type":"assistant","sessionId":"claude-1","cwd":cwd,
+            "timestamp":format!("2026-12-01T10:00:{offset}Z"),"version":"2.1.337",
+            "uuid":"a9","message":{"id":"m9","role":"assistant",
+                "content":[{"type":"text","text":text}]}})
+    };
+    append_raw(&claude, assistant("before <private>alpha", "20"));
+    append_raw(
+        &claude,
+        json!({"type":"assistant","sessionId":"claude-1","cwd":cwd,
+            "timestamp":"2026-12-01T10:00:21Z","version":"2.1.337","uuid":"a9",
+            "message":{"id":"m9","role":"assistant","content":[
+                {"type":"tool_use","id":"t9","name":"Read",
+                 "input":{"file_path":format!("{root}/code/p/f")}}]}}),
+    );
+    let codex = codex_session(home.home(), cwd, "codex-1", start, &[FixtureTurn::User("start")], None, None);
+    append_raw(
+        &codex,
+        json!({
+            "timestamp":"2026-12-01T10:00:01Z","type":"response_item",
+            "payload":{"type":"function_call","name":"shell",
+                "arguments":json!({"path":format!("{root}/code/b/f")}).to_string()}
+        }),
+    );
+    omp_session(
+        home.home(),
+        cwd,
+        "omp-1",
+        start,
+        &[
+            FixtureTurn::User("start"),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/b/f")})),
+        ],
+    );
+    let conn = opencode_db(home.home());
+    opencode_session(
+        &conn,
+        "opencode-1",
+        None,
+        cwd,
+        start,
+        &[
+            FixtureTurn::User("start"),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/b/f")})),
+        ],
+    );
+    let notes = home.work_dir("notes");
+    claude_session(
+        home.home(),
+        notes.to_str().unwrap(),
+        "notes-1",
+        start,
+        &[FixtureTurn::User("hello")],
+    );
+}
+
+#[test]
+fn backfill_delivers_touched_repos_without_resending_turns() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    home.repo("code/p", "git@github.com:acme/p.git");
+    let cwd = a.to_str().unwrap().to_string();
+    backfill_sessions(&home, &cwd, start);
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let ids = [
+        (ck::model::Harness::Claude, "claude-1"),
+        (ck::model::Harness::Codex, "codex-1"),
+        (ck::model::Harness::Omp, "omp-1"),
+        (ck::model::Harness::Opencode, "opencode-1"),
+        (ck::model::Harness::Claude, "notes-1"),
+    ];
+    let before = positions(&home, &ids);
+    forget_touched(&home, &server);
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert_eq!(bodies.len(), 5, "{bodies:?}");
+    let want = vec![identity("a"), identity("b")];
+    for body in &bodies {
+        assert_eq!(body["turns"], json!([]), "{body}");
+        let session = body["session"].as_str().unwrap();
+        let harness = ck::model::Harness::parse(body["harness"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body["first_turn"].as_i64().unwrap(),
+            session_row(&server, harness, session).turn_count,
+            "{session}"
+        );
+        if session == "notes-1" {
+            assert_eq!(body["touched_repos"], json!([]));
+        } else {
+            assert_eq!(body["touched_repos"], json!(want), "{session}");
+        }
+    }
+    for (harness, session) in &ids {
+        let stored = server.store().touched_repos(*harness, session).unwrap();
+        if *session == "notes-1" {
+            assert!(stored.is_empty());
+        } else {
+            assert_eq!(stored, want, "{session}");
+        }
+        assert!(!stored.iter().any(|repo| repo.ends_with("/p")));
+    }
+    assert_eq!(positions(&home, &ids), before);
+    let path = home.home().join(".local/state/ck/collect.db");
+    let state = ck::collect::state::CollectState::open(&path).unwrap();
+    for (harness, session) in &ids {
+        assert!(
+            state.touched(*harness, session).is_some_and(|touched| touched.delivered),
+            "{session}"
+        );
+    }
+    drop(state);
+
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(proxy.bodies("/api/v1/sessions").len(), 5);
+}
+
+#[test]
+fn backfill_retries_after_a_server_error() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    home.repo("code/p", "git@github.com:acme/p.git");
+    let cwd = a.to_str().unwrap().to_string();
+    backfill_sessions(&home, &cwd, start);
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    forget_touched(&home, &server);
+    let proxy = RecordingProxy::start(server.url());
+    proxy.fail_sessions(true);
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_ne!(output.status.code(), Some(0));
+    for (harness, session) in [
+        (ck::model::Harness::Claude, "claude-1"),
+        (ck::model::Harness::Codex, "codex-1"),
+        (ck::model::Harness::Omp, "omp-1"),
+        (ck::model::Harness::Opencode, "opencode-1"),
+        (ck::model::Harness::Claude, "notes-1"),
+    ] {
+        assert!(
+            server
+                .store()
+                .touched_repos(harness, session)
+                .unwrap()
+                .is_empty(),
+            "{session}"
+        );
+    }
+    proxy.fail_sessions(false);
+    let before = proxy.bodies("/api/v1/sessions").len();
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(proxy.bodies("/api/v1/sessions").len(), before + 5);
+}
+
+#[test]
+fn backfill_skips_deleted_and_excluded_sessions() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    home.repo("code/p", "git@github.com:acme/p.git");
+    let w2 = home.repo("code/w2", "git@github.com:acme/w2.git");
+    let cwd = a.to_str().unwrap().to_string();
+    backfill_sessions(&home, &cwd, start);
+    let w2_cwd = w2.to_str().unwrap().to_string();
+    claude_session(
+        home.home(),
+        &w2_cwd,
+        "w2-1",
+        start,
+        &[FixtureTurn::User("w2")],
+    );
+    let omp = home
+        .home()
+        .join(".omp/agent/sessions");
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    forget_touched(&home, &server);
+    for entry in std::fs::read_dir(&omp).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_dir() {
+            std::fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+    home.write_config("[collect]\nexclude = [\"github.com/acme/w2\"]\n");
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert!(bodies.iter().all(|body| body["session"] != "omp-1"));
+    assert!(bodies.iter().all(|body| body["session"] != "w2-1"));
+    assert!(!stderr_of(&output).contains("refused"));
+}
+
+#[test]
+fn backfill_of_a_session_the_server_lost_reuploads_it() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    home.repo("code/p", "git@github.com:acme/p.git");
+    let cwd = a.to_str().unwrap().to_string();
+    backfill_sessions(&home, &cwd, start);
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let claude_turns = session_row(&server, ck::model::Harness::Claude, "claude-1").turn_count;
+    let notes_turns = session_row(&server, ck::model::Harness::Claude, "notes-1").turn_count;
+    forget_touched(&home, &server);
+    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
+    conn.execute(
+        "DELETE FROM session_repos WHERE session_seq IN
+         (SELECT seq FROM sessions WHERE native_id IN ('claude-1', 'notes-1'))",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "DELETE FROM session_turns WHERE session_seq IN
+         (SELECT seq FROM sessions WHERE native_id IN ('claude-1', 'notes-1'))",
+        [],
+    )
+    .unwrap();
+    conn.execute("DELETE FROM sessions WHERE native_id IN ('claude-1', 'notes-1')", [])
+        .unwrap();
+    drop(conn);
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(
+        session_row(&server, ck::model::Harness::Claude, "claude-1").turn_count,
+        claude_turns
+    );
+    assert_eq!(
+        session_row(&server, ck::model::Harness::Claude, "notes-1").turn_count,
+        notes_turns
+    );
+    assert_eq!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Claude, "claude-1")
+            .unwrap(),
+        vec![identity("a"), identity("b")]
+    );
+}
+
+#[test]
+fn backfill_then_append_ranks_like_one_run() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    let b_repo = home.repo("code/B", "git@github.com:acme/B.git");
+    let root = home.home().display().to_string();
+    let cwd = a.to_str().unwrap().to_string();
+    let s2 = claude_session(
+        home.home(),
+        &cwd,
+        "s2",
+        start,
+        &[
+            FixtureTurn::User("start"),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/f1")})),
+        ],
+    );
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let old = session_row(&server, ck::model::Harness::Claude, "s2").turn_count;
+    forget_touched(&home, &server);
+    append_claude(
+        &s2,
+        &cwd,
+        "s2",
+        ts("2026-12-02T10:00:00Z"),
+        &[
+            FixtureTurn::ToolCall(
+                "Read",
+                json!({"file_path": format!("{root}/code/B/f")}),
+            ),
+            FixtureTurn::ToolCall(
+                "Read",
+                json!({"file_path": format!("{root}/code/a/f2")}),
+            ),
+        ],
+    );
+    let _ = b_repo;
+    claude_session(
+        home.home(),
+        &cwd,
+        "s1",
+        start,
+        &[
+            FixtureTurn::User("start"),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/f1")})),
+            FixtureTurn::ToolCall(
+                "Read",
+                json!({"file_path": format!("{root}/code/B/f")}),
+            ),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/f2")})),
+        ],
+    );
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    for body in proxy.bodies("/api/v1/sessions") {
+        if body["session"] == "s2" {
+            assert!(body["first_turn"].as_i64().unwrap() >= old, "{body}");
+        }
+    }
+    let s1 = server
+        .store()
+        .touched_repos(ck::model::Harness::Claude, "s1")
+        .unwrap();
+    let s2 = server
+        .store()
+        .touched_repos(ck::model::Harness::Claude, "s2")
+        .unwrap();
+    assert_eq!(s1, s2);
+    assert!(s1.iter().any(|repo| repo == &identity("b")), "{s1:?}");
+
+}
+
+#[test]
+fn path_exclusion_added_after_a_failed_upload_is_never_sent() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    let root = home.home().display().to_string();
+    let cwd = a.to_str().unwrap().to_string();
+    claude_session(
+        home.home(),
+        &cwd,
+        "claude-1",
+        start,
+        &[
+            FixtureTurn::User("start"),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/b/f")})),
+        ],
+    );
+    let proxy = RecordingProxy::start(server.url());
+    proxy.fail_sessions(true);
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_ne!(output.status.code(), Some(0));
+    home.write_config("[collect]\nexclude = [\"~/code/b\"]\n");
+    let failed = proxy.bodies("/api/v1/sessions").len();
+    proxy.fail_sessions(false);
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert!(bodies.len() > failed);
+    assert!(
+        bodies[failed..]
+            .iter()
+            .all(|body| body["touched_repos"] == json!([identity("a")])),
+        "{bodies:?}"
+    );
+    assert_eq!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Claude, "claude-1")
+            .unwrap(),
+        vec![identity("a")]
+    );
+}
+
+#[test]
+fn exclusion_added_after_delivery_stops_future_lists() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    let root = home.home().display().to_string();
+    let cwd = a.to_str().unwrap().to_string();
+    let path = claude_session(
+        home.home(),
+        &cwd,
+        "claude-1",
+        start,
+        &[
+            FixtureTurn::User("start"),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/b/f")})),
+        ],
+    );
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    home.write_config("[collect]\nexclude = [\"~/code/b\"]\n");
+    append_claude(
+        &path,
+        &cwd,
+        "claude-1",
+        ts("2026-12-02T10:00:00Z"),
+        &[FixtureTurn::User("second")],
+    );
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert!(!bodies.is_empty());
+    assert!(bodies.iter().all(|body| body["touched_repos"] == json!([identity("a")])), "{bodies:?}");
+    assert_eq!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Claude, "claude-1")
+            .unwrap(),
+        vec![identity("a"), identity("b")]
+    );
+    let sent = proxy.bodies("/api/v1/sessions").len();
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(proxy.bodies("/api/v1/sessions").len(), sent);
+}
+
+#[test]
+fn call_appended_during_upload_is_counted_next_run() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    let c = home.repo("code/c", "git@github.com:acme/c.git");
+    home.repo("code/B", "git@github.com:acme/B.git");
+    let root = home.home().display().to_string();
+    let cwd = a.to_str().unwrap().to_string();
+    let mut turns = vec![
+        FixtureTurn::User("start"),
+        FixtureTurn::ToolCall(
+            "Read",
+            json!({"file_path": format!("{root}/code/c/f")}),
+        ),
+    ];
+    turns.extend((0..1999).map(|_| FixtureTurn::User("filler")));
+    let path = claude_session(home.home(), &cwd, "claude-1", start, &turns);
+    let _ = c;
+
+    let proxy = RecordingProxy::start(server.url());
+    let appended = path.clone();
+    let cwd_copy = cwd.clone();
+    proxy.on_first(
+        "/api/v1/sessions",
+        Box::new(move || {
+            append_raw(
+                &appended,
+                json!({"type":"assistant","sessionId":"claude-1","cwd":cwd_copy,
+                    "timestamp":"2026-12-01T11:00:00Z","version":"2.1.337","uuid":"late",
+                    "message":{"id":"late","role":"assistant","content":[
+                        {"type":"tool_use","id":"late","name":"Read",
+                         "input":{"file_path":format!("{root}/code/B/f")}}]}}),
+            );
+        }),
+    );
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(bodies[0]["turns"], json!([]));
+    let list = bodies[0]["touched_repos"].as_array().unwrap();
+    assert!(list.iter().any(|repo| repo == &json!(identity("b"))), "{list:?}");
+
+    let first_list = list.clone();
+    std::fs::remove_dir_all(home.home().join(".local/state/ck")).unwrap();
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let fresh = proxy.bodies("/api/v1/sessions").first().cloned().unwrap();
+    assert_eq!(fresh["touched_repos"], json!(first_list));
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert_eq!(proxy.bodies("/api/v1/sessions").len(), 1);
 }

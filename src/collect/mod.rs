@@ -894,8 +894,15 @@ pub fn run(
                     bytes += turn.turn.text.len();
                     batch.push(turn.turn.clone());
                 }
-                let Some(first_turn) = first_turn else {
-                    break;
+                let (first_turn, batch) = match first_turn {
+                    Some(first_turn) => (first_turn, batch),
+                    None => {
+                        if touched.delivered || read.more {
+                            break;
+                        }
+
+                        (known, Vec::new())
+                    }
                 };
                 let upload = SessionUpload {
                     harness,
