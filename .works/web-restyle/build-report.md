@@ -27,3 +27,16 @@ Deviations from the plan:
 - `Demo` also carries `target` and `back_link` (the two related-record ids). The
   plan's marker check needs those ids, and the plan's field list did not expose
   them; the other fields are as specified.
+
+## S2 — Stylesheet and self-contained pages [AC2, R1, R6, R7]
+
+Files:
+- `src/web/view.rs`: `STYLE` replaced with the plan's stylesheet verbatim
+  (5,810 UTF-8 bytes).
+- `src/web/view.rs` tests: `stylesheet_is_small_and_self_contained` (new),
+  `stylesheet_keeps_whitespace_focus_and_narrow_layout` (new).
+- `tests/web.rs`: `every_page_is_self_contained` (new).
+
+`STYLE.len()`: **5,810 bytes**.
+
+Deviations: none.

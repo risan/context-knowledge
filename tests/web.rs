@@ -508,6 +508,60 @@ fn web_responses_carry_the_security_headers() {
 }
 
 #[test]
+fn every_page_is_self_contained() {
+    let server = TestServer::start();
+    let hostile = "<script>alert(1)</script>";
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, hostile, "one", 1, run);
+    let mut web = Web::new(server.url());
+    let login = web.get("/login");
+    assert_eq!(login.status, 200);
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let failed_login = Web::new(server.url()).post("/login", &[("password", "wrong password")]);
+    assert_eq!(failed_login.status, 403);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+    let mut pairs = edit_pairs(&edit_page, Some("typed body"));
+    for (name, value) in &mut pairs {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+    let redisplay = post_pairs(&web, &format!("/records/{id}/edit"), &pairs);
+    assert_eq!(redisplay.status, 400);
+
+    let pages = [
+        login,
+        failed_login,
+        web.get("/records"),
+        web.get("/records?q=deploy&all_repos=true"),
+        web.get(&format!("/records/{id}")),
+        web.get(&format!("/records/{id}?version=1")),
+        web.get(&format!("/records/{id}/diff?from=1&to=2")),
+        edit_page,
+        redisplay,
+        web.get("/consolidation"),
+        web.get(&format!("/consolidation/{run}")),
+        web.get("/records?status=bogus"),
+    ];
+    for page in &pages {
+        assert_security_headers(page);
+        let lowered = page.body.to_lowercase();
+        assert!(!lowered.contains("<script"), "{}", page.body);
+        for forbidden in ["<link", " src=", " style=\"", "href=\"http", "@import", "url("] {
+            assert!(!page.body.contains(forbidden), "{forbidden:?}: {}", page.body);
+        }
+        assert_eq!(
+            page.body.matches("<style>").count(),
+            1,
+            "{}",
+            page.body
+        );
+    }
+}
+
+#[test]
 fn pages_never_contain_secrets_or_scripts() {
     let server = TestServer::start();
     let mut web = Web::new(server.url());
