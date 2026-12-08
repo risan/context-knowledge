@@ -569,15 +569,21 @@ fn every_page_is_self_contained() {
         assert_security_headers(page);
         let lowered = page.body.to_lowercase();
         assert!(!lowered.contains("<script"), "{}", page.body);
-        for forbidden in ["<link", " src=", " style=\"", "href=\"http", "@import", "url("] {
-            assert!(!page.body.contains(forbidden), "{forbidden:?}: {}", page.body);
+        for forbidden in [
+            "<link",
+            " src=",
+            " style=\"",
+            "href=\"http",
+            "@import",
+            "url(",
+        ] {
+            assert!(
+                !page.body.contains(forbidden),
+                "{forbidden:?}: {}",
+                page.body
+            );
         }
-        assert_eq!(
-            page.body.matches("<style>").count(),
-            1,
-            "{}",
-            page.body
-        );
+        assert_eq!(page.body.matches("<style>").count(), 1, "{}", page.body);
     }
 }
 
@@ -618,7 +624,12 @@ fn content_pages_mark_their_section_in_the_top_bar() {
         stale_page,
     ] {
         assert!(page.body.contains(records_nav), "{}", page.body);
-        assert_eq!(page.body.matches("aria-current=").count(), 1, "{}", page.body);
+        assert_eq!(
+            page.body.matches("aria-current=").count(),
+            1,
+            "{}",
+            page.body
+        );
         assert!(page.body.contains(r#"action="/logout""#), "{}", page.body);
     }
 
@@ -628,7 +639,12 @@ fn content_pages_mark_their_section_in_the_top_bar() {
         web.get(&format!("/consolidation/{run}")),
     ] {
         assert!(page.body.contains(consolidation_nav), "{}", page.body);
-        assert_eq!(page.body.matches("aria-current=").count(), 1, "{}", page.body);
+        assert_eq!(
+            page.body.matches("aria-current=").count(),
+            1,
+            "{}",
+            page.body
+        );
         assert!(page.body.contains(r#"action="/logout""#), "{}", page.body);
     }
 }
@@ -657,7 +673,8 @@ fn detail_pages_link_back_to_their_list() {
     let stale_page = post_pairs(&web, &format!("/records/{id}/edit"), &stale);
     assert_eq!(stale_page.status, 409);
 
-    let records_crumb = r#"<nav class="crumbs" aria-label="Breadcrumb"><a href="/records">Records</a> / "#;
+    let records_crumb =
+        r#"<nav class="crumbs" aria-label="Breadcrumb"><a href="/records">Records</a> / "#;
     let crumb_link = format!("/records/{id}");
     assert!(
         edit_page.body.contains(&format!(
@@ -786,13 +803,17 @@ fn list_rows_link_titles_and_keep_the_full_text_in_title() {
     let mut web = Web::new(server.url());
     assert_eq!(web.login(OWNER_PASSWORD).status, 303);
     let escaped_title = escaped(&title);
-    let title_cell = format!("<td title=\"{escaped_title}\"><a href=\"/records/{id}\">{escaped_title}</a></td>");
+    let title_cell =
+        format!("<td title=\"{escaped_title}\"><a href=\"/records/{id}\">{escaped_title}</a></td>");
 
     let browse = web.get("/records");
     assert_eq!(browse.status, 200);
     assert!(browse.body.contains(&title_cell), "{}", browse.body);
     assert_eq!(
-        browse.body.matches(&format!("href=\"/records/{id}\"")).count(),
+        browse
+            .body
+            .matches(&format!("href=\"/records/{id}\""))
+            .count(),
         2,
         "{}",
         browse.body
@@ -822,9 +843,9 @@ fn list_rows_link_titles_and_keep_the_full_text_in_title() {
     assert_eq!(search.status, 200);
     assert!(search.body.contains(&title_cell), "{}", search.body);
     assert!(
-        search
-            .body
-            .contains(&format!("<td title=\"{escaped_snippet}\">{escaped_snippet}</td>")),
+        search.body.contains(&format!(
+            "<td title=\"{escaped_snippet}\">{escaped_snippet}</td>"
+        )),
         "{}",
         search.body
     );
@@ -925,7 +946,10 @@ fn record_page_groups_details_actions_and_marks_lines_in_the_body() {
         .find(&format!("action=\"/records/{id}/confirm\""))
         .expect("a confirm form");
     assert!(edit_at > aside, "the edit link is not after the aside");
-    assert!(confirm_at > aside, "the confirm form is not after the aside");
+    assert!(
+        confirm_at > aside,
+        "the confirm form is not after the aside"
+    );
 
     let old = web.get(&format!("/records/{id}?version=1"));
     assert_eq!(old.status, 200);
@@ -936,9 +960,9 @@ fn record_page_groups_details_actions_and_marks_lines_in_the_body() {
         old.body
     );
     assert!(!old.body.contains("name=\"line\""), "{}", old.body);
-    assert!(!old.body.contains(&format!("/confirm\"")), "{}", old.body);
-    assert!(!old.body.contains(&format!("/corrections\"")), "{}", old.body);
-    assert!(old.body.contains(&format!("/restore\"")), "{}", old.body);
+    assert!(!old.body.contains("/confirm\""), "{}", old.body);
+    assert!(!old.body.contains("/corrections\""), "{}", old.body);
+    assert!(old.body.contains("/restore\""), "{}", old.body);
 }
 
 #[test]
@@ -966,12 +990,7 @@ fn body_whitespace_survives_in_record_conflict_and_diff_views() {
     let mut state = head.state.clone();
     state.status = Status::Conflict;
     store
-        .write_version(
-            &second,
-            head.version,
-            state,
-            &edit_change(Action::Edit),
-        )
+        .write_version(&second, head.version, state, &edit_change(Action::Edit))
         .unwrap();
     let head = store.get_record(&first).unwrap().unwrap();
     let mut state = head.state.clone();
@@ -1000,7 +1019,11 @@ fn body_whitespace_survives_in_record_conflict_and_diff_views() {
     for cell in cells {
         assert!(diff.body.contains(cell), "missing {cell:?}: {}", diff.body);
     }
-    assert!(diff.body.contains("<ins>appended line</ins>"), "{}", diff.body);
+    assert!(
+        diff.body.contains("<ins>appended line</ins>"),
+        "{}",
+        diff.body
+    );
 }
 
 #[test]
@@ -1022,13 +1045,25 @@ fn other_pages_use_panels() {
 
     let error = web.get("/records?status=bogus");
     assert_eq!(error.status, 400);
-    assert!(error.body.contains("<section class=\"panel\">"), "{}", error.body);
+    assert!(
+        error.body.contains("<section class=\"panel\">"),
+        "{}",
+        error.body
+    );
 
     let diff = web.get(&format!("/records/{id}/diff?from=1&to=2"));
-    assert!(diff.body.contains("<section class=\"panel\">"), "{}", diff.body);
+    assert!(
+        diff.body.contains("<section class=\"panel\">"),
+        "{}",
+        diff.body
+    );
 
     let index = web.get("/consolidation");
-    assert!(index.body.contains("<section class=\"panel\">"), "{}", index.body);
+    assert!(
+        index.body.contains("<section class=\"panel\">"),
+        "{}",
+        index.body
+    );
 
     let run_page = web.get(&format!("/consolidation/{run}"));
     assert!(

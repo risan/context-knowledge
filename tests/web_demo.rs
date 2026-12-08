@@ -6,12 +6,12 @@ use ck::api::ProviderOffer;
 use ck::config::JobSettings;
 use ck::correct::{MarkRequest, Origin, state_fingerprint};
 use ck::model::{
-    self, Action, Author, Change, Link, Quote, RecordContent, RecordState, Source, Status,
-    CONFLICTS_WITH,
+    self, Action, Author, CONFLICTS_WITH, Change, Link, Quote, RecordContent, RecordState, Source,
+    Status,
 };
 use ck::store::Store;
-use ck::store::corrections::CorrectionRequest;
 use ck::store::consolidation::Trigger;
+use ck::store::corrections::CorrectionRequest;
 use common::web::Web;
 use common::{OWNER_PASSWORD, TestServer};
 use jiff::SignedDuration;
@@ -34,7 +34,11 @@ const TOPICS: [&str; 10] = [
 
 const TAIL: &str = "including the exceptions agreed with the platform team, the rollback steps that apply after a partial deploy, and the people to ask when the usual owner is away";
 
-const SCOPES: [&str; 3] = ["global", "github.com/acme/api", "github.com/acme/web-frontend-monorepo"];
+const SCOPES: [&str; 3] = [
+    "global",
+    "github.com/acme/api",
+    "github.com/acme/web-frontend-monorepo",
+];
 
 const KINDS: [&str; 4] = ["fact", "decision", "convention", "howto"];
 
@@ -119,7 +123,11 @@ fn seed_list_rows(store: &mut Store) -> Vec<String> {
         let kind = KINDS[i % 4];
         let id = add(
             store,
-            RecordState::new_from_client(seed_content(kind, &title, &body, scope), "seed", model::now()),
+            RecordState::new_from_client(
+                seed_content(kind, &title, &body, scope),
+                "seed",
+                model::now(),
+            ),
         );
         let head = store.get_record(&id).unwrap().unwrap();
         let mut state = head.state.clone();
@@ -213,7 +221,12 @@ fn seed_demo(store: &mut Store, db: &Path) -> Demo {
     state.content.body = rich_v2;
     state.content.aliases.push("release steps".to_string());
     store
-        .write_version(&rich, head.version, state, &add_change(Action::Edit, Some("seed")))
+        .write_version(
+            &rich,
+            head.version,
+            state,
+            &add_change(Action::Edit, Some("seed")),
+        )
         .unwrap();
 
     let head = store.get_record(&rich).unwrap().unwrap();
@@ -237,7 +250,12 @@ fn seed_demo(store: &mut Store, db: &Path) -> Demo {
         target: target.clone(),
     });
     store
-        .write_version(&rich, head.version, state, &add_change(Action::Edit, Some("seed")))
+        .write_version(
+            &rich,
+            head.version,
+            state,
+            &add_change(Action::Edit, Some("seed")),
+        )
         .unwrap();
 
     let back_link = add_named(
@@ -313,8 +331,7 @@ fn seed_demo(store: &mut Store, db: &Path) -> Demo {
         "The deploy window opens Tuesday at 10:00 and closes at noon.",
         "global",
     );
-    let counterpart_body =
-        "The deploy window opens Thursday at 14:00.\n    Every team  confirms\n\nbefore the release.";
+    let counterpart_body = "The deploy window opens Thursday at 14:00.\n    Every team  confirms\n\nbefore the release.";
     let counterpart = add_named(
         store,
         "fact",
@@ -352,14 +369,7 @@ fn seed_demo(store: &mut Store, db: &Path) -> Demo {
     let (run, _) = store
         .start_consolidation(Trigger::Manual, 90, model::now())
         .expect("cannot start the demo run");
-    let change = seed_change_row(
-        store,
-        db,
-        run,
-        1,
-        "Staging database host",
-        "staging db",
-    );
+    let change = seed_change_row(store, db, run, 1, "Staging database host", "staging db");
     let later = seed_change_row(
         store,
         db,
@@ -408,10 +418,7 @@ fn seed_demo(store: &mut Store, db: &Path) -> Demo {
     let urls = vec![
         ("login", "/login".to_string()),
         ("records", "/records".to_string()),
-        (
-            "search",
-            "/records?q=deploy&all_repos=true".to_string(),
-        ),
+        ("search", "/records?q=deploy&all_repos=true".to_string()),
         ("record", format!("/records/{rich}")),
         ("old version", format!("/records/{rich}?version=1")),
         ("conflict", format!("/records/{conflict}")),
@@ -525,7 +532,12 @@ fn demo_fixture_reaches_every_page_state() {
         "{}",
         record.body
     );
-    assert_eq!(record.body.matches("?version=").count(), 4, "{}", record.body);
+    assert_eq!(
+        record.body.matches("?version=").count(),
+        4,
+        "{}",
+        record.body
+    );
     assert!(
         record.body.contains("    1. Freeze the branch"),
         "{}",
@@ -553,7 +565,11 @@ fn demo_fixture_reaches_every_page_state() {
 
     let conflict = web.get(&format!("/records/{}", demo.conflict));
     assert_eq!(conflict.status, 200, "{}", conflict.body);
-    assert!(conflict.body.contains("id=\"conflict\""), "{}", conflict.body);
+    assert!(
+        conflict.body.contains("id=\"conflict\""),
+        "{}",
+        conflict.body
+    );
     assert!(
         conflict.body.contains(&demo.counterpart),
         "{}",
@@ -565,10 +581,7 @@ fn demo_fixture_reaches_every_page_state() {
     assert!(diff.body.contains("<del>"), "{}", diff.body);
     assert!(diff.body.contains("<ins>"), "{}", diff.body);
 
-    assert_eq!(
-        web.get(&format!("/records/{}/edit", demo.rich)).status,
-        200
-    );
+    assert_eq!(web.get(&format!("/records/{}/edit", demo.rich)).status, 200);
 
     let index = web.get("/consolidation");
     assert_eq!(index.status, 200, "{}", index.body);
@@ -588,8 +601,10 @@ fn demo_fixture_reaches_every_page_state() {
     );
     assert!(run.body.contains("changed since the run"), "{}", run.body);
     assert!(
-        run.body
-            .contains(&format!("href=\"/records/{}/diff?from=1&amp;to=2\"", demo.change)),
+        run.body.contains(&format!(
+            "href=\"/records/{}/diff?from=1&amp;to=2\"",
+            demo.change
+        )),
         "{}",
         run.body
     );
@@ -602,7 +617,10 @@ fn demo_fixture_reaches_every_page_state() {
 fn seed_web_demo() {
     let dir = std::env::var("CK_WEB_DEMO_DIR").expect("CK_WEB_DEMO_DIR must be set");
     let dir = std::path::PathBuf::from(dir);
-    assert!(dir.is_absolute(), "CK_WEB_DEMO_DIR must be an absolute path");
+    assert!(
+        dir.is_absolute(),
+        "CK_WEB_DEMO_DIR must be an absolute path"
+    );
     let empty = !dir.exists()
         || std::fs::read_dir(&dir)
             .expect("cannot read CK_WEB_DEMO_DIR")

@@ -140,12 +140,7 @@ fn crumbs(section: Section, rest: Markup) -> Markup {
     }
 }
 
-fn document(
-    title: &str,
-    header: Option<Markup>,
-    notice: Option<Notice>,
-    body: Markup,
-) -> Markup {
+fn document(title: &str, header: Option<Markup>, notice: Option<Notice>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
