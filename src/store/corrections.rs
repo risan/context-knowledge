@@ -1306,6 +1306,50 @@ mod tests {
     }
 
     #[test]
+    fn failed_correction_retries_after_its_backoff() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed(&mut store, "Title", "one\ntwo");
+        enqueue_lines(&mut store, &record.id, vec![2]);
+        let step = claim(&mut store);
+        let failed_at = model::now();
+        store
+            .fail_step(
+                step.job,
+                &step.lease,
+                "provider answered 503",
+                &settings(),
+                failed_at,
+            )
+            .unwrap();
+        let failed = store.correction_job(step.job).unwrap().unwrap();
+        let retry_at = failed.retry_at.expect("a backoff retry time");
+
+        store
+            .job_tick(&settings(), retry_at - jiff::SignedDuration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            store.correction_job(step.job).unwrap().unwrap().state,
+            JobState::Failed
+        );
+
+        let report = store.job_tick(&settings(), retry_at).unwrap();
+        assert_eq!(report.requeued, 1);
+        let requeued = store.correction_job(step.job).unwrap().unwrap();
+        assert_eq!(requeued.state, JobState::Pending);
+        assert_eq!(requeued.retry_at, None);
+        assert_eq!(requeued.progress, failed.progress);
+
+        let retried = claim(&mut store);
+        let outcome = submit(
+            &mut store,
+            &retried,
+            &answer_text(&[(2, 2, "TWO")], None, false, None),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(version_count(&store, &record.id), 2);
+    }
+
+    #[test]
     fn oversized_record_fails_with_a_capacity_error() {
         let mut store = Store::open_in_memory().unwrap();
         let record = seed(&mut store, "Title", &"x".repeat(90_000));

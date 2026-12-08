@@ -548,6 +548,9 @@ Each handler: ID valid (else `404`); `Extension<FormPairs>`; integers parsed fro
 - Session summaries (extraction-worker D19) are not shown; the brief does not ask for them.
 - When a correction removes or empties the body's final lines, whitespace left at the end of the body is dropped (trailing blank lines, and trailing spaces on the new last line), because every stored body is trimmed at its end (D10). The alternative is failing such corrections, which round 1's reviewer proposed. Every other unmarked byte is kept.
 
+## Changes after build
+- check: C5's audit scopes only the extraction progress reset (`rejudges`) to `job_type = 'extraction'`, not the tick's requeue. A correction that failed through extraction's failure path (provider error, invalid answer, capacity) is requeued by `job_tick` when its `retry_at` passes, with its progress unchanged, as extraction-worker R9 and docs/json.md (`retry_at` is when an automatic retry runs) say. Conflicts keep `retry_at` NULL and wait for a manual retry (D12). Test: `failed_correction_retries_after_its_backoff`.
+
 ## Review round 1 — 2026-12-08
 Codex `sol`, high. Findings: 2 Major, 1 Minor. All accepted.
 - Accepted, Major, D10 / C4 `apply` / S3: `normalize` trims the body's end, so removing a final run could change unmarked lines (trailing spaces, trailing blank lines). Fix: D10 now states the exact rule, which is that every unmarked byte is kept except whitespace left at the very end of the body, which `normalize` (`src/model.rs:295`, `trim_end` only) drops from every stored body. C4 step 2 notes it. S3 adds `removing_the_final_run_drops_only_whitespace_left_at_the_end`, and `apply_replaces_only_the_marked_lines` now covers inner lines ending in spaces and inner blank lines. Not adopted: rejecting such answers, which would fail every removal of a final paragraph that follows a blank line. This is listed in Open items.

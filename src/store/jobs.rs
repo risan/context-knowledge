@@ -1258,11 +1258,16 @@ impl Store {
             params![now_text, now_text],
         )? as i64;
 
+        // Every job type retries after its backoff; only extraction progress
+        // carries `rejudges`. A correction conflict has no `retry_at`, so it waits
+        // for a manual retry.
         let requeued = transaction.execute(
             "UPDATE jobs SET state = 'pending', retry_at = NULL,
-             progress = json_set(progress, '$.rejudges', 0), updated_at = ?2
-             WHERE state = 'failed' AND retry_at IS NOT NULL AND retry_at <= ?1
-               AND job_type = 'extraction'",
+             progress = CASE WHEN job_type = 'extraction'
+                             THEN json_set(progress, '$.rejudges', 0)
+                             ELSE progress END,
+             updated_at = ?2
+             WHERE state = 'failed' AND retry_at IS NOT NULL AND retry_at <= ?1",
             params![now_text, now_text],
         )? as i64;
 
