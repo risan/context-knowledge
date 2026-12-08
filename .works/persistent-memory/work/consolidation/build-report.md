@@ -1,9 +1,10 @@
 # Consolidation, repo checks and server schedules — build
 
-Status: building
+Status: complete
 Contract: .works/persistent-memory/work/consolidation/brief.md, plan.md
 Branch: feat/consolidation in /home/risan/code/context-knowledge/.claude/worktrees/consolidation — base feat/web-view @ e28925e
 Builder: deepseek (implementer)
+Tests: `cargo test -j 2 -- --test-threads=2` → test result: ok. 673 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 13.82s
 
 ## Steps
 - S1 — e6e5a95 — Schema, actions and table classes
@@ -15,7 +16,7 @@ Builder: deepseek (implementer)
 - S7 — 49bdd70 — API, CLI report and revert, status
 - S8 — 6203a63 — Scheduler and scheduled export
 - S9 — d5ca283 — Web pages for runs and revert
-- S10 — pending — Documentation
+- S10 — 9bdca76 — Documentation
 
 ## Deviations
 - `Batch` gained `prompt` and `start_record` fields, and `ConsolidationProgress` gained
