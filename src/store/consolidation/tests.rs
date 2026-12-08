@@ -3707,6 +3707,33 @@ fn frozen_conflict_records_do_not_hold_the_settle_cursor() {
 }
 
 #[test]
+fn settle_does_not_load_sides_that_are_not_current() {
+    let store = Store::open_in_memory().unwrap();
+    conflict_chain(&store, &["aaaaaaaaaa", "bbbbbbbbbb"]);
+    let old_sides: Vec<String> = (0..5).map(|index| format!("z{index:09}")).collect();
+    for (index, id) in old_sides.iter().enumerate() {
+        raw_record(
+            &store,
+            id,
+            &format!("Old side {index}"),
+            Status::Archived,
+            None,
+            at(T0),
+            &[],
+        );
+        raw_link(&store, "aaaaaaaaaa", crate::model::CONFLICTS_WITH, id);
+    }
+    let mut applier = bare_applier(&store, t_run());
+
+    applier.settle("", 2).unwrap();
+
+    assert_eq!(applier.works["aaaaaaaaaa"].state.status, Status::Outdated);
+    for id in &old_sides {
+        assert!(!applier.works.contains_key(id), "{id} was loaded");
+    }
+}
+
+#[test]
 fn a_group_behind_the_cursor_counts_against_the_settle_share() {
     let store = Store::open_in_memory().unwrap();
     conflict_chain(&store, &["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"]);

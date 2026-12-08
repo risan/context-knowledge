@@ -1457,6 +1457,21 @@ impl<'a> Applier<'a> {
         Ok(true)
     }
 
+    /// Whether the stored head of `id` is current, read without its state.
+    fn stored_current(&self, id: &str) -> Result<bool, StoreError> {
+        let current: Option<bool> = self
+            .conn
+            .query_row(
+                "SELECT status IN ('unverified', 'confirmed', 'conflict') FROM records
+                 WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok(current.unwrap_or(false))
+    }
+
     fn has_ops(&self, id: &str) -> bool {
         self.works
             .get(id)
@@ -1746,7 +1761,12 @@ impl<'a> Applier<'a> {
                     continue;
                 }
                 // A group is current records only (D8): an archived or
-                // outdated side neither joins nor links the group.
+                // outdated side neither joins nor links the group. A stored
+                // side is checked before it is loaded, so old losers linked
+                // to a group never fill the run's memory.
+                if !self.works.contains_key(&neighbour) && !self.stored_current(&neighbour)? {
+                    continue;
+                }
                 if !self.load(&neighbour)? || !is_current(self.works[&neighbour].state.status) {
                     continue;
                 }
