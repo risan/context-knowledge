@@ -531,6 +531,11 @@ counters and every non-terminal byte stay as today.
 | Must not change: run-report persistence and delivery | S8 (`zero_candidates_show_no_upload_phase_and_still_report`, `report_post_failure_is_kept_locally`) |
 | Must not change: timer unit, run lock, dry-run contacts no server | S8 (`concurrent_run_is_refused`, dry-run tests), S10 (`unit_files_have_the_exact_text`) |
 
+## Changes after build
+
+- check: the PTY test scripts quote `"$CK"` as S8 specifies (they were unquoted).
+- check: the four `discover_reports_sessions_found_so_far` tests assert the whole count sequence `[1, 2]`, so end-only progress would fail them.
+
 ## Review round 1 — 2026-12-09
 - Accepted (Major): text length alone does not stop wrapping (the walk text
   wraps at 40 columns). D5 now cuts each render to the stderr width minus one,
