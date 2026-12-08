@@ -1,7 +1,7 @@
 use std::path::Path;
 
-pub fn canonical_identity(host_path: &str) -> Option<String> {
-    let trimmed = host_path.trim();
+fn split_canonical(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
     if trimmed.is_empty()
         || trimmed.len() > 300
         || trimmed.contains(char::is_whitespace)
@@ -24,11 +24,17 @@ pub fn canonical_identity(host_path: &str) -> Option<String> {
     // These hosts only allow ASCII owner and repo names and match them without
     // case. ASCII folding keeps the byte length and has no context rules (unlike
     // Unicode lowercasing, e.g. the final sigma), so a second pass changes nothing.
-    let mut path = if matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
+    let path = if matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
         path.to_ascii_lowercase()
     } else {
         path
     };
+
+    Some((host, path))
+}
+
+pub fn canonical_identity(host_path: &str) -> Option<String> {
+    let (host, mut path) = split_canonical(host_path)?;
     // Strip every trailing ".git", after case folding: the client, the route and
     // the store each canonicalize a scope, so a second pass must change nothing.
     while let Some(stripped) = path.strip_suffix(".git") {
@@ -40,6 +46,32 @@ pub fn canonical_identity(host_path: &str) -> Option<String> {
 
     Some(format!("{host}/{path}"))
 }
+
+/// An owner pattern `host/owner/*` reduced to its normalised `host/owner`
+/// prefix. Unlike an identity, a `.git` suffix is kept on the prefix.
+pub fn owner_prefix(entry: &str) -> Option<String> {
+    if entry.starts_with('~') || entry.starts_with('/') {
+        return None;
+    }
+    let prefix = entry.strip_suffix("/*")?;
+    if prefix.contains('*') {
+        return None;
+    }
+    let (host, path) = split_canonical(prefix)?;
+    if !host.contains('.') || path.is_empty() {
+        return None;
+    }
+
+    Some(format!("{host}/{path}"))
+}
+
+/// Whether one canonical identity sits under an owner prefix. Canonical
+/// identities have no trailing slash and no empty segments, so the next byte
+/// decides a whole segment.
+pub fn matches_owner(identity: &str, prefix: &str) -> bool {
+    identity.starts_with(prefix) && identity.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
 
 pub fn is_repo_identity(value: &str) -> bool {
     canonical_identity(value).as_deref() == Some(value)
@@ -230,6 +262,63 @@ mod tests {
         let once = canonical_identity(&long_unicode).unwrap();
         assert_eq!(once.len(), long_unicode.len());
         assert_eq!(canonical_identity(&once), Some(once.clone()));
+    }
+
+    #[test]
+    fn owner_prefix_table() {
+        let table = [
+            (
+                "github.com/JBandAssociates/*",
+                Some("github.com/jbandassociates"),
+            ),
+            ("GitHub.com/Acme/*", Some("github.com/acme")),
+            ("gitlab.com/Group//Sub/*", Some("gitlab.com/group/sub")),
+            ("git.example.com/Team/*", Some("git.example.com/Team")),
+            (
+                "git.example.com/Team.git/*",
+                Some("git.example.com/Team.git"),
+            ),
+            ("github.com/*", None),
+            ("github.com//*", None),
+            ("github.com/a*/x", None),
+            ("github.com/acme/**", None),
+            ("github.com/acme*/*", None),
+            ("*/acme/*", None),
+            ("https://github.com/acme/*", None),
+            ("localhost/acme/*", None),
+            ("git@github.com/acme/*", None),
+            ("github.com:22/acme/*", None),
+            ("github.com/a b/*", None),
+            ("~/code/*", None),
+            ("/srv/*", None),
+            ("github.com/acme/widgets", None),
+        ];
+
+        for (input, expected) in table {
+            assert_eq!(owner_prefix(input).as_deref(), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn matches_owner_needs_a_whole_segment() {
+        assert!(matches_owner("github.com/acme/widgets", "github.com/acme"));
+        assert!(matches_owner(
+            "github.com/acme/team/widgets",
+            "github.com/acme"
+        ));
+        assert!(!matches_owner(
+            "github.com/acmeco/widgets",
+            "github.com/acme"
+        ));
+        assert!(!matches_owner("github.com/acme", "github.com/acme"));
+        assert!(!matches_owner(
+            "gitlab.com/acme/widgets",
+            "github.com/acme"
+        ));
+        assert!(matches_owner(
+            "git.example.com/Team.git/Repo",
+            "git.example.com/Team.git"
+        ));
     }
 
     #[test]
