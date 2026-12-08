@@ -550,6 +550,7 @@ Each handler: ID valid (else `404`); `Extension<FormPairs>`; integers parsed fro
 
 ## Changes after build
 - check: C5's audit scopes only the extraction progress reset (`rejudges`) to `job_type = 'extraction'`, not the tick's requeue. A correction that failed through extraction's failure path (provider error, invalid answer, capacity) is requeued by `job_tick` when its `retry_at` passes, with its progress unchanged, as extraction-worker R9 and docs/json.md (`retry_at` is when an automatic retry runs) say. Conflicts keep `retry_at` NULL and wait for a manual retry (D12). Test: `failed_correction_retries_after_its_backoff`.
+- check: added the two plan tests the build skipped: S1's `previous_schema_upgrades_with_web_tables` (`src/store/web.rs`) and S9's `retry_of_another_records_job_is_404` (`tests/corrections.rs`, with a same-record retry as the control).
 
 ## Review round 1 — 2026-12-08
 Codex `sol`, high. Findings: 2 Major, 1 Minor. All accepted.

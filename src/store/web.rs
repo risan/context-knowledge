@@ -881,4 +881,57 @@ mod tests {
         assert_eq!(versions[0].restored_from, Some(1));
         assert_eq!(store.version_list("0123456789").unwrap(), None);
     }
+
+    #[test]
+    fn previous_schema_upgrades_with_web_tables() {
+        use crate::store::schema::MIGRATIONS;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        {
+            let conn = crate::store::open_file(&path).unwrap();
+            crate::store::run_migrations(&conn, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+            conn.execute(
+                "INSERT INTO sessions
+                 (seq, harness, native_id, parent_native_id, device, cwd, repo, started_at,
+                  turn_count, created_at, updated_at)
+                 VALUES (1, 'claude', 's1', NULL, 'laptop', '/work', NULL,
+                         '2026-12-01T10:00:00Z', 2, '2026-12-01T10:00:00Z',
+                         '2026-12-01T10:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (job_type, state, session_seq, from_turn, to_turn, order_at,
+                                   step, progress, attempts, failures, created_at, updated_at)
+                 VALUES ('extraction', 'pending', 1, 0, 2, '2026-12-01T10:00:00Z', 'extract',
+                         '{\"next_turn\":0}', 0, 0, '2026-12-01T10:00:00Z',
+                         '2026-12-01T10:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+
+        let version: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, MIGRATIONS.len() as i64);
+        let sessions: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM web_sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 0);
+        let (job_type, record_id): (String, Option<String>) = store
+            .conn
+            .query_row("SELECT job_type, record_id FROM jobs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(job_type, "extraction");
+        assert_eq!(record_id, None);
+        assert_eq!(store.job(1).unwrap().unwrap().record, None);
+    }
 }

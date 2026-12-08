@@ -663,3 +663,82 @@ fn marking_nothing_is_refused() {
     assert_eq!(response.status, 400, "{}", response.body);
     assert!(correction_jobs(&server, &id).is_empty());
 }
+
+fn failed_job_on(server: &TestServer, id: &str) -> i64 {
+    use ck::api::ProviderOffer;
+    use ck::config::JobSettings;
+    use ck::correct::{MarkRequest, Origin};
+    use ck::store::corrections::CorrectionRequest;
+
+    let mut store = server.store();
+    let head = store.get_record(id).unwrap().unwrap();
+    let job = store
+        .enqueue_correction(
+            &CorrectionRequest {
+                record: id.to_string(),
+                base_version: head.version,
+                base_fingerprint: None,
+                marks: MarkRequest::Lines {
+                    title: false,
+                    lines: vec![1],
+                },
+                note: "seeded failure".to_string(),
+                origin: Origin::Owner,
+            },
+            ck::model::now(),
+        )
+        .unwrap();
+    let step = store
+        .claim_step(
+            "seed-worker",
+            &[ProviderOffer {
+                name: "fake".to_string(),
+                max_input_chars: 150_000,
+            }],
+            &JobSettings::default(),
+            ck::model::now(),
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .fail_step(
+            job.id,
+            &step.lease,
+            "seeded failure",
+            &JobSettings::default(),
+            ck::model::now(),
+        )
+        .unwrap();
+
+    job.id
+}
+
+#[test]
+fn retry_of_another_records_job_is_404() {
+    // No providers: nothing claims the seeded jobs behind the test's back.
+    let server = TestServer::start();
+    ensure_owner_password(&server);
+    let mine = seed_record(&mut server.store(), "Mine", "one\ntwo", "global").id;
+    let other = seed_record(&mut server.store(), "Other", "three\nfour", "global").id;
+    let other_job = failed_job_on(&server, &other);
+    let web = login(&server);
+    let page = web.get(&format!("/records/{mine}"));
+    let csrf = input_value(&page.body, "csrf");
+
+    let response = web.post(
+        &format!("/records/{mine}/jobs/{other_job}/retry"),
+        &[("csrf", &csrf)],
+    );
+
+    assert_eq!(response.status, 404, "{}", response.body);
+    let job = server.store().correction_job(other_job).unwrap().unwrap();
+    assert_eq!(job.state, ck::api::JobState::Failed);
+
+    let own = web.post(
+        &format!("/records/{other}/jobs/{other_job}/retry"),
+        &[("csrf", &csrf)],
+    );
+    assert_eq!(own.status, 303, "{}", own.body);
+    let job = server.store().correction_job(other_job).unwrap().unwrap();
+    assert_eq!(job.state, ck::api::JobState::Pending);
+}
