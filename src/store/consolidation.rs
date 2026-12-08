@@ -372,7 +372,7 @@ impl Store {
                 let latest = (now + SignedDuration::from_secs(every.secs as i64)).to_string();
                 transaction.execute(
                     "UPDATE schedules SET next_at = ?2
-                     WHERE name = ?1 AND next_at IS NOT NULL AND next_at > ?2",
+                     WHERE name = ?1 AND (next_at IS NULL OR next_at > ?2)",
                     params![name, latest],
                 )?;
             } else {

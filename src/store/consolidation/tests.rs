@@ -2637,3 +2637,37 @@ fn missed_slot_is_due_once_after_prepare() {
         .unwrap();
     assert!(store.due_schedules(now).unwrap().is_empty());
 }
+
+#[test]
+fn schedule_turned_on_after_a_start_gets_a_slot() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = at("2026-12-08T10:00:00Z");
+    let unconfigured = crate::config::ScheduleSettings {
+        consolidation: None,
+        ..Default::default()
+    };
+    store.prepare_schedules(&unconfigured, now).unwrap();
+    let next_at = |store: &Store, name: &str| -> Option<String> {
+        store
+            .conn
+            .query_row(
+                "SELECT next_at FROM schedules WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(next_at(&store, "consolidation"), None);
+    assert_eq!(next_at(&store, "export"), None);
+
+    let later = now + Duration::from_secs(60);
+    let configured = crate::config::ScheduleSettings {
+        export_dir: Some(std::path::PathBuf::from("/srv/export")),
+        ..Default::default()
+    };
+    store.prepare_schedules(&configured, later).unwrap();
+
+    let slot = (later + Duration::from_secs(24 * 3_600)).to_string();
+    assert_eq!(next_at(&store, "consolidation"), Some(slot.clone()));
+    assert_eq!(next_at(&store, "export"), Some(slot));
+}
