@@ -218,8 +218,11 @@ impl LocalPaths {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CollectConfig {
     pub include: Vec<PathBuf>,
+    pub include_repos: Vec<String>,
+    pub include_owners: Vec<String>,
     pub exclude_paths: Vec<PathBuf>,
     pub exclude_repos: Vec<String>,
+    pub exclude_owners: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -261,11 +264,35 @@ pub fn load_collect_config(path: &Path, home: &Path) -> Result<CollectConfig, St
 
     let mut config = CollectConfig::default();
     for entry in section.include {
-        config.include.push(expand_entry(&entry, home, path)?);
+        if is_path_entry(&entry) {
+            config.include.push(expand_entry(&entry, home, path)?);
+        } else if entry.contains('*') {
+            config
+                .include_owners
+                .push(owner_pattern(&entry, "include", path)?);
+        } else {
+            let identity = crate::repo::canonical_identity(&entry).ok_or_else(|| {
+                format!(
+                    "collect include entry {entry:?} in {} is not an absolute path, repo identity or owner pattern",
+                    path.display()
+                )
+            })?;
+            if !has_dotted_host(&identity) {
+                return Err(format!(
+                    "collect include entry {entry:?} in {} is not an absolute path, repo identity or owner pattern",
+                    path.display()
+                ));
+            }
+            config.include_repos.push(identity);
+        }
     }
     for entry in section.exclude {
-        if entry == "~" || entry.starts_with("~/") || entry.starts_with('/') {
+        if is_path_entry(&entry) {
             config.exclude_paths.push(expand_entry(&entry, home, path)?);
+        } else if entry.contains('*') {
+            config
+                .exclude_owners
+                .push(owner_pattern(&entry, "exclude", path)?);
         } else {
             let identity = crate::repo::canonical_identity(&entry).ok_or_else(|| {
                 format!(
@@ -278,6 +305,25 @@ pub fn load_collect_config(path: &Path, home: &Path) -> Result<CollectConfig, St
     }
 
     Ok(config)
+}
+
+fn is_path_entry(entry: &str) -> bool {
+    entry == "~" || entry.starts_with("~/") || entry.starts_with('/')
+}
+
+fn owner_pattern(entry: &str, key: &str, config: &Path) -> Result<String, String> {
+    crate::repo::owner_prefix(entry).ok_or_else(|| {
+        format!(
+            "collect {key} entry {entry:?} in {} is not an owner pattern like host/owner/*",
+            config.display()
+        )
+    })
+}
+
+fn has_dotted_host(identity: &str) -> bool {
+    identity
+        .split_once('/')
+        .is_some_and(|(host, _)| host.contains('.'))
 }
 
 fn expand_entry(entry: &str, home: &Path, config: &Path) -> Result<PathBuf, String> {
@@ -834,6 +880,37 @@ mod local_tests {
     }
 
     #[test]
+    fn collect_config_parses_owner_patterns_and_include_identities() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let path = temp.path().join("config.toml");
+        write(
+            &path,
+            "[collect]\n\
+             include = [\"~/code\", \"github.com/Acme/Widgets.git\", \"github.com/JBandAssociates/*\", \"gitlab.com/Group//Sub/*\"]\n\
+             exclude = [\"~/scratch\", \"github.com/Acme/Secret\", \"git.example.com/Team/*\", \"git.example.com/Team.git/*\", \"localhost/acme/x\"]\n",
+        );
+
+        let config = load_collect_config(&path, &home).unwrap();
+
+        assert_eq!(config.include, vec![home.join("code")]);
+        assert_eq!(config.include_repos, vec!["github.com/acme/widgets"]);
+        assert_eq!(
+            config.include_owners,
+            vec!["github.com/jbandassociates", "gitlab.com/group/sub"]
+        );
+        assert_eq!(config.exclude_paths, vec![home.join("scratch")]);
+        assert_eq!(
+            config.exclude_repos,
+            vec!["github.com/acme/secret", "localhost/acme/x"]
+        );
+        assert_eq!(
+            config.exclude_owners,
+            vec!["git.example.com/Team", "git.example.com/Team.git"]
+        );
+    }
+
+    #[test]
     fn collect_config_rejects_bad_entries() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
@@ -842,10 +919,24 @@ mod local_tests {
             ("include = [\"relative/path\"]\n", "relative/path"),
             ("include = [\"~/code/../secret\"]\n", "~/code/../secret"),
             ("include = [\"/srv/./x\"]\n", "/srv/./x"),
+            ("include = [\"github.com/*\"]\n", "github.com/*"),
+            ("include = [\"github.com/a*/x\"]\n", "github.com/a*/x"),
+            ("include = [\"github.com/acme/**\"]\n", "github.com/acme/**"),
+            ("include = [\"*/acme/*\"]\n", "*/acme/*"),
             (
-                "include = [\"github.com/acme/widgets\"]\n",
-                "github.com/acme/widgets",
+                "include = [\"https://github.com/acme/*\"]\n",
+                "https://github.com/acme/*",
             ),
+            ("include = [\"localhost/acme/*\"]\n", "localhost/acme/*"),
+            ("exclude = [\"github.com/*\"]\n", "github.com/*"),
+            ("exclude = [\"github.com/a*/x\"]\n", "github.com/a*/x"),
+            ("exclude = [\"github.com/acme/**\"]\n", "github.com/acme/**"),
+            ("exclude = [\"*/acme/*\"]\n", "*/acme/*"),
+            (
+                "exclude = [\"https://github.com/acme/*\"]\n",
+                "https://github.com/acme/*",
+            ),
+            ("exclude = [\"localhost/acme/*\"]\n", "localhost/acme/*"),
             ("exclude = [\"https://x/y\"]\n", "https://x/y"),
             ("exlude = []\n", "exlude"),
         ];
