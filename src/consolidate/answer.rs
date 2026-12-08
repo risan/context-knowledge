@@ -199,8 +199,10 @@ fn durable_entry(value: &Value, lookup: &Lookup<'_>, reason: String) -> Result<P
     let mut seen = std::collections::HashSet::new();
     let mut scope = None;
     for handle in &handles {
-        lookup.base(handle).ok_or("unknown record")?;
-        if !seen.insert(handle.clone()) {
+        let base = lookup.base(handle).ok_or("unknown record")?;
+        // One record can have a handle in two items (reviewed in one, a
+        // candidate in another); its derived_from link must be written once.
+        if !seen.insert(base.id.clone()) {
             return Err("durable repeats a record".to_string());
         }
         let record = lookup.record(handle).ok_or("a record is missing")?;
@@ -488,7 +490,22 @@ pub fn parse_answer(
         answers.push((*index, base, reason));
     }
 
-    Ok(answers)
+    // Each query keeps one decision: repeats of the same decision collapse, and
+    // a query given two different decisions is answered by none (a gap).
+    let mut decided: Vec<(usize, Option<Base>, String)> = Vec::new();
+    for (index, base, reason) in answers {
+        let Some(earlier) = decided.iter_mut().find(|entry| entry.0 == index) else {
+            decided.push((index, base, reason));
+            continue;
+        };
+        let same = earlier.1.as_ref().map(|base| &base.id) == base.as_ref().map(|base| &base.id);
+        if !same {
+            earlier.1 = None;
+            earlier.2 = "the answer gave this query more than one decision".to_string();
+        }
+    }
+
+    Ok(decided)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -870,6 +887,54 @@ mod tests {
     }
 
     #[test]
+    fn a_query_given_two_decisions_is_a_gap() {
+        let one = record("aaaaaaaaaa", "One", "global", Status::Unverified);
+        let two = record("bbbbbbbbbb", "Two", "global", Status::Unverified);
+        let mut handles = BTreeMap::new();
+        for (handle, record) in [("r1", &one), ("r2", &two)] {
+            handles.insert(
+                handle.to_string(),
+                Base {
+                    id: record.id.clone(),
+                    key: super::super::claim_key(&record.state),
+                    cut: false,
+                },
+            );
+        }
+        let batch = Batch {
+            kind: BatchKind::Answer,
+            handles,
+            items: vec![BatchItem {
+                input: ItemInput::Query(0),
+                handles: vec!["q1".to_string(), "r1".to_string(), "r2".to_string()],
+            }],
+            prompt: String::new(),
+            start_record: 0,
+        };
+        let decision = |record: Value| json!({"query": "q1", "record": record, "reason": "r"});
+        let cases = [
+            (vec![json!("r1"), json!("r2")], None),
+            (vec![json!("r1"), Value::Null], None),
+            (vec![Value::Null, json!("r1")], None),
+            (vec![json!("r1"), json!("r1")], Some(one.id.clone())),
+            (vec![Value::Null, Value::Null], None),
+        ];
+        for (records, expected) in cases {
+            let entries: Vec<Value> = records.iter().cloned().map(decision).collect();
+            let text = json!({"answers": entries}).to_string();
+
+            let answers = parse_answer(&text, &batch).unwrap();
+
+            assert_eq!(answers.len(), 1, "{records:?}");
+            assert_eq!(
+                answers[0].1.as_ref().map(|base| base.id.clone()),
+                expected,
+                "{records:?}"
+            );
+        }
+    }
+
+    #[test]
     fn verify_quotes_must_appear_in_the_evidence() {
         let evidence = Evidence {
             repo: "github.com/acme/api".to_string(),
@@ -956,6 +1021,54 @@ mod tests {
             panic!("not durable");
         };
         assert_eq!(content.title, "Two");
+    }
+
+    #[test]
+    fn durable_citing_one_record_under_two_handles_is_invalid() {
+        let a = record("aaaaaaaaaa", "A", "global", Status::Unverified);
+        let b = record("bbbbbbbbbb", "B", "global", Status::Unverified);
+        let mut handles = BTreeMap::new();
+        for (handle, record) in [("r1", &a), ("r2", &b), ("r3", &a)] {
+            handles.insert(
+                handle.to_string(),
+                Base {
+                    id: record.id.clone(),
+                    key: super::super::claim_key(&record.state),
+                    cut: false,
+                },
+            );
+        }
+        let batch = Batch {
+            kind: BatchKind::Review,
+            handles,
+            items: vec![
+                BatchItem {
+                    input: ItemInput::Record(a.id.clone()),
+                    handles: vec!["r1".to_string()],
+                },
+                BatchItem {
+                    input: ItemInput::Record(b.id.clone()),
+                    handles: vec!["r2".to_string(), "r3".to_string()],
+                },
+            ],
+            prompt: String::new(),
+            start_record: 0,
+        };
+        let answer = json!({"durable": [
+            {"from": ["r1", "r3"], "kind": "fact", "title": "Twice", "body": "B", "reason": "same record"},
+            {"from": ["r1", "r2"], "kind": "fact", "title": "Both", "body": "B", "reason": "valid"}
+        ]})
+        .to_string();
+
+        let (proposals, invalid) = parse_review(&answer, &batch, &reviews(&[a, b])).unwrap();
+
+        assert_eq!(invalid.len(), 1, "{invalid:?}");
+        assert_eq!(proposals.len(), 1, "{proposals:?}");
+        let Op::Durable { content, from } = &proposals[0].op else {
+            panic!("not durable");
+        };
+        assert_eq!(content.title, "Both");
+        assert_eq!(from.len(), 2);
     }
 
     #[test]
