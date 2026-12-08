@@ -37,7 +37,7 @@ struct VersionRow {
     restored_from: Option<i64>,
 }
 
-fn parse_time(text: &str, field: &str) -> Result<Timestamp, StoreError> {
+pub(super) fn parse_time(text: &str, field: &str) -> Result<Timestamp, StoreError> {
     text.parse()
         .map_err(|_| StoreError::Data(format!("invalid {field} timestamp {text:?}")))
 }
