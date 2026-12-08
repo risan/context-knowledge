@@ -734,6 +734,30 @@ mod tests {
     }
 
     #[test]
+    fn correction_jobs_have_no_passages_to_prepare() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed(&mut store, "Title", "one\ntwo\nthree\nfour");
+        enqueue_lines(&mut store, &record.id, vec![2, 3]);
+        let step = claim(&mut store);
+        // Extraction progress cannot read this, so only the job-type check keeps
+        // the helpers from parsing correction progress as extraction progress.
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = json_set(progress, '$.findings', 'not a list')
+                 WHERE id = ?1",
+                [step.job],
+            )
+            .unwrap();
+
+        assert_eq!(store.job_passages(step.job).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            store.submit_passages(step.job, &step.lease, "{}").unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn corrections_are_claimed_before_extraction_jobs() {
         let mut store = Store::open_in_memory().unwrap();
         let record = seed(&mut store, "Title", "one\ntwo\nthree\nfour");

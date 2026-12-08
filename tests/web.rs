@@ -547,7 +547,14 @@ fn list_page_beyond_any_offset_is_refused() {
     let mut web = Web::new(server.url());
     assert_eq!(web.login(OWNER_PASSWORD).status, 303);
 
-    for page in ["0", "x", "9223372036854775809", "18446744073709551615"] {
+    // The third fits `usize` but its offset passes `i64::MAX`; the last two overflow.
+    for page in [
+        "0",
+        "x",
+        "184467440737095518",
+        "9223372036854775809",
+        "18446744073709551615",
+    ] {
         let response = web.get(&format!("/records?page={page}"));
         assert_eq!(response.status, 400, "page {page}: {}", response.body);
     }
