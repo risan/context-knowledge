@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::api::{ClaimedStep, ProviderOffer};
 use crate::config::JobSettings;
 use crate::consolidate::{
-    BODY_CUT, Base, ConsolidationProgress, ItemInput, Op, Proposal, StoredReport,
+    BODY_CUT, Base, ConsolidationProgress, ItemInput, MAX_RECOMPUTES, Op, Proposal, StoredReport,
 };
 use crate::extract::prompt::{EXTRACT_MARKER, JUDGE_MARKER};
 use crate::model::{
@@ -3649,6 +3649,158 @@ fn record_changed_before_the_review_answer_is_reviewed_again() {
     assert_eq!(state, "done");
     let target = load_record(&store.conn, &target.id, None).unwrap().unwrap();
     assert_eq!(target.state.status, Status::Unverified);
+}
+
+fn duplicate_cadence_records(store: &mut Store) -> crate::store::StoredRecord {
+    extract_session(
+        store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+        &[
+            ("fact", "Deploy cadence", "Deploys happen weekly."),
+            ("fact", "Deploy cadence again", "Deploys happen every week."),
+        ],
+        at(T0),
+    );
+
+    record_by_title(store, "Deploy cadence again")
+}
+
+fn rewrite(store: &mut Store, id: &str, change: impl Fn(&mut RecordState)) {
+    let head = load_record(&store.conn, id, None).unwrap().unwrap();
+    let mut state = head.state.clone();
+    change(&mut state);
+    store
+        .write_version(
+            id,
+            head.version,
+            state,
+            &Change {
+                action: Action::Edit,
+                device: Some("laptop".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_record_edited_past_the_recompute_limit_is_a_conflict() {
+    let mut store = Store::open_in_memory().unwrap();
+    let target = duplicate_cadence_records(&mut store);
+    raw_record(
+        &store,
+        "eeeeeeeeee",
+        "Q3 freeze",
+        Status::Unverified,
+        Some(at("2026-10-01T00:00:00Z")),
+        at(T0),
+        &[],
+    );
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+
+    for edit in 1..=MAX_RECOMPUTES + 1 {
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .unwrap_or_else(|| panic!("edit {edit}: the changed item is reviewed again"));
+        assert_eq!(step.step, "review");
+        let (a, b) = pair_in_item(&step.prompt, "Deploy cadence", "Deploy cadence again")
+            .expect("the duplicates share an item");
+        rewrite(&mut store, &target.id, |state| {
+            state.content.body = format!("Deploys happen every week, edit {edit}.");
+        });
+        let answer = json!({"merges": [{"records": [a, b], "reason": "same cadence"}]});
+        store
+            .submit_step(step.job, &step.lease, &answer.to_string(), &settings, now)
+            .unwrap();
+    }
+    drive(&mut store, now, &|_| "{}".to_string());
+
+    assert_eq!(run_state(&store, run).0, "done");
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(
+        report
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.contains(&target.id)),
+        "{:?}",
+        report.conflicts
+    );
+    assert_eq!(status_of(&store, &target.id), Status::Unverified);
+    assert_eq!(
+        status_of(&store, "eeeeeeeeee"),
+        Status::Outdated,
+        "the rest of the run was not applied"
+    );
+}
+
+#[test]
+fn a_source_added_during_the_run_does_not_recompute() {
+    let mut store = Store::open_in_memory().unwrap();
+    let target = duplicate_cadence_records(&mut store);
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    let (a, b) = pair_in_item(&step.prompt, "Deploy cadence", "Deploy cadence again")
+        .expect("the duplicates share an item");
+
+    rewrite(&mut store, &target.id, |state| {
+        state.sources.push(session_source(
+            "deploys go out weekly, confirmed",
+            "2026-09-05T00:00:00Z",
+        ));
+    });
+    let answer = json!({"merges": [{"records": [a, b], "reason": "same cadence"}]});
+    store
+        .submit_step(step.job, &step.lease, &answer.to_string(), &settings, now)
+        .unwrap();
+
+    assert!(
+        store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .is_none(),
+        "a source-only change was reviewed again"
+    );
+    assert_eq!(run_state(&store, run).0, "done");
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    let survivors: Vec<_> = ["Deploy cadence", "Deploy cadence again"]
+        .iter()
+        .map(|title| record_by_title(&store, title))
+        .filter(|record| record.state.status != Status::Archived)
+        .collect();
+    assert_eq!(survivors.len(), 1, "the merge was not applied");
+    let quotes: Vec<String> = survivors[0]
+        .state
+        .sources
+        .iter()
+        .filter_map(|source| match source {
+            Source::Session { quotes, .. } => Some(quotes.iter().map(|quote| quote.text.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        quotes
+            .iter()
+            .any(|quote| quote == "deploys go out weekly, confirmed"),
+        "{quotes:?}"
+    );
 }
 
 #[test]
