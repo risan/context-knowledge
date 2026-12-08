@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod diff;
 pub mod records;
 pub mod view;
 
@@ -169,6 +170,9 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/", get(records::home))
         .route("/logout", post(auth::logout))
         .route("/records", get(records::list))
+        .route("/records/{id}", get(records::record))
+        .route("/records/{id}/diff", get(records::diff))
+        .route("/records/{id}/edit", get(records::edit_form))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,

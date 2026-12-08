@@ -1,15 +1,18 @@
-use axum::extract::{Extension, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 
-use crate::api::SearchQuery;
+use crate::api::{RecordView, RelatedItem, SearchQuery};
+use crate::ids;
 use crate::model::Status;
 use crate::repo;
 use crate::server::{AppState, Device, routes, run_store};
-use crate::store::web::BrowseFilter;
+use crate::store::StoredRecord;
+use crate::store::corrections::CorrectionJob;
+use crate::store::web::{BrowseFilter, VersionSummary};
 use crate::web::auth::WebSession;
-use crate::web::{WEB_DEVICE, WebError, html_response, view};
+use crate::web::{Notice, WEB_DEVICE, WebError, html_response, view};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -153,6 +156,174 @@ pub async fn list(
             Some(&session),
             None,
             view::list_page(&session, &list),
+        ),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RecordQuery {
+    version: Option<i64>,
+    notice: Option<String>,
+}
+
+struct RecordData {
+    view: RecordView,
+    head: StoredRecord,
+    old: Option<StoredRecord>,
+    related: Vec<RelatedItem>,
+    versions: Vec<VersionSummary>,
+    jobs: Vec<CorrectionJob>,
+}
+
+fn not_found(id: &str) -> WebError {
+    WebError::new(StatusCode::NOT_FOUND, format!("no record {id}"))
+}
+
+pub async fn record(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    Path(id): Path<String>,
+    Query(query): Query<RecordQuery>,
+) -> Result<Response, WebError> {
+    if !ids::is_valid_id(&id) {
+        return Err(not_found(&id));
+    }
+    let version = query.version;
+    let wanted = id.clone();
+    let data = run_store(&state, move |store| {
+        // One snapshot, so the page never pairs lines with another version's
+        // fingerprint while an import writes from another process.
+        let _snapshot = store.read_snapshot()?;
+        let Some(view) = store.record_view(&wanted, version)? else {
+            return Ok(None);
+        };
+        let Some(head) = store.get_record(&wanted)? else {
+            return Ok(None);
+        };
+        let old = match version {
+            Some(version) => store.get_version(&wanted, version)?,
+            None => None,
+        };
+        let related = store.related(&wanted)?.unwrap_or_default();
+        let versions = store.version_list(&wanted)?.unwrap_or_default();
+        let jobs = store.correction_jobs(&wanted, 20)?;
+
+        Ok(Some(RecordData {
+            view,
+            head,
+            old,
+            related,
+            versions,
+            jobs,
+        }))
+    })
+    .await
+    .map_err(WebError::from)?;
+    let Some(data) = data else {
+        let message = match version {
+            Some(version) => format!("record {id} has no version {version}"),
+            None => format!("no record {id}"),
+        };
+
+        return Err(WebError::new(StatusCode::NOT_FOUND, message));
+    };
+    let notice = query.notice.as_deref().and_then(Notice::parse);
+    let page = view::RecordPage {
+        view: &data.view,
+        head: &data.head,
+        old: data.old.as_ref(),
+        related: &data.related,
+        versions: &data.versions,
+        jobs: &data.jobs,
+    };
+
+    Ok(html_response(
+        StatusCode::OK,
+        view::layout(
+            &data.view.title,
+            Some(&session),
+            notice,
+            view::record_body(&session, &page),
+        ),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiffQuery {
+    from: i64,
+    to: i64,
+}
+
+pub async fn diff(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    Path(id): Path<String>,
+    Query(query): Query<DiffQuery>,
+) -> Result<Response, WebError> {
+    if !ids::is_valid_id(&id) {
+        return Err(not_found(&id));
+    }
+    let wanted = id.clone();
+    let from = query.from;
+    let to = query.to;
+    let (old, new) = run_store(&state, move |store| {
+        let _snapshot = store.read_snapshot()?;
+
+        Ok((
+            store.get_version(&wanted, from)?,
+            store.get_version(&wanted, to)?,
+        ))
+    })
+    .await
+    .map_err(WebError::from)?;
+    let (Some(old), Some(new)) = (old, new) else {
+        return Err(WebError::new(
+            StatusCode::NOT_FOUND,
+            format!("record {id} has no version {from} or {to}"),
+        ));
+    };
+
+    Ok(html_response(
+        StatusCode::OK,
+        view::layout(
+            "Difference",
+            Some(&session),
+            None,
+            view::diff_body(&id, &old, &new),
+        ),
+    ))
+}
+
+pub async fn edit_form(
+    State(state): State<AppState>,
+    Extension(session): Extension<WebSession>,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    if !ids::is_valid_id(&id) {
+        return Err(not_found(&id));
+    }
+    let wanted = id.clone();
+    let head = run_store(&state, move |store| {
+        let _snapshot = store.read_snapshot()?;
+
+        store.get_record(&wanted)
+    })
+    .await
+    .map_err(WebError::from)?;
+    let Some(head) = head else {
+        return Err(not_found(&id));
+    };
+    let values = view::EditValues::of(&head);
+    let title = format!("Edit {}", head.state.content.title);
+
+    Ok(html_response(
+        StatusCode::OK,
+        view::layout(
+            &title,
+            Some(&session),
+            None,
+            view::edit_body(&session, &head, &values, None),
         ),
     ))
 }

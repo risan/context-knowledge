@@ -3,7 +3,9 @@ mod common;
 use ck::api::ProviderOffer;
 use ck::config::JobSettings;
 use ck::correct::{MarkRequest, Origin};
-use ck::model::{self, Action, Change, RecordContent, RecordState, Status};
+use ck::model::{
+    self, Action, Author, Change, Link, Quote, RecordContent, RecordState, Source, Status,
+};
 use ck::store::corrections::CorrectionRequest;
 use common::web::{Web, db_snapshot};
 use common::{OWNER_PASSWORD, TestServer};
@@ -129,7 +131,7 @@ struct Protected {
     fields: Vec<(&'static str, String)>,
 }
 
-fn protected_routes(_id: &str, _job: i64) -> Vec<Protected> {
+fn protected_routes(id: &str, _job: i64) -> Vec<Protected> {
     vec![
         Protected {
             method: "GET",
@@ -144,6 +146,26 @@ fn protected_routes(_id: &str, _job: i64) -> Vec<Protected> {
         Protected {
             method: "POST",
             path: "/logout".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: format!("/records/{id}"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: format!("/records/{id}?version=1"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: format!("/records/{id}/diff?from=1&to=2"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: format!("/records/{id}/edit"),
             fields: Vec::new(),
         },
     ]
@@ -541,4 +563,411 @@ fn search_ranks_like_ck_search() {
         }
     }
     assert_eq!(&web_ids[..api_ids.len()], &api_ids[..]);
+}
+
+fn content(kind: &str, title: &str, body: &str, scope: &str) -> RecordContent {
+    RecordContent {
+        kind: kind.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        aliases: Vec::new(),
+        scope: scope.to_string(),
+        valid_from: None,
+        valid_until: None,
+    }
+}
+
+fn add_change() -> Change {
+    Change {
+        action: Action::Add,
+        device: Some("seed".to_string()),
+        restored_from: None,
+    }
+}
+
+fn edit_change(action: Action) -> Change {
+    Change {
+        action,
+        device: Some("seed".to_string()),
+        restored_from: None,
+    }
+}
+
+fn create(server: &TestServer, kind: &str, title: &str, body: &str, scope: &str) -> String {
+    let record = server
+        .store()
+        .create_record(
+            RecordState::new_from_client(content(kind, title, body, scope), "seed", model::now()),
+            &add_change(),
+        )
+        .unwrap();
+
+    record.id
+}
+
+fn create_state(server: &TestServer, state: RecordState) -> String {
+    server
+        .store()
+        .create_record(state, &add_change())
+        .unwrap()
+        .id
+}
+
+fn edit_body(server: &TestServer, id: &str, body: &str, title: Option<&str>) -> i64 {
+    let mut store = server.store();
+    let head = store.get_record(id).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.content.body = body.to_string();
+    if let Some(title) = title {
+        state.content.title = title.to_string();
+    }
+
+    store
+        .write_version(id, head.version, state, &edit_change(Action::Edit))
+        .unwrap()
+        .record
+        .version
+}
+
+#[test]
+fn record_page_shows_sources_links_both_ways_and_history() {
+    let server = TestServer::start();
+    let mut store = server.store();
+    let now = model::now();
+    let c = store
+        .create_record(
+            RecordState::new_from_client(
+                content("fact", "C title", "c body", "global"),
+                "seed",
+                now,
+            ),
+            &add_change(),
+        )
+        .unwrap();
+    let mut a_state =
+        RecordState::new_from_client(content("fact", "A title", "a body", "global"), "seed", now);
+    a_state.sources = vec![Source::Session {
+        harness: "claude".to_string(),
+        session: "s1".to_string(),
+        quotes: vec![
+            Quote {
+                author: Author::User,
+                at: None,
+                text: "user quote".to_string(),
+            },
+            Quote {
+                author: Author::Assistant,
+                at: None,
+                text: "assistant quote".to_string(),
+            },
+        ],
+        added_at: now,
+    }];
+    let a = store.create_record(a_state, &add_change()).unwrap();
+    let head = store.get_record(&a.id).unwrap().unwrap();
+    store
+        .write_version(
+            &a.id,
+            head.version,
+            head.state
+                .owner_confirm(Some("owner note".to_string()), model::now()),
+            &edit_change(Action::Confirm),
+        )
+        .unwrap();
+    let head = store.get_record(&a.id).unwrap().unwrap();
+    let mut linked = head.state.clone();
+    linked.links.push(Link {
+        link_type: "consumes".to_string(),
+        target: c.id.clone(),
+    });
+    store
+        .write_version(&a.id, head.version, linked, &edit_change(Action::Edit))
+        .unwrap();
+    let b = store
+        .create_record(
+            RecordState::new_from_client(
+                content("fact", "B title", "b body", "global"),
+                "seed",
+                now,
+            ),
+            &add_change(),
+        )
+        .unwrap();
+    let head_b = store.get_record(&b.id).unwrap().unwrap();
+    let mut back_link = head_b.state.clone();
+    back_link.links.push(Link {
+        link_type: "depends_on".to_string(),
+        target: a.id.clone(),
+    });
+    store
+        .write_version(&b.id, head_b.version, back_link, &edit_change(Action::Edit))
+        .unwrap();
+
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let response = web.get(&format!("/records/{}", a.id));
+
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains("user quote"), "{}", response.body);
+    assert!(
+        response.body.contains("assistant quote"),
+        "{}",
+        response.body
+    );
+    assert!(response.body.contains("owner note"), "{}", response.body);
+    assert!(response.body.contains("claude/s1"), "{}", response.body);
+    let links_out = response.body.find("links-out").unwrap();
+    let links_in = response.body.find("links-in").unwrap();
+    let c_position = response.body.find(&c.id).unwrap();
+    let b_position = response.body.find(&b.id).unwrap();
+    assert!(links_out < c_position && c_position < links_in);
+    assert!(links_in < b_position);
+    assert_eq!(response.body.matches("?version=").count(), 3);
+}
+
+#[test]
+fn diff_shows_the_changed_lines_between_two_versions() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Old title", "one\ntwo\nthree", "global");
+    edit_body(&server, &id, "one\n2\nthree", Some("New title"));
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let response = web.get(&format!("/records/{id}/diff?from=1&to=2"));
+
+    assert_eq!(response.status, 200);
+    assert!(
+        response.body.contains("<del>two</del>"),
+        "{}",
+        response.body
+    );
+    assert!(response.body.contains("<ins>2</ins>"), "{}", response.body);
+    assert!(response.body.contains("one"), "{}", response.body);
+    assert!(response.body.contains("Old title"), "{}", response.body);
+    assert!(response.body.contains("New title"), "{}", response.body);
+
+    let reverse = web.get(&format!("/records/{id}/diff?from=2&to=1"));
+    assert_eq!(reverse.status, 200);
+    assert!(reverse.body.contains("<del>2</del>"), "{}", reverse.body);
+    assert!(reverse.body.contains("<ins>two</ins>"), "{}", reverse.body);
+}
+
+#[test]
+fn old_version_page_offers_restore_and_no_correction_form() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let response = web.get(&format!("/records/{id}?version=1"));
+
+    assert_eq!(response.status, 200);
+    assert!(
+        response
+            .body
+            .contains(&format!("action=\"/records/{id}/restore\"")),
+        "{}",
+        response.body
+    );
+    assert!(
+        !response.body.contains("name=\"line\""),
+        "{}",
+        response.body
+    );
+}
+
+#[test]
+fn conflict_record_shows_both_sides() {
+    let server = TestServer::start();
+    let first = create(&server, "fact", "First claim", "one", "global");
+    let second = create(&server, "fact", "Second claim", "two", "global");
+    let mut store = server.store();
+    let head = store.get_record(&second).unwrap().unwrap();
+    let mut second_state = head.state.clone();
+    second_state.status = Status::Conflict;
+    store
+        .write_version(
+            &second,
+            head.version,
+            second_state,
+            &edit_change(Action::Edit),
+        )
+        .unwrap();
+    let head = store.get_record(&first).unwrap().unwrap();
+    let mut first_state = head.state.clone();
+    first_state.status = Status::Conflict;
+    first_state.links.push(Link {
+        link_type: ck::model::CONFLICTS_WITH.to_string(),
+        target: second.clone(),
+    });
+    store
+        .write_version(
+            &first,
+            head.version,
+            first_state,
+            &edit_change(Action::Edit),
+        )
+        .unwrap();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let response = web.get(&format!("/records/{first}"));
+
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains(&second), "{}", response.body);
+    assert!(response.body.contains("Second claim"), "{}", response.body);
+    assert!(response.body.contains("two"), "{}", response.body);
+    assert!(
+        response.body.contains("id=\"conflict\""),
+        "{}",
+        response.body
+    );
+}
+
+#[test]
+fn window_and_unverified_status_are_visible() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Windowed", "body", "global");
+    let mut store = server.store();
+    let head = store.get_record(&id).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.content.valid_from = Some("2026-12-01T00:00:00Z".parse().unwrap());
+    state.content.valid_until = Some("2026-12-20T00:00:00Z".parse().unwrap());
+    store
+        .write_version(&id, head.version, state, &edit_change(Action::Edit))
+        .unwrap();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let response = web.get(&format!("/records/{id}"));
+
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains("2026-12-01"), "{}", response.body);
+    assert!(response.body.contains("2026-12-20"), "{}", response.body);
+    assert!(
+        response.body.contains("status-unverified"),
+        "{}",
+        response.body
+    );
+}
+
+#[test]
+fn user_text_is_escaped_everywhere() {
+    let server = TestServer::start();
+    let hostile = "<script>alert(1)</script>";
+    let mut store = server.store();
+    let target = store
+        .create_record(
+            RecordState::new_from_client(
+                content("fact", hostile, hostile, "global"),
+                "seed",
+                model::now(),
+            ),
+            &add_change(),
+        )
+        .unwrap();
+    let now = model::now();
+    let mut state =
+        RecordState::new_from_client(content(hostile, hostile, hostile, "global"), "seed", now);
+    state.content.aliases = vec![hostile.to_string()];
+    state.sources = vec![
+        Source::Session {
+            harness: "claude".to_string(),
+            session: "s1".to_string(),
+            quotes: vec![Quote {
+                author: Author::User,
+                at: None,
+                text: hostile.to_string(),
+            }],
+            added_at: now,
+        },
+        Source::Owner {
+            note: Some(hostile.to_string()),
+            added_at: now,
+        },
+    ];
+    state.links.push(Link {
+        link_type: "consumes".to_string(),
+        target: target.id.clone(),
+    });
+    let id = create_state(&server, state);
+    edit_body(&server, &id, hostile, Some(&format!("{hostile} x")));
+
+    let mut store = server.store();
+    let head = store.get_record(&id).unwrap().unwrap();
+    let job = store
+        .enqueue_correction(
+            &CorrectionRequest {
+                record: id.clone(),
+                base_version: head.version,
+                base_fingerprint: None,
+                marks: MarkRequest::Lines {
+                    title: false,
+                    lines: vec![1],
+                },
+                note: hostile.to_string(),
+                origin: Origin::Owner,
+            },
+            model::now(),
+        )
+        .unwrap();
+    let step = store
+        .claim_step(
+            "seed-worker",
+            &[ProviderOffer {
+                name: "fake".to_string(),
+                max_input_chars: 150_000,
+            }],
+            &JobSettings::default(),
+            model::now(),
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .fail_step(
+            job.id,
+            &step.lease,
+            hostile,
+            &JobSettings::default(),
+            model::now(),
+        )
+        .unwrap();
+
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let pages = [
+        web.get(&format!("/records/{id}")),
+        web.get("/records"),
+        web.get(&format!("/records/{id}/diff?from=1&to=2")),
+        web.get(&format!("/records/{id}/edit")),
+    ];
+    for page in &pages {
+        assert_eq!(page.status, 200, "{}", page.body);
+        assert!(page.body.contains("&lt;script&gt;"), "{}", page.body);
+        assert!(
+            !page.body.to_lowercase().contains("<script"),
+            "{}",
+            page.body
+        );
+    }
+}
+
+#[test]
+fn unknown_record_or_version_is_404() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    for path in [
+        "/records/notanid".to_string(),
+        "/records/0123456789".to_string(),
+        format!("/records/{id}?version=9"),
+        format!("/records/{id}/diff?from=1&to=9"),
+    ] {
+        let response = web.get(&path);
+        assert_eq!(response.status, 404, "{path}: {}", response.body);
+    }
 }

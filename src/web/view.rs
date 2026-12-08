@@ -1,10 +1,14 @@
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
-use crate::api::{MatchKind, SearchHit};
-use crate::model::Status;
-use crate::store::web::{BrowseRow, Facets};
+use crate::api::{Direction, MatchKind, RecordView, RelatedItem, SearchHit};
+use crate::correct::{Marks, Origin, state_fingerprint};
+use crate::model::{Source, Status};
+use crate::store::StoredRecord;
+use crate::store::corrections::CorrectionJob;
+use crate::store::web::{BrowseRow, Facets, VersionSummary};
 use crate::web::Notice;
 use crate::web::auth::WebSession;
+use crate::web::diff::{DiffRow, body_rows, field_changes, link_text, list_changes};
 
 pub const STYLE: &str = r#"
 :root { color-scheme: light; }
@@ -264,6 +268,454 @@ pub fn list_page(_session: &WebSession, state: &ListState<'_>) -> Markup {
                     a href=(list_url(state, state.page + 1)) { "Next" }
                 }
             }
+        }
+    }
+}
+
+fn source_body(source: &Source) -> Markup {
+    match source {
+        Source::Client { device, added_at } => {
+            html! { "client " (device) ", added " (added_at) }
+        }
+        Source::Owner { note, added_at } => {
+            html! {
+                "owner, added " (added_at)
+                @if let Some(note) = note {
+                    ": " (note)
+                }
+            }
+        }
+        Source::Session {
+            harness,
+            session,
+            quotes,
+            added_at,
+        } => {
+            html! {
+                "session " (harness) "/" (session) ", added " (added_at)
+                ul {
+                    @for quote in quotes {
+                        li {
+                            "[" (quote.author.as_str()) " "
+                            (quote.at.map(|at| at.to_string()).unwrap_or_else(|| "unknown time".to_string()))
+                            "] " (quote.text)
+                        }
+                    }
+                }
+            }
+        }
+        Source::RepoCheck {
+            repo,
+            commit,
+            paths,
+            result,
+            added_at,
+        } => {
+            html! {
+                "repo check " (repo) " at " (commit) ": " (result)
+                " (paths: " (paths.join(", ")) "), added " (added_at)
+            }
+        }
+    }
+}
+
+fn lines_table(body: &str) -> Markup {
+    let lines = crate::correct::body_lines(body);
+    html! {
+        @if lines.is_empty() {
+            p { "(empty body)" }
+        } @else {
+            table class="lines" {
+                tbody {
+                    @for (index, line) in lines.iter().enumerate() {
+                        tr {
+                            td class="num" { (index + 1) }
+                            td class="pre" { (line) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn origin_text(origin: &Origin) -> String {
+    match origin {
+        Origin::Owner => "owner".to_string(),
+        Origin::Agent { device } => format!("agent {device}"),
+    }
+}
+
+fn marks_text(marks: &Marks) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if marks.title {
+        parts.push("title".to_string());
+    }
+    for (from, to) in &marks.runs {
+        if from == to {
+            parts.push(format!("line {from}"));
+        } else {
+            parts.push(format!("lines {from}-{to}"));
+        }
+    }
+    if parts.is_empty() {
+        return "nothing".to_string();
+    }
+
+    parts.join(", ")
+}
+
+fn related_rows(items: &[RelatedItem], direction: Direction) -> Markup {
+    html! {
+        @for item in items.iter().filter(|item| item.direction == direction) {
+            li {
+                "(" (item.link_type) ") "
+                a href=(format!("/records/{}", item.id)) { (item.id) }
+                " " (item.title) " " (status_span(item.status))
+            }
+        }
+    }
+}
+
+fn version_rows(id: &str, versions: &[VersionSummary]) -> Markup {
+    html! {
+        @for version in versions {
+            tr {
+                td { a href=(format!("/records/{id}?version={}", version.version)) { "v" (version.version) } }
+                td { (version.created_at) }
+                td { (version.action.as_str()) }
+                td { (version.device.clone().unwrap_or_else(|| "server".to_string())) }
+                td { (version.status.as_str()) }
+                td { (version.title) }
+            }
+        }
+    }
+}
+
+fn job_outcome(id: &str, job: &CorrectionJob) -> Markup {
+    html! {
+        @if let Some(stats) = &job.stats {
+            @if stats["outcome"] == "applied" {
+                p {
+                    "Applied as version " (stats["version"].as_i64().unwrap_or(0))
+                    " — " a href=(format!(
+                        "/records/{id}/diff?from={}&to={}",
+                        stats["from_version"].as_i64().unwrap_or(0),
+                        stats["version"].as_i64().unwrap_or(0),
+                    )) { "compare" }
+                }
+            } @else {
+                p { "No change." }
+            }
+        }
+        @if let Some(error) = &job.last_error {
+            p class="error" { (error) }
+        }
+    }
+}
+
+pub struct RecordPage<'a> {
+    pub view: &'a RecordView,
+    pub head: &'a StoredRecord,
+    pub old: Option<&'a StoredRecord>,
+    pub related: &'a [RelatedItem],
+    pub versions: &'a [VersionSummary],
+    pub jobs: &'a [CorrectionJob],
+}
+
+pub fn record_body(session: &WebSession, page: &RecordPage<'_>) -> Markup {
+    let view = page.view;
+    let id = view.id.as_str();
+    let showing_old = view.version < view.current_version;
+    let default_from = if view.current_version > 1 {
+        view.current_version - 1
+    } else {
+        view.current_version
+    };
+
+    html! {
+        h1 { (view.title) }
+        p {
+            "ID " code { (id) } " — showing v" (view.version) " of v" (view.current_version)
+        }
+        p {
+            (status_span(view.status)) " " (view.kind) " · " (view.scope)
+            @if let Some(window) = crate::cli::output::window_text(view.valid_from, view.valid_until) {
+                " · valid " (window)
+            }
+        }
+        @if !view.aliases.is_empty() {
+            p { "aliases: " (view.aliases.join(", ")) }
+        }
+        p {
+            "Last change: " (view.updated_by.action) " by "
+            (view.updated_by.device.clone().unwrap_or_else(|| "server".to_string()))
+            " at " (view.updated_at)
+            @if let Some(version) = view.updated_by.restored_from {
+                " (restore from v" (version) ")"
+            }
+        }
+        @if showing_old {
+            div class="warning" {
+                "You are viewing version " (view.version) " of " (view.current_version) "."
+            }
+            @if let Some(old) = page.old && old.version == view.version {
+                form method="post" action=(format!("/records/{id}/restore")) {
+                    input type="hidden" name="csrf" value=(session.csrf);
+                    input type="hidden" name="base_version" value=(page.head.version);
+                    input type="hidden" name="base_fingerprint" value=(state_fingerprint(&page.head.state));
+                    input type="hidden" name="version" value=(old.version);
+                    input type="hidden" name="version_fingerprint" value=(state_fingerprint(&old.state));
+                    button type="submit" { "Restore this version (as a new confirmed version)" }
+                }
+            }
+            p { a href=(format!("/records/{id}")) { "Go to the current version" } }
+        }
+        h2 { "Body" }
+        (lines_table(&view.body))
+        @if !showing_old {
+            p { a href=(format!("/records/{id}/edit")) { "Edit this record" } }
+        }
+        section id="sources" {
+            h2 { "Sources" }
+            @if view.sources.is_empty() {
+                p { "No sources." }
+            } @else {
+                ul {
+                    @for source in &view.sources {
+                        li { (source_body(source)) }
+                    }
+                }
+            }
+        }
+        section id="links-out" {
+            h2 { "Links out" }
+            ul { (related_rows(page.related, Direction::Out)) }
+        }
+        section id="links-in" {
+            h2 { "Links in" }
+            ul { (related_rows(page.related, Direction::In)) }
+        }
+        @if !view.conflict_with.is_empty() {
+            section id="conflict" {
+                h2 { "Conflict" }
+                @for side in &view.conflict_with {
+                    article {
+                        h3 {
+                            a href=(format!("/records/{}", side.id)) { (side.id) }
+                            " v" (side.version) " " (status_span(side.status))
+                        }
+                        p { (side.title) " · " (side.scope) }
+                        (lines_table(&side.body))
+                        h4 { "Sources" }
+                        ul {
+                            @for source in &side.sources {
+                                li { (source_body(source)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        section id="corrections" {
+            h2 { "Corrections" }
+            @if page.jobs.is_empty() {
+                p { "No corrections." }
+            } @else {
+                @for job in page.jobs {
+                    article {
+                        p {
+                            "#" (job.id) " " (job.state.as_str()) " " (job.created_at)
+                            " by " (origin_text(&job.progress.origin))
+                        }
+                        p { "Marked: " (marks_text(&job.progress.marks)) }
+                        p { "Note: " (job.progress.note) }
+                        (job_outcome(id, job))
+                    }
+                }
+            }
+        }
+        section id="history" {
+            h2 { "History" }
+            table {
+                thead {
+                    tr {
+                        th { "Version" } th { "Time" } th { "Action" } th { "By" } th { "Status" } th { "Title" }
+                    }
+                }
+                tbody { (version_rows(id, page.versions)) }
+            }
+            form method="get" action=(format!("/records/{id}/diff")) {
+                label {
+                    "From "
+                    select name="from" {
+                        @for version in page.versions {
+                            option value=(version.version) selected[version.version == default_from] { "v" (version.version) }
+                        }
+                    }
+                }
+                label {
+                    " to "
+                    select name="to" {
+                        @for version in page.versions {
+                            option value=(version.version) selected[version.version == view.current_version] { "v" (version.version) }
+                        }
+                    }
+                }
+                button type="submit" { "Compare" }
+            }
+        }
+    }
+}
+
+fn diff_row(row: &DiffRow) -> Markup {
+    match row {
+        DiffRow::Same { old, new, text } => html! {
+            tr {
+                td class="num" { (old) }
+                td class="num" { (new) }
+                td class="pre" { (text) }
+            }
+        },
+        DiffRow::Removed { old, text } => html! {
+            tr {
+                td class="num" { (old) }
+                td class="num" { }
+                td class="pre" { del { (text) } }
+            }
+        },
+        DiffRow::Added { new, text } => html! {
+            tr {
+                td class="num" { }
+                td class="num" { (new) }
+                td class="pre" { ins { (text) } }
+            }
+        },
+        DiffRow::Folded(count) => html! {
+            tr class="folded" {
+                td colspan="3" { "… " (count) " unchanged lines …" }
+            }
+        },
+    }
+}
+
+fn change_list<T: PartialEq + Clone>(
+    title: &str,
+    changes: &(Vec<T>, Vec<T>),
+    render: impl Fn(&T) -> Markup,
+) -> Markup {
+    let (added, removed) = changes;
+
+    html! {
+        h2 { (title) }
+        @if added.is_empty() && removed.is_empty() {
+            p { "No change." }
+        } @else {
+            ul {
+                @for item in added {
+                    li { "added: " (render(item)) }
+                }
+                @for item in removed {
+                    li { "removed: " (render(item)) }
+                }
+            }
+        }
+    }
+}
+
+pub fn diff_body(id: &str, old: &StoredRecord, new: &StoredRecord) -> Markup {
+    let rows = body_rows(&old.state.content.body, &new.state.content.body);
+    let fields = field_changes(old, new);
+    let sources = list_changes(&old.state.sources, &new.state.sources);
+    let links = list_changes(&old.state.links, &new.state.links);
+
+    html! {
+        p { a href=(format!("/records/{id}")) { "Back to the record" } }
+        h1 { "Difference v" (old.version) " → v" (new.version) }
+        h2 { "Fields" }
+        @if fields.is_empty() {
+            p { "No field changed." }
+        } @else {
+            table {
+                thead { tr { th { "Field" } th { "Old" } th { "New" } } }
+                tbody {
+                    @for field in &fields {
+                        tr { td { (field.field) } td { (field.old) } td { (field.new) } }
+                    }
+                }
+            }
+        }
+        h2 { "Body" }
+        table class="diff" {
+            tbody {
+                @for row in &rows {
+                    (diff_row(row))
+                }
+            }
+        }
+        (change_list("Sources", &sources, source_body))
+        (change_list("Links", &links, |link| html! { (link_text(link)) }))
+    }
+}
+
+pub struct EditValues {
+    pub kind: String,
+    pub title: String,
+    pub scope: String,
+    pub aliases: String,
+    pub valid_from: String,
+    pub valid_until: String,
+    pub body: String,
+}
+
+impl EditValues {
+    pub fn of(record: &StoredRecord) -> EditValues {
+        let content = &record.state.content;
+
+        EditValues {
+            kind: content.kind.clone(),
+            title: content.title.clone(),
+            scope: content.scope.clone(),
+            aliases: content.aliases.join("\n"),
+            valid_from: content
+                .valid_from
+                .map(crate::cli::output::bound_text)
+                .unwrap_or_default(),
+            valid_until: content
+                .valid_until
+                .map(crate::cli::output::bound_text)
+                .unwrap_or_default(),
+            body: content.body.clone(),
+        }
+    }
+}
+
+pub fn edit_body(
+    session: &WebSession,
+    record: &StoredRecord,
+    values: &EditValues,
+    message: Option<&str>,
+) -> Markup {
+    let id = record.id.as_str();
+
+    html! {
+        p { a href=(format!("/records/{id}")) { "Back to the record" } }
+        h1 { "Edit " (values.title) }
+        @if let Some(message) = message {
+            p class="error" { (message) }
+        }
+        form method="post" action=(format!("/records/{id}/edit")) {
+            input type="hidden" name="csrf" value=(session.csrf);
+            input type="hidden" name="base_version" value=(record.version);
+            input type="hidden" name="base_fingerprint" value=(state_fingerprint(&record.state));
+            label { "Kind" input name="kind" value=(values.kind); }
+            label { "Title" input name="title" value=(values.title); }
+            label { "Repository" input name="scope" value=(values.scope); }
+            label { "Aliases (one per line)" (textarea("aliases", &values.aliases, 4)) }
+            label { "Valid from (YYYY-MM-DD or RFC 3339)" input name="valid_from" value=(values.valid_from); }
+            label { "Valid until (YYYY-MM-DD or RFC 3339)" input name="valid_until" value=(values.valid_until); }
+            label { "Body" (textarea("body", &values.body, 12)) }
+            button type="submit" { "Save" }
         }
     }
 }
