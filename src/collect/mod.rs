@@ -4,6 +4,7 @@ pub mod jsonl;
 pub mod omp;
 pub mod opencode;
 pub mod privacy;
+pub mod progress;
 pub mod scope;
 pub mod state;
 
