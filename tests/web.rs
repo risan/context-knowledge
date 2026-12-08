@@ -1,0 +1,544 @@
+mod common;
+
+use ck::api::ProviderOffer;
+use ck::config::JobSettings;
+use ck::correct::{MarkRequest, Origin};
+use ck::model::{self, Action, Change, RecordContent, RecordState, Status};
+use ck::store::corrections::CorrectionRequest;
+use common::web::{Web, db_snapshot};
+use common::{OWNER_PASSWORD, TestServer};
+use regex::Regex;
+use serde_json::Value;
+
+const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+fn seed(server: &TestServer, kind: &str, title: &str, body: &str, scope: &str) -> String {
+    let content = RecordContent {
+        kind: kind.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        aliases: Vec::new(),
+        scope: scope.to_string(),
+        valid_from: None,
+        valid_until: None,
+    };
+
+    server
+        .store()
+        .create_record(
+            RecordState::new_from_client(content, "seed", model::now()),
+            &Change {
+                action: Action::Add,
+                device: Some("seed".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap()
+        .id
+}
+
+fn archive(server: &TestServer, id: &str) {
+    let mut store = server.store();
+    let head = store.get_record(id).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.status = Status::Archived;
+    store
+        .write_version(
+            id,
+            head.version,
+            state,
+            &Change {
+                action: Action::Edit,
+                device: Some("seed".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+}
+
+fn seed_state(server: &TestServer) -> (String, i64) {
+    let id = seed(server, "fact", "Seeded record", "one\ntwo", "global");
+    let mut store = server.store();
+    let head = store.get_record(&id).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.content.body = "one\nTWO".to_string();
+    store
+        .write_version(
+            &id,
+            1,
+            state,
+            &Change {
+                action: Action::Edit,
+                device: Some("seed".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    let head = store.get_record(&id).unwrap().unwrap();
+    let job = store
+        .enqueue_correction(
+            &CorrectionRequest {
+                record: id.clone(),
+                base_version: head.version,
+                base_fingerprint: None,
+                marks: MarkRequest::Lines {
+                    title: false,
+                    lines: vec![1],
+                },
+                note: "seeded failure".to_string(),
+                origin: Origin::Owner,
+            },
+            model::now(),
+        )
+        .unwrap();
+    let step = store
+        .claim_step(
+            "seed-worker",
+            &[ProviderOffer {
+                name: "fake".to_string(),
+                max_input_chars: 150_000,
+            }],
+            &JobSettings::default(),
+            model::now(),
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .fail_step(
+            job.id,
+            &step.lease,
+            "seeded failure",
+            &JobSettings::default(),
+            model::now(),
+        )
+        .unwrap();
+
+    (id, job.id)
+}
+
+fn session_count(server: &TestServer) -> i64 {
+    rusqlite::Connection::open(server.db_path())
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM web_sessions", [], |row| row.get(0))
+        .unwrap()
+}
+
+struct Protected {
+    method: &'static str,
+    path: String,
+    fields: Vec<(&'static str, String)>,
+}
+
+fn protected_routes(_id: &str, _job: i64) -> Vec<Protected> {
+    vec![
+        Protected {
+            method: "GET",
+            path: "/".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: "/records".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: "/logout".to_string(),
+            fields: Vec::new(),
+        },
+    ]
+}
+
+fn post_fields<'a>(fields: &'a [(&'a str, String)], csrf: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut pairs: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    pairs.push(("csrf", csrf));
+
+    pairs
+}
+
+fn assert_security_headers(response: &common::web::WebResponse) {
+    assert_eq!(
+        response.header("content-security-policy"),
+        Some(CSP),
+        "{}",
+        response.body
+    );
+    assert!(!CSP.contains("script-src"));
+    assert_eq!(response.header("x-frame-options"), Some("DENY"));
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(response.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+}
+
+fn url_with(pairs: &[(&str, &str)]) -> String {
+    format!("/records?{}", serde_urlencoded::to_string(pairs).unwrap())
+}
+
+#[test]
+fn every_web_route_requires_a_session_and_changes_nothing() {
+    let server = TestServer::start();
+    let (id, job) = seed_state(&server);
+    let mut other = Web::new(server.url());
+    assert_eq!(other.login(OWNER_PASSWORD).status, 303);
+    let csrf = other.csrf("/records");
+    let before = db_snapshot(server.db_path());
+
+    for route in protected_routes(&id, job) {
+        let anonymous = Web::new(server.url());
+        let bogus = Web::new(server.url()).with_cookie("bogus");
+        let device = Web::new(server.url())
+            .with_header("Authorization", &format!("Bearer {}", server.token()));
+        for web in [&anonymous, &bogus, &device] {
+            let response = if route.method == "GET" {
+                web.get(&route.path)
+            } else {
+                web.post(&route.path, &post_fields(&route.fields, &csrf))
+            };
+            if route.method == "GET" {
+                assert_eq!(response.status, 303, "{}", route.path);
+                assert_eq!(
+                    response.location.as_deref(),
+                    Some("/login"),
+                    "{}",
+                    route.path
+                );
+            } else {
+                assert_eq!(response.status, 401, "{}", route.path);
+                assert!(response.body.contains("log in first"), "{}", route.path);
+            }
+        }
+    }
+
+    assert_eq!(db_snapshot(server.db_path()), before);
+}
+
+#[test]
+fn login_sets_a_strict_http_only_session_cookie() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+
+    let response = web.login(OWNER_PASSWORD);
+
+    assert_eq!(response.status, 303);
+    assert_eq!(response.location.as_deref(), Some("/records"));
+    let cookie = response.set_cookies.first().expect("a session cookie");
+    assert!(cookie.starts_with("ck_session="), "{cookie}");
+    for attribute in ["Path=/", "HttpOnly", "SameSite=Strict", "Max-Age=43200"] {
+        assert!(cookie.contains(attribute), "{cookie}");
+    }
+    assert!(!cookie.contains("Domain"), "{cookie}");
+    assert_eq!(web.get("/records").status, 200);
+}
+
+#[test]
+fn wrong_password_is_refused_and_sets_no_cookie() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+
+    let response = web.login("definitely wrong");
+
+    assert_eq!(response.status, 403);
+    assert!(response.set_cookies.is_empty());
+    assert!(web.cookie().is_none());
+    assert_eq!(session_count(&server), 0);
+}
+
+#[test]
+fn login_shares_the_owner_throttle_with_the_api() {
+    let server = TestServer::start();
+    let id = seed(&server, "fact", "Title", "body", "global");
+    let mut web = Web::new(server.url());
+    for _ in 0..4 {
+        assert_eq!(web.login("wrong").status, 403);
+    }
+
+    let response = web.login(OWNER_PASSWORD);
+    assert_eq!(response.status, 429);
+    assert!(response.set_cookies.is_empty());
+
+    let (status, body) = server.api(
+        "POST",
+        &format!("/api/v1/records/{id}/confirm"),
+        Some(server.token()),
+        Some(serde_json::json!({
+            "base_version": 1,
+            "note": null,
+            "owner_password": OWNER_PASSWORD,
+        })),
+    );
+    assert_eq!(status, 429, "{body}");
+}
+
+#[test]
+fn login_without_an_owner_password_explains_how_to_set_one() {
+    let server = TestServer::start_without_owner_password();
+    let web = Web::new(server.url());
+
+    let response = web.post("/login", &[("password", "anything")]);
+
+    assert_eq!(response.status, 403);
+    assert!(
+        response.body.contains("ck owner set-password"),
+        "{}",
+        response.body
+    );
+}
+
+#[test]
+fn post_without_a_valid_csrf_token_is_refused() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let csrf = web.csrf("/records");
+    let mut second = Web::new(server.url());
+    assert_eq!(second.login(OWNER_PASSWORD).status, 303);
+    let other_csrf = second.csrf("/records");
+    let before = db_snapshot(server.db_path());
+
+    let no_csrf = web.post("/logout", &[]);
+    assert_eq!(no_csrf.status, 403);
+    let wrong = web.post("/logout", &[("csrf", &"0".repeat(64))]);
+    assert_eq!(wrong.status, 403);
+    let another = web.post("/logout", &[("csrf", &other_csrf)]);
+    assert_eq!(another.status, 403);
+    assert!(
+        another.body.contains("the form expired"),
+        "{}",
+        another.body
+    );
+
+    assert_eq!(web.get("/records").status, 200);
+    assert_eq!(db_snapshot(server.db_path()), before);
+    assert_eq!(csrf.len(), 64);
+}
+
+#[test]
+fn post_from_another_origin_is_refused() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let csrf = web.csrf("/records");
+
+    let evil = web
+        .with_origin("http://evil.example")
+        .post("/logout", &[("csrf", &csrf)]);
+    assert_eq!(evil.status, 403);
+    assert!(evil.body.contains("another site"), "{}", evil.body);
+
+    let own = web
+        .with_origin(server.url())
+        .post("/logout", &[("csrf", &csrf)]);
+    assert_eq!(own.status, 303);
+    assert_eq!(own.location.as_deref(), Some("/login"));
+}
+
+#[test]
+fn logout_ends_the_session() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let csrf = web.csrf("/records");
+
+    let response = web.post("/logout", &[("csrf", &csrf)]);
+
+    assert_eq!(response.status, 303);
+    assert_eq!(response.location.as_deref(), Some("/login"));
+    assert!(
+        response
+            .set_cookies
+            .iter()
+            .any(|cookie| cookie.contains("ck_session=;") && cookie.contains("Max-Age=0")),
+        "{:?}",
+        response.set_cookies
+    );
+    let after = web.get("/records");
+    assert_eq!(after.status, 303);
+    assert_eq!(after.location.as_deref(), Some("/login"));
+    assert_eq!(session_count(&server), 0);
+}
+
+#[test]
+fn owner_password_change_ends_web_sessions() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let hash = ck::owner::hash_password("a different owner password").unwrap();
+    server.store().set_owner_password_hash(&hash).unwrap();
+
+    let response = web.get("/records");
+
+    assert_eq!(response.status, 303);
+    assert_eq!(response.location.as_deref(), Some("/login"));
+}
+
+#[test]
+fn session_cookie_does_not_open_the_api() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let response = web.get("/api/v1/status");
+
+    assert_eq!(response.status, 401);
+}
+
+#[test]
+fn unknown_paths_return_nothing() {
+    let server = TestServer::start();
+    let id = seed(&server, "fact", "Private title", "private body", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let before = db_snapshot(server.db_path());
+
+    let anonymous = Web::new(server.url());
+    let get = anonymous.get("/nope");
+    assert_eq!(get.status, 303);
+    assert_eq!(get.location.as_deref(), Some("/login"));
+    let api_get = anonymous
+        .with_header("Authorization", &format!("Bearer {}", server.token()))
+        .get("/api/v1/nope");
+    assert_eq!(api_get.status, 303);
+    assert_eq!(api_get.location.as_deref(), Some("/login"));
+    let post = anonymous.post("/nope", &[]);
+    assert_eq!(post.status, 401);
+
+    let with_session = web.get("/nope");
+    assert_eq!(with_session.status, 404);
+    assert!(
+        !with_session.body.contains("Private title"),
+        "{}",
+        with_session.body
+    );
+    assert!(!with_session.body.contains(&id), "{}", with_session.body);
+
+    assert_eq!(db_snapshot(server.db_path()), before);
+}
+
+#[test]
+fn web_responses_carry_the_security_headers() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+
+    let login = web.get("/login");
+    assert_eq!(login.status, 200);
+    assert_security_headers(&login);
+
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let records = web.get("/records");
+    assert_eq!(records.status, 200);
+    assert_security_headers(&records);
+
+    let error = web.get("/records?status=bogus");
+    assert_eq!(error.status, 400);
+    assert_security_headers(&error);
+
+    let redirect = web.get("/");
+    assert_eq!(redirect.status, 303);
+    assert_security_headers(&redirect);
+}
+
+#[test]
+fn pages_never_contain_secrets_or_scripts() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    let login = web.get("/login");
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let records = web.get("/records");
+    let session = web.cookie().unwrap().to_string();
+
+    for page in [&login, &records] {
+        let lowered = page.body.to_lowercase();
+        assert!(!lowered.contains("<script"), "{}", page.body);
+        assert!(!page.body.contains(server.token()), "device token leaked");
+        assert!(!page.body.contains(&session), "session token leaked");
+        assert!(!page.body.contains("$argon2id$"), "password hash leaked");
+    }
+}
+
+#[test]
+fn records_list_filters_by_repo_kind_and_status() {
+    let server = TestServer::start();
+    let repo = seed(&server, "fact", "Repo fact", "body", "github.com/a/b");
+    let global = seed(&server, "decision", "Global decision", "body", "global");
+    let archived = seed(&server, "fact", "Old archived", "body", "global");
+    archive(&server, &archived);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let default = web.get("/records");
+    assert!(default.body.contains(&repo), "{}", default.body);
+    assert!(default.body.contains(&global), "{}", default.body);
+    assert!(!default.body.contains(&archived), "{}", default.body);
+
+    let by_scope = web.get(&url_with(&[("scope", "github.com/a/b")]));
+    assert!(by_scope.body.contains(&repo));
+    assert!(!by_scope.body.contains(&global));
+
+    let by_kind = web.get(&url_with(&[("kind", "decision")]));
+    assert!(by_kind.body.contains(&global));
+    assert!(!by_kind.body.contains(&repo));
+
+    let by_status = web.get(&url_with(&[("status", "archived")]));
+    assert!(by_status.body.contains(&archived));
+    assert!(!by_status.body.contains(&repo));
+}
+
+#[test]
+fn search_ranks_like_ck_search() {
+    let server = TestServer::start();
+    seed(
+        &server,
+        "fact",
+        "Deploy policy",
+        "deploys run weekly",
+        "global",
+    );
+    seed(
+        &server,
+        "fact",
+        "Release notes",
+        "deploy deploy deploy",
+        "global",
+    );
+    seed(
+        &server,
+        "decision",
+        "Deployment window",
+        "we deploy on Mondays",
+        "github.com/a/b",
+    );
+    seed(&server, "fact", "Unrelated", "nothing here", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let (status, body) = server.api(
+        "GET",
+        "/api/v1/search?q=deploy&all_repos=true&limit=50",
+        Some(server.token()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let api_ids: Vec<String> = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!api_ids.is_empty());
+
+    let page = web.get("/records?q=deploy&all_repos=true");
+    assert_eq!(page.status, 200);
+    let pattern = Regex::new(r#"/records/([0-9a-z]{10})"#).unwrap();
+    let mut web_ids: Vec<String> = Vec::new();
+    for captures in pattern.captures_iter(&page.body) {
+        let id = captures.get(1).unwrap().as_str().to_string();
+        if !web_ids.contains(&id) {
+            web_ids.push(id);
+        }
+    }
+    assert_eq!(&web_ids[..api_ids.len()], &api_ids[..]);
+}

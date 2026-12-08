@@ -17,4 +17,5 @@ pub mod repo;
 pub mod server;
 pub mod setup;
 pub mod store;
+pub mod web;
 pub mod worker;

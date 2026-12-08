@@ -1,0 +1,185 @@
+pub mod auth;
+pub mod records;
+pub mod view;
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::extract::Request;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use maud::Markup;
+
+use crate::server::{ApiError, AppState};
+
+pub const WEB_DEVICE: &str = "@web";
+pub const SESSION_COOKIE: &str = "ck_session";
+pub const SESSION_HOURS: i64 = 12;
+pub const FORM_LIMIT: usize = 1 << 20;
+pub const LOGIN_LIMIT: usize = 16 * 1024;
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+#[derive(Clone, Debug, Default)]
+pub struct FormPairs(pub Vec<(String, String)>);
+
+impl FormPairs {
+    pub fn one(&self, key: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn all(&self, key: &str) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Edited,
+    Unchanged,
+    Confirmed,
+    Restored,
+    Queued,
+    Retried,
+}
+
+impl Notice {
+    pub fn parse(text: &str) -> Option<Notice> {
+        match text {
+            "edited" => Some(Notice::Edited),
+            "unchanged" => Some(Notice::Unchanged),
+            "confirmed" => Some(Notice::Confirmed),
+            "restored" => Some(Notice::Restored),
+            "queued" => Some(Notice::Queued),
+            "retried" => Some(Notice::Retried),
+            _ => None,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Notice::Edited => "edited",
+            Notice::Unchanged => "unchanged",
+            Notice::Confirmed => "confirmed",
+            Notice::Restored => "restored",
+            Notice::Queued => "queued",
+            Notice::Retried => "retried",
+        }
+    }
+
+    pub fn text(&self) -> &'static str {
+        match self {
+            Notice::Edited => "Saved as a new confirmed version.",
+            Notice::Unchanged => "Nothing changed.",
+            Notice::Confirmed => "Confirmed; a new version records that.",
+            Notice::Restored => "Restored as a new confirmed version.",
+            Notice::Queued => "Correction queued; a worker applies it.",
+            Notice::Retried => "Queued for another attempt.",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct WebError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl WebError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> WebError {
+        WebError {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<ApiError> for WebError {
+    fn from(error: ApiError) -> WebError {
+        if error.status == StatusCode::INTERNAL_SERVER_ERROR
+            || error.status == StatusCode::SERVICE_UNAVAILABLE
+        {
+            eprintln!("ck serve: {}", error.body.message);
+        }
+
+        WebError {
+            status: error.status,
+            message: error.body.message,
+        }
+    }
+}
+
+impl From<crate::store::StoreError> for WebError {
+    fn from(error: crate::store::StoreError) -> WebError {
+        WebError::from(ApiError::from(error))
+    }
+}
+
+impl IntoResponse for WebError {
+    fn into_response(self) -> Response {
+        html_response(
+            self.status,
+            view::layout("Error", None, None, view::error_body(&self.message)),
+        )
+    }
+}
+
+pub async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    response
+}
+
+pub fn html_response(status: StatusCode, body: Markup) -> Response {
+    let mut response = body.0.into_response();
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+
+    response
+}
+
+pub fn router(state: AppState) -> Router<AppState> {
+    let protected = Router::new()
+        .route("/", get(records::home))
+        .route("/logout", post(auth::logout))
+        .route("/records", get(records::list))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_session,
+        ));
+
+    Router::new()
+        .route("/login", get(auth::login_page))
+        .route(
+            "/login",
+            post(auth::login).layer(DefaultBodyLimit::max(LOGIN_LIMIT)),
+        )
+        .merge(protected)
+        .layer(axum::middleware::from_fn(security_headers))
+}

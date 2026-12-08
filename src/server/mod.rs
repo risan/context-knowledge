@@ -215,6 +215,7 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             require_device,
         ))
+        .merge(crate::web::router(state.clone()))
         .with_state(state)
 }
 
