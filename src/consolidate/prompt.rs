@@ -296,8 +296,10 @@ pub fn pack_queries(
             let mut candidate_items = items.clone();
             candidate_items.push(item);
             let message = json!({"task": "expand", "queries": candidate_items});
+            // Stop at the first query that does not fit, so a batch is always a
+            // prefix of its queries and the cursor can move past exactly it.
             if !message_fits(&message, budget) {
-                continue;
+                break;
             }
             items = candidate_items;
             batches.push(BatchItem {
@@ -337,7 +339,7 @@ pub fn pack_queries(
             candidate_handles.pop();
         }
         if !fitted {
-            continue;
+            break;
         }
 
         let mut item_handles = vec![query_handle];

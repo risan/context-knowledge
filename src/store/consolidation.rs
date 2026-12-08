@@ -1059,7 +1059,9 @@ pub(crate) fn claim_consolidation(
 
                 return Ok(Some(ClaimAttempt::Claimed(Box::new(step))));
             }
-            progress.next_expand = progress.queries.len();
+            // The first pending query does not fit an empty batch: it is
+            // answered without phrasings.
+            progress.next_expand = pending[0].0 + 1;
         }
 
         if progress.next_answer < progress.queries.len() {
@@ -1097,30 +1099,38 @@ pub(crate) fn claim_consolidation(
                     refs,
                 ));
             }
-            if let Some(pack) = pack_queries(BatchKind::Answer, &queries, max_input_chars) {
-                progress.batch = Some(Batch {
-                    kind: BatchKind::Answer,
-                    handles: pack.handles,
-                    items: pack.items,
-                    prompt: pack.prompt.clone(),
-                    start_record: 0,
-                });
-                let step = claim_step(
-                    conn,
-                    &row,
-                    &mut progress,
-                    "answer",
-                    ANSWER_SYSTEM,
-                    pack.prompt,
-                    &provider,
-                    worker,
-                    settings,
-                    now,
-                )?;
-
-                return Ok(Some(ClaimAttempt::Claimed(Box::new(step))));
+            let Some(pack) = pack_queries(BatchKind::Answer, &queries, max_input_chars) else {
+                // The first query does not fit an empty batch even with one
+                // candidate; apply reports it as a gap.
+                progress.next_answer = work[0].0 + 1;
+                continue;
+            };
+            // A batch is a prefix of the work, so the queries after it are
+            // collected again for the next batch.
+            if let Some(last) = batch_items_queries(&pack.items).max() {
+                progress.next_answer = last + 1;
             }
-            continue;
+            progress.batch = Some(Batch {
+                kind: BatchKind::Answer,
+                handles: pack.handles,
+                items: pack.items,
+                prompt: pack.prompt.clone(),
+                start_record: 0,
+            });
+            let step = claim_step(
+                conn,
+                &row,
+                &mut progress,
+                "answer",
+                ANSWER_SYSTEM,
+                pack.prompt,
+                &provider,
+                worker,
+                settings,
+                now,
+            )?;
+
+            return Ok(Some(ClaimAttempt::Claimed(Box::new(step))));
         }
 
         match apply_with_savepoint(conn, &row, &mut progress, now, MAX_SWEEP_RECORDS)? {
@@ -2856,7 +2866,13 @@ impl Store {
 }
 
 fn batch_queries(batch: &Batch) -> impl Iterator<Item = usize> + '_ {
-    batch.items.iter().filter_map(|item| match item.input {
+    batch_items_queries(&batch.items)
+}
+
+fn batch_items_queries(
+    items: &[crate::consolidate::BatchItem],
+) -> impl Iterator<Item = usize> + '_ {
+    items.iter().filter_map(|item| match item.input {
         ItemInput::Query(index) => Some(index),
         ItemInput::Record(_) => None,
     })

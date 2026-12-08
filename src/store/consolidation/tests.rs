@@ -3217,3 +3217,72 @@ fn record_changed_before_the_review_answer_is_reviewed_again() {
     let target = load_record(&store.conn, &target.id, None).unwrap().unwrap();
     assert_eq!(target.state.status, Status::Unverified);
 }
+
+#[test]
+fn queries_left_out_of_a_full_answer_batch_are_asked_later() {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    // Long candidates, so a 32 000-char answer prompt holds only a few queries.
+    for index in 0..8 {
+        let body = format!("topicword {index} {}", "lorem ipsum dolor sit amet ".repeat(80));
+        make_record(
+            &mut store,
+            &format!("Topic {index}"),
+            &body[..1_900],
+            "global",
+            Status::Unverified,
+            Vec::new(),
+            now,
+            None,
+        );
+    }
+    let all: BTreeSet<String> = (0..8)
+        .map(|index| format!("topicword question {index}"))
+        .collect();
+    for query in &all {
+        store
+            .conn
+            .execute(
+                "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+                 VALUES (?1, NULL, 0, 0, 'laptop', ?2)",
+                params![query, T0],
+            )
+            .unwrap();
+    }
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let asked: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let answer_steps = RefCell::new(0);
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => "{}".to_string(),
+        "expand" => "{}".to_string(),
+        "answer" => {
+            *answer_steps.borrow_mut() += 1;
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let mut answers = Vec::new();
+            for query in message["queries"].as_array().cloned().unwrap_or_default() {
+                asked
+                    .borrow_mut()
+                    .push(query["text"].as_str().unwrap().to_string());
+                let candidates = query["candidates"].as_array().cloned().unwrap();
+                answers.push(json!({"query": query["handle"], "record": candidates[0]["handle"], "reason": "same topic"}));
+            }
+            json!({"answers": answers}).to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    assert!(
+        answer_steps.into_inner() > 1,
+        "the queries fit one batch; the test proves nothing"
+    );
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 8, "a query was asked twice or never");
+    assert_eq!(asked.into_iter().collect::<BTreeSet<_>>(), all);
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(report.gaps.is_empty(), "{:?}", report.gaps);
+}
