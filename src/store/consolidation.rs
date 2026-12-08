@@ -148,7 +148,9 @@ impl Store {
             if state == JobState::Failed.as_str() {
                 transaction.execute(
                     "UPDATE jobs SET state = 'pending', retry_at = NULL, lease = NULL,
-                     lease_expires_at = NULL, worker = NULL, updated_at = ?2 WHERE id = ?1",
+                     lease_expires_at = NULL, worker = NULL,
+                     progress = json_set(progress, '$.redos', 0), updated_at = ?2
+                     WHERE id = ?1",
                     params![id, now.to_string()],
                 )?;
                 transaction.commit()?;

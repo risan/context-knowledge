@@ -1257,6 +1257,62 @@ fn malformed_review_answer_is_redone_then_fails() {
 }
 
 #[test]
+fn a_retried_run_gets_a_fresh_redo_budget() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy notes")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    for _ in 0..3 {
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .unwrap();
+        store
+            .submit_step(step.job, &step.lease, "not json", &settings, now)
+            .unwrap();
+    }
+    assert_eq!(run_state(&store, run).0, "failed");
+
+    let later = now + Duration::from_secs(24 * 60 * 60);
+    let (retried, outcome) = store
+        .start_consolidation(super::Trigger::Manual, 90, later)
+        .unwrap();
+    assert_eq!(retried, run);
+    assert_eq!(outcome, super::StartOutcome::Retried);
+
+    let step = store
+        .claim_step("worker", &offers, &settings, later)
+        .unwrap()
+        .unwrap();
+    store
+        .submit_step(step.job, &step.lease, "not json", &settings, later)
+        .unwrap();
+    assert_eq!(
+        run_state(&store, run).0,
+        "pending",
+        "the retry spent its whole redo budget on the first bad answer"
+    );
+}
+
+#[test]
 fn unused_waits_for_a_full_usage_window() {
     let mut store = Store::open_in_memory().unwrap();
     let record = make_record(
