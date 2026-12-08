@@ -173,13 +173,24 @@ pub fn run_worker(
                             Ok(evidence) => {
                                 let output = serde_json::to_string(&evidence)
                                     .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"));
-                                host.submit(
-                                    step.job,
-                                    &StepResult {
-                                        lease: step.lease.clone(),
-                                        output,
-                                    },
-                                )
+                                let result = StepResult {
+                                    lease: step.lease.clone(),
+                                    output,
+                                };
+                                // A server still preparing applied nothing: send the
+                                // same evidence again instead of gathering it again.
+                                loop {
+                                    match host.submit(step.job, &result) {
+                                        Err(HostError::Retry(message))
+                                            if !options.stop.load(Ordering::SeqCst) =>
+                                        {
+                                            report(message);
+                                            sleep_until_poll(options.poll, &options.stop);
+                                            continue;
+                                        }
+                                        other => break other,
+                                    }
+                                }
                             }
                             Err(error) => host.fail(
                                 step.job,

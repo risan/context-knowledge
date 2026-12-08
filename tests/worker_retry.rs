@@ -104,3 +104,85 @@ fn preparing_is_retried_for_claims_and_submits() {
         "{reports:?}"
     );
 }
+
+struct GatherScripted {
+    claims: AtomicUsize,
+    submits: AtomicUsize,
+    outputs: Mutex<Vec<String>>,
+}
+
+impl JobHost for GatherScripted {
+    fn claim(&self, request: &ClaimRequest) -> Result<Option<ClaimedStep>, HostError> {
+        assert_eq!(request.repos, vec!["github.com/acme/api".to_string()]);
+        if self.claims.fetch_add(1, Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+
+        Ok(Some(ClaimedStep {
+            job: 7,
+            lease: "lease".to_string(),
+            job_type: "repo_check".to_string(),
+            step: "gather".to_string(),
+            provider: ck::checks::GATHER_PROVIDER.to_string(),
+            timeout_secs: 30,
+            system: String::new(),
+            prompt: serde_json::json!({
+                "repo": "github.com/acme/api",
+                "terms": ["7878"],
+                "paths": ["config.toml"],
+            })
+            .to_string(),
+        }))
+    }
+
+    fn submit(&self, job: i64, result: &StepResult) -> Result<StepOutcome, HostError> {
+        assert_eq!(job, 7);
+        assert_eq!(result.lease, "lease");
+        self.outputs.lock().unwrap().push(result.output.clone());
+        if self.submits.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(HostError::Retry("preparing".to_string()));
+        }
+
+        Ok(StepOutcome {
+            job: 7,
+            state: JobState::Pending,
+            step: "verify".to_string(),
+            message: "gathered".to_string(),
+        })
+    }
+
+    fn fail(&self, _job: i64, failure: &StepFailure) -> Result<StepOutcome, HostError> {
+        panic!("no failure is expected: {}", failure.error)
+    }
+}
+
+#[test]
+fn preparing_resends_the_gathered_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let (_bare, clone) = common::consolidation::git_fixture(&root.path().join("fixture"));
+    let host = GatherScripted {
+        claims: AtomicUsize::new(0),
+        submits: AtomicUsize::new(0),
+        outputs: Mutex::new(Vec::new()),
+    };
+    let options = WorkerOptions {
+        follow: false,
+        poll: Duration::from_millis(10),
+        job_dir: None,
+        checks: vec![ck::checks::CheckRepo {
+            identity: "github.com/acme/api".to_string(),
+            dir: clone,
+        }],
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+    let mut reports = Vec::new();
+
+    let summary = run_worker(&host, &[], &options, &mut |line| reports.push(line)).unwrap();
+
+    assert_eq!(summary.steps, 1);
+    assert_eq!(host.claims.load(Ordering::SeqCst), 2);
+    let outputs = host.outputs.lock().unwrap();
+    assert_eq!(outputs.len(), 2, "{reports:?}");
+    assert_eq!(outputs[0], outputs[1]);
+    assert!(outputs[0].contains("7878"), "{}", outputs[0]);
+}
