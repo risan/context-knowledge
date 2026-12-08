@@ -1460,6 +1460,9 @@ impl<'a> Applier<'a> {
                 continue;
             }
             let working = self.works.get(id).expect("just loaded");
+            if !is_current(working.state.status) {
+                continue;
+            }
             sides.push(Side {
                 id: id.clone(),
                 trust: 0,
@@ -1652,11 +1655,18 @@ impl<'a> Applier<'a> {
             let neighbours: Vec<String> = rows.collect::<Result<_, _>>()?;
             drop(statement);
             for neighbour in neighbours {
-                if seen.insert(neighbour.clone()) {
-                    self.load(&neighbour)?;
-                    group.push(neighbour.clone());
-                    queue.push(neighbour);
+                if !seen.insert(neighbour.clone()) {
+                    continue;
                 }
+                // A group is current records only (D8): an archived or
+                // outdated side neither joins nor links the group.
+                if !self.load(&neighbour)?
+                    || !is_current(self.works[&neighbour].state.status)
+                {
+                    continue;
+                }
+                group.push(neighbour.clone());
+                queue.push(neighbour);
             }
         }
         group.sort();

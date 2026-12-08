@@ -2811,3 +2811,71 @@ fn records_left_out_of_a_full_batch_are_reviewed_later() {
         report.notes
     );
 }
+
+#[test]
+fn settle_never_revives_an_archived_or_expired_side() {
+    let store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    raw_record(
+        &store,
+        "aaaaaaaaaa",
+        "Current side",
+        Status::Conflict,
+        None,
+        at(T0),
+        &[session_source("a", "2026-09-01T00:00:00Z")],
+    );
+    raw_record(
+        &store,
+        "bbbbbbbbbb",
+        "Archived side",
+        Status::Archived,
+        None,
+        at(T0),
+        &[session_source("b", "2026-09-05T00:00:00Z")],
+    );
+    raw_link(
+        &store,
+        "aaaaaaaaaa",
+        crate::model::CONFLICTS_WITH,
+        "bbbbbbbbbb",
+    );
+    raw_record(
+        &store,
+        "cccccccccc",
+        "Another current side",
+        Status::Conflict,
+        None,
+        at(T0),
+        &[session_source("c", "2026-09-01T00:00:00Z")],
+    );
+    raw_record(
+        &store,
+        "dddddddddd",
+        "Expiring side",
+        Status::Conflict,
+        Some(at("2026-12-01T00:00:00Z")),
+        at(T0),
+        &[session_source("d", "2026-09-05T00:00:00Z")],
+    );
+    raw_link(
+        &store,
+        "cccccccccc",
+        crate::model::CONFLICTS_WITH,
+        "dddddddddd",
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [now.to_string()],
+        )
+        .unwrap();
+
+    apply_now(&store, now, 1_000);
+
+    assert_eq!(status_of(&store, "aaaaaaaaaa"), Status::Conflict);
+    assert_eq!(status_of(&store, "bbbbbbbbbb"), Status::Archived);
+    assert_eq!(status_of(&store, "cccccccccc"), Status::Conflict);
+    assert_eq!(status_of(&store, "dddddddddd"), Status::Outdated);
+}
