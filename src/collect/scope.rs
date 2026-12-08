@@ -335,6 +335,35 @@ pub fn repos_under(roots: &[PathBuf], max_dirs: usize) -> (BTreeSet<String>, Opt
     (repos, error)
 }
 
+/// The include-root walk runs at most once per collection run and only when
+/// there are path roots to walk.
+#[derive(Debug, Default)]
+pub struct IncludeWalk {
+    repos: Option<BTreeSet<String>>,
+}
+
+impl IncludeWalk {
+    pub fn repos(
+        &mut self,
+        roots: &[PathBuf],
+        walk: impl FnOnce(&[PathBuf]) -> (BTreeSet<String>, Option<String>),
+        refused: &mut Vec<String>,
+    ) -> Option<&BTreeSet<String>> {
+        if roots.is_empty() {
+            return None;
+        }
+        if self.repos.is_none() {
+            let (repos, error) = walk(roots);
+            if let Some(error) = error {
+                refused.push(error);
+            }
+            self.repos = Some(repos);
+        }
+
+        self.repos.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1208,6 +1237,59 @@ mod tests {
                 None
             ),
             Err(SkipReason::Excluded)
+        );
+    }
+
+    #[test]
+    fn include_walk_never_starts_without_path_roots() {
+        let mut include_walk = IncludeWalk::default();
+        let mut refused = Vec::new();
+        let mut calls = 0;
+        let mut walker = |_: &[PathBuf]| {
+            calls += 1;
+
+            (BTreeSet::new(), None)
+        };
+
+        assert_eq!(
+            include_walk.repos(&[], &mut walker, &mut refused),
+            None
+        );
+        assert_eq!(
+            include_walk.repos(&[], &mut walker, &mut refused),
+            None
+        );
+        assert_eq!(calls, 0);
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn include_walk_starts_once_and_reports_its_error_once() {
+        let roots = vec![PathBuf::from("/x")];
+        let mut include_walk = IncludeWalk::default();
+        let mut refused = Vec::new();
+        let mut calls = 0;
+        let mut walker = |walked: &[PathBuf]| {
+            calls += 1;
+            assert_eq!(walked, roots.as_slice());
+            let mut repos = BTreeSet::new();
+            repos.insert("github.com/acme/a".to_string());
+
+            (
+                repos,
+                Some("include-root walk stopped after 3 directories".to_string()),
+            )
+        };
+
+        for _ in 0..3 {
+            let repos = include_walk.repos(&roots, &mut walker, &mut refused).unwrap();
+            assert!(repos.contains("github.com/acme/a"));
+        }
+
+        assert_eq!(calls, 1);
+        assert_eq!(
+            refused,
+            vec!["include-root walk stopped after 3 directories"]
         );
     }
 

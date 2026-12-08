@@ -23,7 +23,9 @@ use crate::config::{CollectConfig, LocalPaths};
 use crate::model::{self, Author, Harness, Turn};
 
 use self::privacy::{PrivateScan, clean_turn};
-use self::scope::{Identities, MAX_WALK_DIRS, ScopeRules, SkipReason, ancestors, repos_under};
+use self::scope::{
+    Identities, IncludeWalk, MAX_WALK_DIRS, ScopeRules, SkipReason, ancestors, repos_under,
+};
 use self::state::{CollectState, Position, RunLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,7 +553,7 @@ pub fn run(
     let identity_of =
         |header: &SessionHeader| identities.borrow_mut().identity(header, &rules.include);
     let empty_walk = BTreeSet::new();
-    let mut walk: Option<(BTreeSet<String>, Option<String>)> = None;
+    let mut include_walk = IncludeWalk::default();
     let mut candidates: Vec<(Harness, Found, Option<String>, Position)> = Vec::new();
     let mut skipped = SkipCounts::default();
     let mut refused: Vec<String> = Vec::new();
@@ -581,13 +583,11 @@ pub fn run(
                 setup_at,
             );
             if decision == Err(SkipReason::OutsideInclude) {
-                if walk.is_none() {
-                    walk = Some(repos_under(&config.include, MAX_WALK_DIRS));
-                    if let Some(error) = walk.as_ref().and_then(|walk| walk.1.clone()) {
-                        refused.push(error);
-                    }
-                }
-                if let Some((repos, _)) = &walk {
+                if let Some(repos) = include_walk.repos(
+                    &config.include,
+                    |roots| repos_under(roots, MAX_WALK_DIRS),
+                    &mut refused,
+                ) {
                     decision = rules.decide(
                         &found.header,
                         &chain,
