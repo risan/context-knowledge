@@ -3685,6 +3685,170 @@ mod tests {
         assert!(handles.contains(&"F0"), "{handles:?}");
     }
 
+    /// Job 1 at step `judge` with the given findings, none decided.
+    fn judge_job_with(store: &mut Store, settings: &JobSettings, findings: &[(&str, &str)]) {
+        seed_session(
+            store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("one"), assistant("two")],
+        );
+        store.job_tick(settings, at(T2)).unwrap();
+        let mut progress = Progress::start(0);
+        for (title, body) in findings {
+            push_finding(&mut progress, title, body);
+        }
+        progress.align_snapshots();
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET step = 'judge', progress = ?1 WHERE id = 1",
+                params![serde_json::to_string(&progress).unwrap()],
+            )
+            .unwrap();
+    }
+
+    const REWORDED: [(&str, &str); 2] = [
+        (
+            "Deploy day is Monday",
+            "Production deploys happen on Monday.",
+        ),
+        (
+            "Rilis produksi tiap Senin",
+            "Rilis ke produksi dilakukan setiap hari Senin.",
+        ),
+    ];
+
+    fn stored_progress(store: &Store, job: i64) -> Progress {
+        progress_of(&load_job(&store.conn, job).unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn import_reset_then_hybrid_final_check_rejudges() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        judge_job_with(&mut store, &settings, &REWORDED);
+
+        // A replace-import with no matching record: its reset runs Decide
+        // without vectors and decides both reworded findings `new`.
+        store
+            .import_histories(
+                std::iter::empty::<Result<crate::store::portable::RecordHistory, String>>(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            stored_progress(&store, 1).decided,
+            vec![Some(Decision::New), Some(Decision::New)]
+        );
+
+        store.set_semantic(hybrid_semantic());
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 100_000)]), at(T3)).unwrap();
+
+        assert_eq!(step.step, "judge");
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let item = prompt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["finding"] == 1)
+            .expect("finding 1 is judged again");
+        let handles: Vec<&str> = item["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|candidate| candidate["record"].as_str())
+            .collect();
+        assert!(handles.contains(&"F0"), "{handles:?}");
+    }
+
+    #[test]
+    fn judge_submit_with_changed_earlier_candidates_stays_undecided() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        judge_job_with(&mut store, &settings, &REWORDED);
+        let offers = offers(&[("fake", 100_000)]);
+
+        // The batch is built without vectors: finding 1 lists no earlier finding.
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = stored_progress(&store, 1).batch;
+        assert_eq!(batch.len(), 2);
+        assert!(batch[1].earlier.is_empty());
+
+        store.set_semantic(hybrid_semantic());
+        let decisions = json!([decision_json(0, "new", None), decision_json(1, "new", None)]);
+        let outcome = submit_at(&mut store, &step, &judge_json(decisions), &settings, at(T3));
+
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        assert_eq!(outcome.step, "judge");
+        let progress = stored_progress(&store, 1);
+        assert_eq!(progress.decided[0], Some(Decision::New));
+        assert_eq!(progress.decided[1], None);
+    }
+
+    #[test]
+    fn old_judge_batch_resumes_to_done() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        judge_job_with(
+            &mut store,
+            &settings,
+            &[("first finding", "alpha"), ("second finding", "beta")],
+        );
+        let offers = offers(&[("fake", 100_000)]);
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        assert_eq!(stored_progress(&store, 1).batch[1].earlier, vec![0]);
+
+        // Progress stored before this version: no `judged_earlier`, and listed
+        // findings without `earlier`.
+        let row = load_job(&store.conn, 1).unwrap().unwrap();
+        let mut value: Value = serde_json::from_str(row.progress.as_str()).unwrap();
+        value.as_object_mut().unwrap().remove("judged_earlier");
+        for listed in value["batch"].as_array_mut().unwrap() {
+            listed.as_object_mut().unwrap().remove("earlier");
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = ?1 WHERE id = 1",
+                params![value.to_string()],
+            )
+            .unwrap();
+
+        let mut step = step;
+        let mut judge_rounds = 0;
+        let outcome = loop {
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let decisions: Vec<Value> = prompt["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| decision_json(item["finding"].as_i64().unwrap() as usize, "new", None))
+                .collect();
+            judge_rounds += 1;
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(Value::Array(decisions)),
+                &settings,
+                at(T3),
+            );
+            if outcome.state == JobState::Done || judge_rounds == 3 {
+                break outcome;
+            }
+            assert_eq!(outcome.step, "judge", "{}", outcome.message);
+            step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        };
+
+        assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
+        // Only finding 1 has an earlier candidate, so it is judged once more.
+        assert_eq!(judge_rounds, 2);
+        assert_eq!(all_records(&store).len(), 2);
+    }
+
     #[test]
     fn same_engine_state_keeps_decisions() {
         for use_semantic in [false, true] {

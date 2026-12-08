@@ -680,6 +680,93 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_prepares_only_the_selected_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        judge_job(&mut store, 2);
+        seed_session(&mut store, "s2", &["we deploy on tuesday"]);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        store
+            .job_tick(&settings, at("2026-12-02T00:00:00Z"))
+            .unwrap();
+        // A second job at step judge with findings of its own, never prepared.
+        let (_, _, _, first_progress) = job_row(&path, 1);
+        let second_progress = first_progress.replace("Rilis senin", "Second job finding");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET step = 'judge', progress = ?1 WHERE id = 2",
+                [&second_progress],
+            )
+            .unwrap();
+        let first = store.job_passages(1).unwrap();
+        let second = store.job_passages(2).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert!(second.iter().all(|text| !first.contains(text)));
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(gated)),
+            crate::server::PREPARE_BUDGET,
+        );
+        let handler_state = state.clone();
+        let handler = tokio::spawn(async move {
+            claim(
+                State(handler_state),
+                Extension(Device {
+                    name: "worker".to_string(),
+                }),
+                claim_request(),
+            )
+            .await
+        });
+        let mut received = vec![
+            texts
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the preparation starts"),
+        ];
+
+        let write_state = state.clone();
+        let write = tokio::spawn(async move {
+            run_store(&write_state, |store| {
+                store.create_record(
+                    RecordState::new_from_client(create_content(), "dev", crate::model::now()),
+                    &Change {
+                        action: Action::Add,
+                        device: Some("dev".to_string()),
+                        restored_from: None,
+                    },
+                )
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .expect("the store lock was held during preparation")
+            .unwrap()
+            .unwrap();
+
+        for _ in 0..first.len() + second.len() {
+            permits.send(()).unwrap();
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("the claim answered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.0.step.as_ref().map(|step| step.job), Some(1));
+        while let Ok(text) = texts.try_recv() {
+            received.push(text);
+        }
+        assert_eq!(received, first);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claim_answers_preparing_without_a_lease() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("ck.db");
