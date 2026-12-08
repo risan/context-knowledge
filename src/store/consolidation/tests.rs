@@ -1,0 +1,2285 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::api::{ClaimedStep, ProviderOffer};
+use crate::config::JobSettings;
+use crate::consolidate::{
+    BODY_CUT, Base, ConsolidationProgress, ItemInput, Op, Proposal, StoredReport,
+};
+use crate::extract::prompt::{EXTRACT_MARKER, JUDGE_MARKER};
+use crate::model::{
+    Action, Author, Change, Link, Quote, RecordContent, RecordState, Source, Status,
+};
+use crate::store::records::load_record;
+use crate::store::search::SearchParams;
+use crate::store::{Store, StoreError, run_migrations, schema};
+
+const T0: &str = "2026-09-01T00:00:00Z";
+
+fn insert_job(store: &Store, job_type: &str, state: &str, record: Option<&str>) {
+    store
+        .conn
+        .execute(
+            "INSERT INTO jobs (job_type, state, order_at, step, progress, created_at, updated_at, record_id)
+             VALUES (?1, ?2, '2026-12-01T00:00:00Z', 'gather', '{}',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', ?3)",
+            params![job_type, state, record],
+        )
+        .unwrap();
+}
+
+fn at(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+fn t_run() -> Timestamp {
+    at(T0) + Duration::from_secs(100 * 24 * 60 * 60)
+}
+
+fn settings() -> JobSettings {
+    JobSettings {
+        settle_minutes: 0,
+        poll_secs: 1,
+        step_timeout_secs: 60,
+        routes: BTreeMap::new(),
+    }
+}
+
+fn offers() -> Vec<ProviderOffer> {
+    vec![ProviderOffer {
+        name: "p".to_string(),
+        max_input_chars: 32_000,
+    }]
+}
+
+fn seed_session(
+    store: &mut Store,
+    id: &str,
+    repo: Option<&str>,
+    turns: &[(Author, Option<Timestamp>, &str)],
+) {
+    let started_at = turns.first().and_then(|turn| turn.1).unwrap_or(at(T0));
+    let meta = crate::store::sessions::SessionMeta {
+        harness: crate::model::Harness::Claude,
+        native_id: id.to_string(),
+        parent: None,
+        cwd: format!("/work/{id}"),
+        repo: repo.map(str::to_string),
+        started_at,
+    };
+    let mut cleaned = Vec::new();
+    for (author, time, text) in turns {
+        cleaned.push(crate::model::Turn {
+            author: *author,
+            at: *time,
+            text: text.to_string(),
+        });
+    }
+    store
+        .append_turns("laptop", &meta, 0, &cleaned, at(T0))
+        .unwrap();
+}
+
+fn finding(kind: &str, title: &str, body: &str, quote: &str) -> Value {
+    json!({
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "aliases": [],
+        "valid_from": null,
+        "valid_until": null,
+        "links": [],
+        "quotes": [{"turn": 0, "text": quote, "states_fact": true}],
+    })
+}
+
+fn settings_with_routes(routes: &[(&str, &str)]) -> JobSettings {
+    let mut settings = settings();
+    for (job, provider) in routes {
+        settings
+            .routes
+            .insert(job.to_string(), provider.to_string());
+    }
+
+    settings
+}
+
+/// Extracts findings through the real queue so records have session sources and
+/// session summaries.
+fn extract_session(
+    store: &mut Store,
+    id: &str,
+    repo: Option<&str>,
+    turns: &[(Author, Option<Timestamp>, &str)],
+    findings: &[(&str, &str, &str)],
+    now: Timestamp,
+) {
+    seed_session(store, id, repo, turns);
+    let quote = turns.first().map(|turn| turn.2).unwrap_or("fact");
+    let settings = settings();
+    let offers = offers();
+    for _ in 0..50 {
+        let Some(step) = store.claim_step("worker", &offers, &settings, now).unwrap() else {
+            break;
+        };
+        let output = if step.system.starts_with(EXTRACT_MARKER) {
+            let values: Vec<Value> = findings
+                .iter()
+                .map(|(kind, title, body)| finding(kind, title, body, quote))
+                .collect();
+            json!({"summary": format!("summary of {id}"), "findings": values}).to_string()
+        } else if step.system.starts_with(JUDGE_MARKER) {
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let decisions: Vec<Value> = message["findings"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|item| json!({"finding": item["finding"], "relation": "new", "record": null}))
+                .collect();
+            json!({"decisions": decisions}).to_string()
+        } else {
+            panic!("unexpected extraction step {}", step.step);
+        };
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, now)
+            .unwrap();
+    }
+}
+
+fn record_by_title(store: &Store, title: &str) -> crate::store::StoredRecord {
+    let id: Option<String> = store
+        .conn
+        .query_row("SELECT id FROM records WHERE title = ?1", [title], |row| {
+            row.get(0)
+        })
+        .optional()
+        .unwrap();
+    let Some(id) = id else {
+        let mut statement = store
+            .conn
+            .prepare("SELECT title FROM records ORDER BY seq")
+            .unwrap();
+        let titles: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        panic!("no record titled {title}; have {titles:?}");
+    };
+    load_record(&store.conn, &id, None).unwrap().unwrap()
+}
+
+fn versions(store: &Store, id: &str) -> Vec<(i64, String)> {
+    let mut statement = store
+        .conn
+        .prepare(
+            "SELECT version, action FROM record_versions WHERE record_id = ?1 ORDER BY version",
+        )
+        .unwrap();
+    let rows = statement
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+fn change_rows(store: &Store, run: i64) -> i64 {
+    store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM consolidation_changes WHERE run_job = ?1",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn run_state(store: &Store, run: i64) -> (String, Option<String>) {
+    store
+        .conn
+        .query_row(
+            "SELECT state, last_error FROM jobs WHERE id = ?1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+struct ItemView {
+    record: String,
+    handle: String,
+    candidates: Vec<(String, String)>,
+}
+
+fn items(prompt: &str) -> Vec<ItemView> {
+    let message: Value = serde_json::from_str(prompt).expect("a JSON prompt");
+    let mut items = Vec::new();
+    for item in message["items"].as_array().cloned().unwrap_or_default() {
+        let record = &item["record"];
+        let mut candidates = Vec::new();
+        for candidate in item["candidates"].as_array().cloned().unwrap_or_default() {
+            candidates.push((
+                candidate["title"].as_str().unwrap_or("").to_string(),
+                candidate["handle"].as_str().unwrap_or("").to_string(),
+            ));
+        }
+        items.push(ItemView {
+            record: record["title"].as_str().unwrap_or("").to_string(),
+            handle: record["handle"].as_str().unwrap_or("").to_string(),
+            candidates,
+        });
+    }
+
+    items
+}
+
+fn candidate_handle(prompt: &str, title: &str) -> Option<String> {
+    for item in items(prompt) {
+        if item.record == title {
+            return Some(item.handle);
+        }
+    }
+    for item in items(prompt) {
+        for (candidate, handle) in &item.candidates {
+            if candidate == title {
+                return Some(handle.clone());
+            }
+        }
+    }
+
+    None
+}
+
+fn handle_of(prompt: &str, title: &str) -> Option<String> {
+    candidate_handle(prompt, title)
+}
+
+/// Two handles only when both records sit in one item, so a merge proposal is valid.
+fn pair_in_item(prompt: &str, a: &str, b: &str) -> Option<(String, String)> {
+    for item in items(prompt) {
+        if item.record == a {
+            for (candidate, handle) in &item.candidates {
+                if candidate == b {
+                    return Some((item.handle.clone(), handle.clone()));
+                }
+            }
+        }
+        if item.record == b {
+            for (candidate, handle) in &item.candidates {
+                if candidate == a {
+                    return Some((handle.clone(), item.handle.clone()));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// The AC1 review answer, keyed by the titles the prompt carries.
+fn ac1_review(prompt: &str) -> String {
+    let mut merges = Vec::new();
+    let mut contradictions = Vec::new();
+    let mut durable = Vec::new();
+    for item in items(prompt) {
+        if item.record == "Deploy cadence" {
+            for (candidate, handle) in &item.candidates {
+                if candidate == "Deploy cadence weekly" {
+                    merges.push(json!({
+                        "records": [item.handle, handle],
+                        "reason": "both say deploys happen weekly",
+                    }));
+                }
+            }
+        }
+        if item.record == "API port is 8080" {
+            for (candidate, handle) in &item.candidates {
+                if candidate == "API port is 7878" {
+                    contradictions.push(json!({
+                        "records": [item.handle, handle],
+                        "reason": "the port cannot be both",
+                    }));
+                }
+            }
+        }
+    }
+    if let (Some(a), Some(e)) = (
+        handle_of(prompt, "Deploy cadence"),
+        handle_of(prompt, "Release notes go to the wiki"),
+    ) {
+        durable.push(json!({
+            "from": [a, e],
+            "kind": "fact",
+            "title": "Release process",
+            "body": "Deploys are weekly and release notes go to the wiki.",
+            "aliases": [],
+            "valid_from": null,
+            "valid_until": null,
+            "reason": "both records describe the release process",
+        }));
+    }
+
+    json!({
+        "merges": merges,
+        "contradictions": contradictions,
+        "durable": durable,
+        "trivial": [],
+        "checks": [],
+    })
+    .to_string()
+}
+
+fn drive(store: &mut Store, now: Timestamp, answer: &dyn Fn(&ClaimedStep) -> String) -> usize {
+    let settings = settings();
+    let offers = offers();
+    let mut steps = 0;
+    while let Some(step) = store.claim_step("worker", &offers, &settings, now).unwrap() {
+        let output = answer(&step);
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, now)
+            .unwrap();
+        steps += 1;
+        assert!(steps < 60, "the run did not converge");
+    }
+
+    steps
+}
+
+fn ac1_fixture(store: &mut Store) {
+    let user = Author::Assistant;
+    let turn = Some(at(T0));
+    extract_session(
+        store,
+        "s1",
+        None,
+        &[(user, turn, "deploy notes")],
+        &[
+            (
+                "fact",
+                "Deploy cadence",
+                "Production deploys happen weekly.",
+            ),
+            (
+                "fact",
+                "Deploy cadence weekly",
+                "Deploys happen every week on Thursday.",
+            ),
+            ("fact", "API port is 8080", "The API listens on port 8080."),
+            ("fact", "Q3 freeze", "There is a freeze in Q3."),
+            ("fact", "Old build flag", "The old build flag is still set."),
+        ],
+        at(T0),
+    );
+    extract_session(
+        store,
+        "s2",
+        None,
+        &[(user, turn, "more deploy notes")],
+        &[
+            (
+                "fact",
+                "Deploy cadence",
+                "Production deploys happen weekly.",
+            ),
+            ("fact", "API port is 7878", "The API listens on port 7878."),
+            (
+                "fact",
+                "Release notes go to the wiki",
+                "Release notes are published on the wiki.",
+            ),
+        ],
+        at(T0),
+    );
+    let c = record_by_title(store, "Q3 freeze");
+    let mut content = c.state.content.clone();
+    content.valid_until = Some(at("2026-10-21T00:00:00Z"));
+    store
+        .write_version(
+            &c.id,
+            c.version,
+            RecordState {
+                content,
+                ..c.state.clone()
+            },
+            &Change {
+                action: Action::Edit,
+                device: Some("owner".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    let used = t_run() - Duration::from_secs(24 * 60 * 60);
+    for title in [
+        "Deploy cadence",
+        "Deploy cadence weekly",
+        "API port is 8080",
+        "API port is 7878",
+        "Q3 freeze",
+        "Release notes go to the wiki",
+    ] {
+        let record = record_by_title(store, title);
+        store
+            .conn
+            .execute(
+                "INSERT INTO record_usage (record_id, search_hits, gets, related_hits, first_used_at, last_used_at)
+                 VALUES (?1, 1, 0, 0, ?2, ?2)",
+                params![record.id, used.to_string()],
+            )
+            .unwrap();
+    }
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+}
+
+#[test]
+fn one_run_applies_every_kind_of_change() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let (run, outcome) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    assert_eq!(outcome, super::StartOutcome::Queued);
+
+    let steps = drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => ac1_review(&step.prompt),
+        "expand" | "answer" => "{}".to_string(),
+        other => panic!("unexpected step {other}"),
+    });
+    assert!(steps >= 1);
+    assert_eq!(run_state(&store, run).0, "done");
+
+    let a = record_by_title(&store, "Deploy cadence");
+    let a2 = record_by_title(&store, "Deploy cadence weekly");
+    assert_eq!(a.state.status, Status::Unverified);
+    assert!(
+        a.state
+            .content
+            .aliases
+            .contains(&"Deploy cadence weekly".to_string())
+    );
+    assert!(
+        a.state
+            .sources
+            .iter()
+            .any(|source| matches!(source, Source::Session { session, .. } if session == "s2"))
+    );
+    assert_eq!(a2.state.status, Status::Archived);
+    assert!(
+        a2.state
+            .links
+            .iter()
+            .any(|link| link.link_type == super::MERGED_INTO && link.target == a.id)
+    );
+
+    let b = record_by_title(&store, "API port is 8080");
+    let b2 = record_by_title(&store, "API port is 7878");
+    assert_eq!(b.state.status, Status::Conflict);
+    assert_eq!(b2.state.status, Status::Conflict);
+    assert!(
+        b.state
+            .links
+            .iter()
+            .any(|link| link.link_type == crate::model::CONFLICTS_WITH && link.target == b2.id)
+            || b2
+                .state
+                .links
+                .iter()
+                .any(|link| link.link_type == crate::model::CONFLICTS_WITH && link.target == b.id)
+    );
+
+    assert_eq!(
+        record_by_title(&store, "Q3 freeze").state.status,
+        Status::Outdated
+    );
+    assert_eq!(
+        record_by_title(&store, "Old build flag").state.status,
+        Status::Archived
+    );
+
+    let durable = record_by_title(&store, "Release process");
+    assert_eq!(durable.state.status, Status::Unverified);
+    assert!(durable.state.links.iter().any(|link| link.target == a.id));
+    assert!(
+        durable
+            .state
+            .links
+            .iter()
+            .any(|link| link.target == record_by_title(&store, "Release notes go to the wiki").id)
+    );
+    assert!(
+        durable
+            .state
+            .sources
+            .iter()
+            .any(|source| matches!(source, Source::Session { .. }))
+    );
+
+    for record in [&a, &b, &b2, &durable] {
+        let count = versions(&store, &record.id)
+            .iter()
+            .filter(|(_, action)| action == "consolidate")
+            .count();
+        assert_eq!(count, 1, "{} has {count} consolidate versions", record.id);
+    }
+    assert!(change_rows(&store, run) >= 5);
+
+    let report = store.consolidation_report(run).unwrap().expect("a report");
+    assert!(report.changes.iter().any(|change| change.record == a.id));
+    for change in &report.changes {
+        assert!(
+            !change.operations.is_empty(),
+            "change {} has no operation",
+            change.seq
+        );
+        for operation in &change.operations {
+            assert!(!operation.reason.is_empty(), "{operation:?}");
+            assert!(!operation.evidence.is_empty(), "{operation:?}");
+        }
+    }
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.from_version.is_none()),
+        "the created record has no change"
+    );
+}
+
+#[test]
+fn zero_result_query_becomes_an_alias_and_unanswered_is_a_gap() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+        &[(
+            "fact",
+            "Deploy cadence",
+            "Production deploys happen every Thursday.",
+        )],
+        at(T0),
+    );
+    let record = record_by_title(&store, "Deploy cadence");
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('licence of the font', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let before = store
+        .search(&SearchParams {
+            query: "shipping frequency".to_string(),
+            repo: None,
+            all_repos: false,
+            history: false,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(before.is_empty());
+
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => "{}".to_string(),
+        "expand" => json!({"queries": [
+            {"query": "q1", "searches": ["deploy cadence"]},
+            {"query": "q2", "searches": ["font licence"]}
+        ]})
+        .to_string(),
+        "answer" => {
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let mut answers = Vec::new();
+            for query in message["queries"].as_array().cloned().unwrap_or_default() {
+                let handle = &query["handle"];
+                let text = query["text"].as_str().unwrap_or("");
+                let candidates = query["candidates"].as_array().cloned().unwrap_or_default();
+                if text == "shipping frequency" {
+                    assert!(
+                        !candidates.is_empty(),
+                        "no candidates for the answered query"
+                    );
+                    answers.push(json!({"query": handle, "record": candidates[0]["handle"], "reason": "same topic"}));
+                } else {
+                    assert!(candidates.is_empty());
+                }
+            }
+            json!({"answers": answers}).to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let after = store
+        .search(&SearchParams {
+            query: "shipping frequency".to_string(),
+            repo: None,
+            all_repos: false,
+            history: false,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, record.id);
+    assert_eq!(after[0].match_kind, crate::api::MatchKind::Alias);
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(
+        report
+            .gaps
+            .iter()
+            .any(|gap| gap.query == "licence of the font")
+    );
+
+    let (next, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" | "expand" | "answer" => "{}".to_string(),
+        other => panic!("unexpected step {other}"),
+    });
+    let report = store.consolidation_report(next).unwrap().unwrap();
+    assert_eq!(
+        report.inputs.queries, 0,
+        "the watermark let queries in again"
+    );
+}
+
+#[test]
+fn alias_follows_a_merge() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+        &[
+            ("fact", "Deploy cadence", "Deploys happen weekly."),
+            ("fact", "Deploy cadence again", "Deploys happen every week."),
+        ],
+        at(T0),
+    );
+    extract_session(
+        &mut store,
+        "s2",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "more deploy cadence notes")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    let a = record_by_title(&store, "Deploy cadence");
+    let b = record_by_title(&store, "Deploy cadence again");
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => match pair_in_item(&step.prompt, "Deploy cadence", "Deploy cadence again") {
+            Some((a, b)) => json!({"merges": [
+                {"records": [a, b], "reason": "the same cadence"}
+            ]})
+            .to_string(),
+            None => "{}".to_string(),
+        },
+        "expand" => {
+            json!({"queries": [{"query": "q1", "searches": ["deploy cadence"]}]}).to_string()
+        }
+        "answer" => {
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let query = &message["queries"][0];
+            let candidates = query["candidates"].as_array().cloned().unwrap_or_default();
+            let b_handle = candidates
+                .iter()
+                .find(|candidate| candidate["title"] == "Deploy cadence again")
+                .map(|candidate| candidate["handle"].clone());
+            json!({"answers": [{"query": query["handle"], "record": b_handle, "reason": "same cadence"}]})
+                .to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let a = load_record(&store.conn, &a.id, None).unwrap().unwrap();
+    assert!(
+        a.state
+            .content
+            .aliases
+            .contains(&"shipping frequency".to_string())
+    );
+    let after = store
+        .search(&SearchParams {
+            query: "shipping frequency".to_string(),
+            repo: None,
+            all_repos: false,
+            history: false,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(after[0].id, a.id);
+    assert_eq!(after[0].match_kind, crate::api::MatchKind::Alias);
+    let b = load_record(&store.conn, &b.id, None).unwrap().unwrap();
+    assert_eq!(b.state.status, Status::Archived);
+}
+
+#[test]
+fn assistant_only_claim_stays_unverified() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(
+            Author::Assistant,
+            Some(at(T0)),
+            "assistant says the port is 9999",
+        )],
+        &[("fact", "Assistant claim", "The port is 9999.")],
+        at(T0),
+    );
+    let claim = record_by_title(&store, "Assistant claim");
+    let confirmed = make_record(
+        &mut store,
+        "Confirmed claim",
+        "The port is 9998.",
+        "global",
+        Status::Confirmed,
+        Vec::new(),
+        at(T0),
+        Some(at("2027-03-20T00:00:00Z")),
+    );
+    let now = t_run();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [now.to_string()],
+        )
+        .unwrap();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|step| {
+        if step.step != "review" {
+            return "{}".to_string();
+        }
+        let handle = handle_of(&step.prompt, "Assistant claim");
+        let Some(handle) = handle else {
+            return "{}".to_string();
+        };
+        json!({
+            "durable": [{
+                "from": [handle], "kind": "fact", "title": "Derived claim",
+                "body": "The port is 9999.", "status": "confirmed", "reason": "derived"
+            }],
+            "merges": [{
+                "records": [handle, handle_of(&step.prompt, "Confirmed claim").unwrap()],
+                "reason": "try to borrow trust"
+            }]
+        })
+        .to_string()
+    });
+
+    assert_eq!(
+        record_by_title(&store, "Assistant claim").state.status,
+        Status::Unverified
+    );
+    assert_eq!(
+        record_by_title(&store, "Derived claim").state.status,
+        Status::Unverified
+    );
+    assert_eq!(
+        record_by_title(&store, "Confirmed claim").state.status,
+        Status::Confirmed
+    );
+    assert_eq!(
+        record_by_title(&store, "Confirmed claim")
+            .state
+            .content
+            .valid_until,
+        Some(at("2027-03-20T00:00:00Z"))
+    );
+    assert_eq!(claim.state.status, Status::Unverified);
+    assert_eq!(confirmed.state.status, Status::Confirmed);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_record(
+    store: &mut Store,
+    title: &str,
+    body: &str,
+    scope: &str,
+    status: Status,
+    sources: Vec<Source>,
+    _now: Timestamp,
+    valid_until: Option<Timestamp>,
+) -> crate::store::StoredRecord {
+    let state = RecordState {
+        content: RecordContent {
+            kind: "fact".to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            aliases: Vec::new(),
+            scope: scope.to_string(),
+            valid_from: None,
+            valid_until,
+        },
+        status,
+        sources,
+        links: Vec::new(),
+    };
+    store
+        .create_record(
+            state,
+            &Change {
+                action: Action::Add,
+                device: Some("test".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    record_by_title(store, title)
+}
+
+fn session_source(text: &str, at_text: &str) -> Source {
+    Source::Session {
+        harness: "claude".to_string(),
+        session: "seed".to_string(),
+        quotes: vec![Quote {
+            author: Author::User,
+            at: Some(at(at_text)),
+            text: text.to_string(),
+        }],
+        added_at: at(at_text),
+    }
+}
+
+#[test]
+fn conflict_group_settles_when_evidence_decides() {
+    let mut store = Store::open_in_memory().unwrap();
+    let a = make_record(
+        &mut store,
+        "Older",
+        "Older claim.",
+        "global",
+        Status::Conflict,
+        vec![session_source("older", "2026-09-01T00:00:00Z")],
+        at(T0),
+        None,
+    );
+    let b = make_record(
+        &mut store,
+        "Newer",
+        "Newer claim.",
+        "global",
+        Status::Conflict,
+        vec![session_source("newer", "2026-09-02T00:00:00Z")],
+        at(T0),
+        None,
+    );
+    let link = Link {
+        link_type: crate::model::CONFLICTS_WITH.to_string(),
+        target: b.id.clone(),
+    };
+    let mut a_state = a.state.clone();
+    a_state.links.push(link.clone());
+    store
+        .write_version(
+            &a.id,
+            a.version,
+            a_state,
+            &Change {
+                action: Action::Link,
+                device: None,
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    let now = t_run();
+    let owner = crate::model::Source::Owner {
+        note: None,
+        added_at: now,
+    };
+    let a = record_by_title(&store, "Older");
+    let mut confirmed = a.state.clone();
+    confirmed.status = Status::Confirmed;
+    confirmed.sources.push(owner);
+    store
+        .write_version(
+            &a.id,
+            a.version,
+            confirmed,
+            &Change {
+                action: Action::Confirm,
+                device: None,
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [now.to_string()],
+        )
+        .unwrap();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|_| "{}".to_string());
+
+    let a = load_record(&store.conn, &a.id, None).unwrap().unwrap();
+    let b = load_record(&store.conn, &b.id, None).unwrap().unwrap();
+    assert_eq!(a.state.status, Status::Confirmed);
+    assert_eq!(b.state.status, Status::Outdated);
+    assert!(
+        a.state
+            .links
+            .iter()
+            .any(|link| link.link_type == crate::model::SUPERSEDES && link.target == b.id)
+    );
+}
+
+#[test]
+fn record_changed_during_the_run_is_reviewed_again() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+        &[
+            ("fact", "Deploy cadence", "Deploys happen weekly."),
+            ("fact", "Deploy cadence again", "Deploys happen every week."),
+        ],
+        at(T0),
+    );
+    extract_session(
+        &mut store,
+        "s2",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence confirmed")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    let target = record_by_title(&store, "Deploy cadence again");
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('unknown topic', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "review");
+    let merge = |prompt: &str| match pair_in_item(prompt, "Deploy cadence", "Deploy cadence again")
+    {
+        Some((a, b)) => {
+            json!({"merges": [{"records": [a, b], "reason": "same cadence"}]}).to_string()
+        }
+        None => "{}".to_string(),
+    };
+    store
+        .submit_step(step.job, &step.lease, &merge(&step.prompt), &settings, now)
+        .unwrap();
+
+    let mut target_head = load_record(&store.conn, &target.id, None).unwrap().unwrap();
+    let mut content = target_head.state.content.clone();
+    content.body = "Deploys happen every week, edited.".to_string();
+    store
+        .write_version(
+            &target.id,
+            target_head.version,
+            RecordState {
+                content,
+                ..target_head.state.clone()
+            },
+            &Change {
+                action: Action::Edit,
+                device: Some("laptop".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        step.step, "expand",
+        "submit applied before the change could land"
+    );
+    store
+        .submit_step(
+            step.job,
+            &step.lease,
+            &json!({"queries": [{"query": "q1", "searches": ["zzz nothing"]}]}).to_string(),
+            &settings,
+            now,
+        )
+        .unwrap();
+
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "review");
+    assert!(
+        step.prompt.contains("Deploy cadence again"),
+        "the stale record was not reviewed again"
+    );
+    store
+        .submit_step(step.job, &step.lease, &merge(&step.prompt), &settings, now)
+        .unwrap();
+    let mut steps = 0;
+    while let Some(step) = store.claim_step("worker", &offers, &settings, now).unwrap() {
+        store
+            .submit_step(step.job, &step.lease, "{}", &settings, now)
+            .unwrap();
+        steps += 1;
+        assert!(steps < 20);
+    }
+
+    target_head = load_record(&store.conn, &target.id, None).unwrap().unwrap();
+    assert_eq!(target_head.state.status, Status::Archived);
+}
+
+#[test]
+fn provider_failure_applies_nothing() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+        &[
+            ("fact", "Deploy cadence", "Deploys happen weekly."),
+            ("fact", "Deploy cadence again", "Deploys happen every week."),
+        ],
+        at(T0),
+    );
+    extract_session(
+        &mut store,
+        "s2",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence confirmed")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "review");
+    let (a, b) = pair_in_item(&step.prompt, "Deploy cadence", "Deploy cadence again")
+        .expect("both records in one review item");
+    store
+        .submit_step(
+            step.job,
+            &step.lease,
+            &json!({"merges": [{"records": [a, b], "reason": "same cadence"}]}).to_string(),
+            &settings,
+            now,
+        )
+        .unwrap();
+
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "expand");
+    store
+        .fail_step(step.job, &step.lease, "provider down", &settings, now)
+        .unwrap();
+
+    let (state, _) = run_state(&store, run);
+    assert_eq!(state, "failed");
+    let retry: Option<String> = store
+        .conn
+        .query_row("SELECT retry_at FROM jobs WHERE id = ?1", [run], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(retry, None);
+    assert_eq!(change_rows(&store, run), 0);
+    let target = record_by_title(&store, "Deploy cadence again");
+    assert_eq!(target.state.status, Status::Unverified);
+
+    store
+        .job_tick(&settings, now + Duration::from_secs(24 * 60 * 60))
+        .unwrap();
+    assert_eq!(run_state(&store, run).0, "failed");
+
+    let (same, outcome) = store
+        .start_consolidation(
+            super::Trigger::Manual,
+            90,
+            now + Duration::from_secs(24 * 60 * 60),
+        )
+        .unwrap();
+    assert_eq!(same, run);
+    assert_eq!(outcome, super::StartOutcome::Retried);
+    drive(
+        &mut store,
+        now + Duration::from_secs(24 * 60 * 60),
+        &|step| match step.step.as_str() {
+            "review" => "{}".to_string(),
+            "expand" => {
+                json!({"queries": [{"query": "q1", "searches": ["deploy cadence"]}]}).to_string()
+            }
+            "answer" => "{}".to_string(),
+            other => panic!("unexpected step {other}"),
+        },
+    );
+    assert_eq!(
+        record_by_title(&store, "Deploy cadence again").state.status,
+        Status::Archived
+    );
+}
+
+#[test]
+fn malformed_review_answer_is_redone_then_fails() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy notes")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    for _ in 0..3 {
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.step, "review");
+        store
+            .submit_step(step.job, &step.lease, "not json", &settings, now)
+            .unwrap();
+    }
+
+    assert_eq!(run_state(&store, run).0, "failed");
+}
+
+#[test]
+fn unused_waits_for_a_full_usage_window() {
+    let mut store = Store::open_in_memory().unwrap();
+    let record = make_record(
+        &mut store,
+        "Old unused",
+        "Something unused.",
+        "global",
+        Status::Unverified,
+        Vec::new(),
+        at(T0),
+        None,
+    );
+    let now = t_run();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [(now - Duration::from_secs(10 * 24 * 60 * 60)).to_string()],
+        )
+        .unwrap();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|_| "{}".to_string());
+    assert_eq!(
+        load_record(&store.conn, &record.id, None)
+            .unwrap()
+            .unwrap()
+            .state
+            .status,
+        Status::Unverified
+    );
+
+    store
+        .conn
+        .execute(
+            "UPDATE usage_state SET generation = generation + 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    let later = now + Duration::from_secs(24 * 60 * 60);
+    store
+        .start_consolidation(super::Trigger::Manual, 90, later)
+        .unwrap();
+    drive(&mut store, later, &|_| "{}".to_string());
+    assert_eq!(
+        load_record(&store.conn, &record.id, None)
+            .unwrap()
+            .unwrap()
+            .state
+            .status,
+        Status::Unverified
+    );
+    let since: String = store
+        .conn
+        .query_row(
+            "SELECT usage_since FROM consolidation_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(since, later.to_string());
+}
+
+#[test]
+fn superseded_records_are_archived_on_the_next_run() {
+    let mut store = Store::open_in_memory().unwrap();
+    let old = make_record(
+        &mut store,
+        "Old rule",
+        "The old rule.",
+        "global",
+        Status::Outdated,
+        Vec::new(),
+        at(T0),
+        None,
+    );
+    let current = make_record(
+        &mut store,
+        "New rule",
+        "The new rule.",
+        "global",
+        Status::Unverified,
+        Vec::new(),
+        at(T0),
+        None,
+    );
+    let mut state = current.state.clone();
+    state.links.push(Link {
+        link_type: crate::model::SUPERSEDES.to_string(),
+        target: old.id.clone(),
+    });
+    store
+        .write_version(
+            &current.id,
+            current.version,
+            state,
+            &Change {
+                action: Action::Link,
+                device: None,
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    let now = t_run();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [now.to_string()],
+        )
+        .unwrap();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|_| "{}".to_string());
+
+    let old = load_record(&store.conn, &old.id, None).unwrap().unwrap();
+    assert_eq!(old.state.status, Status::Archived);
+    assert!(old.state.links.is_empty());
+    let run_id: i64 = store
+        .conn
+        .query_row("SELECT MAX(job_id) FROM consolidation_runs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let changes = super::change_views(&store.conn, run_id).unwrap();
+    assert!(changes.iter().any(|change| {
+        change.record == old.id
+            && change
+                .operations
+                .iter()
+                .any(|operation| operation.op == "superseded")
+    }));
+}
+
+fn raw_record(
+    store: &Store,
+    id: &str,
+    title: &str,
+    status: Status,
+    valid_until: Option<Timestamp>,
+    created_at: Timestamp,
+    sources: &[Source],
+) {
+    let created = created_at.to_string();
+    let sources = serde_json::to_string(sources).unwrap();
+    let links = "[]";
+    let until = valid_until.map(|until| until.to_string());
+    store
+        .conn
+        .execute(
+            "INSERT INTO records (id, version, kind, title, title_norm, scope, status,
+                                  valid_from, valid_until, created_at, updated_at)
+             VALUES (?1, 1, 'fact', ?2, ?3, 'global', ?4, NULL, ?5, ?6, ?6)",
+            params![
+                id,
+                title,
+                crate::model::normalize_key(title),
+                status.as_str(),
+                until,
+                created
+            ],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO record_versions (record_id, version, kind, title, body, aliases, scope,
+                                          status, valid_from, valid_until, sources, links,
+                                          created_at, device, action, restored_from)
+             VALUES (?1, 1, 'fact', ?2, ?3, '[]', 'global', ?4, NULL, ?5, ?6, ?7, ?8, NULL, 'add', NULL)",
+            params![id, title, format!("body of {title}"), status.as_str(), until, sources, links, created],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO records_fts (rowid, title, aliases, body)
+             SELECT seq, title, '', ?2 FROM records WHERE id = ?1",
+            params![id, format!("body of {title}")],
+        )
+        .unwrap();
+}
+
+fn raw_link(store: &Store, from: &str, link_type: &str, to: &str) {
+    store
+        .conn
+        .execute(
+            "INSERT INTO links (from_id, link_type, to_id) VALUES (?1, ?2, ?3)",
+            params![from, link_type, to],
+        )
+        .unwrap();
+}
+
+fn report_of(store: &Store, run: i64) -> StoredReport {
+    let text: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT report FROM consolidation_runs WHERE job_id = ?1",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&text.unwrap_or_else(|| "{}".to_string())).unwrap()
+}
+
+fn cursors(store: &Store) -> (String, String, String, String) {
+    store
+        .conn
+        .query_row(
+            "SELECT expire_after, settle_after, unused_after, superseded_after
+             FROM consolidation_state WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+}
+
+fn apply_now(store: &Store, now: Timestamp, budget: usize) -> i64 {
+    let now_text = now.to_string();
+    store
+        .conn
+        .execute(
+            "INSERT INTO jobs (job_type, state, order_at, step, progress, created_at, updated_at)
+             VALUES ('consolidation', 'pending', ?1, 'review', '{}', ?1, ?1)",
+            [&now_text],
+        )
+        .unwrap();
+    let run = store.conn.last_insert_rowid();
+    store
+        .conn
+        .execute(
+            "INSERT INTO consolidation_runs (job_id, trigger, created_at) VALUES (?1, 'manual', ?2)",
+            params![run, now_text],
+        )
+        .unwrap();
+    let row = crate::store::jobs::load_job(&store.conn, run)
+        .unwrap()
+        .unwrap();
+    let mut progress = ConsolidationProgress::start(90);
+    progress.bound = true;
+    let transaction = store.conn.unchecked_transaction().unwrap();
+    super::apply_run(&transaction, &row, &mut progress, now, budget).unwrap();
+    transaction.commit().unwrap();
+
+    run
+}
+
+fn status_of(store: &Store, id: &str) -> Status {
+    load_record(&store.conn, id, None)
+        .unwrap()
+        .unwrap()
+        .state
+        .status
+}
+
+#[test]
+fn sweeps_progress_with_a_small_budget() {
+    let store = Store::open_in_memory().unwrap();
+    let sources_a = session_source("a", "2026-09-01T00:00:00Z");
+    let sources_b = session_source("b", "2026-09-02T00:00:00Z");
+    let sources_c = session_source("c", "2026-09-01T00:00:00Z");
+    let sources_d = session_source("d", "2026-09-03T00:00:00Z");
+    for (id, title, status) in [
+        ("aaaaaaaaaa", "Unresolved A", Status::Conflict),
+        ("bbbbbbbbbb", "Unresolved B", Status::Conflict),
+        ("cccccccccc", "Settled C", Status::Conflict),
+        ("dddddddddd", "Settled D", Status::Conflict),
+    ] {
+        let sources: &[Source] = match id {
+            "aaaaaaaaaa" => &[],
+            "bbbbbbbbbb" => &[],
+            "cccccccccc" => std::slice::from_ref(&sources_c),
+            _ => std::slice::from_ref(&sources_d),
+        };
+        raw_record(&store, id, title, status, None, at(T0), sources);
+    }
+    raw_link(
+        &store,
+        "aaaaaaaaaa",
+        crate::model::CONFLICTS_WITH,
+        "bbbbbbbbbb",
+    );
+    raw_link(
+        &store,
+        "cccccccccc",
+        crate::model::CONFLICTS_WITH,
+        "dddddddddd",
+    );
+    let _ = (&sources_a, &sources_b);
+    let used = t_run() - Duration::from_secs(24 * 60 * 60);
+    for id in ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd"] {
+        store
+            .conn
+            .execute(
+                "INSERT INTO record_usage (record_id, search_hits, gets, related_hits, first_used_at, last_used_at)
+                 VALUES (?1, 1, 0, 0, ?2, ?2)",
+                params![id, used.to_string()],
+            )
+            .unwrap();
+    }
+    for (id, title) in [
+        ("eeeeeeeeee", "Expired E"),
+        ("ffffffffff", "Expired F"),
+        ("gggggggggg", "Expired G"),
+    ] {
+        raw_record(
+            &store,
+            id,
+            title,
+            Status::Unverified,
+            Some(at("2026-09-10T00:00:00Z")),
+            at(T0),
+            &[],
+        );
+    }
+    for (id, title) in [
+        ("hhhhhhhhhh", "Unused H"),
+        ("iiiiiiiiii", "Unused I"),
+        ("jjjjjjjjjj", "Unused J"),
+    ] {
+        raw_record(&store, id, title, Status::Unverified, None, at(T0), &[]);
+    }
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let run = apply_now(&store, now, 8);
+
+    let report = report_of(&store, run);
+    assert_eq!(
+        report.sweeps_unfinished,
+        vec![
+            "expire".to_string(),
+            "settle".to_string(),
+            "unused".to_string()
+        ]
+    );
+    assert_eq!(status_of(&store, "eeeeeeeeee"), Status::Outdated);
+    assert_eq!(status_of(&store, "ffffffffff"), Status::Outdated);
+    assert_eq!(status_of(&store, "gggggggggg"), Status::Unverified);
+    assert_eq!(status_of(&store, "hhhhhhhhhh"), Status::Archived);
+    assert_eq!(status_of(&store, "iiiiiiiiii"), Status::Archived);
+    assert_eq!(status_of(&store, "jjjjjjjjjj"), Status::Unverified);
+    assert_eq!(status_of(&store, "aaaaaaaaaa"), Status::Conflict);
+    assert_eq!(status_of(&store, "bbbbbbbbbb"), Status::Conflict);
+    assert_eq!(status_of(&store, "cccccccccc"), Status::Conflict);
+    let (_, settle_cursor, _, _) = cursors(&store);
+    assert!(
+        settle_cursor.as_str() < "cccccccccc",
+        "the deferred group's representative is behind the cursor"
+    );
+
+    apply_now(&store, now, 8);
+    assert_eq!(status_of(&store, "gggggggggg"), Status::Outdated);
+    assert_eq!(status_of(&store, "jjjjjjjjjj"), Status::Archived);
+    assert_eq!(status_of(&store, "cccccccccc"), Status::Outdated);
+    assert_eq!(status_of(&store, "dddddddddd"), Status::Unverified);
+
+    apply_now(&store, now, 8);
+    let (expire, settle, unused, superseded) = cursors(&store);
+    assert_eq!(
+        (
+            expire.as_str(),
+            settle.as_str(),
+            unused.as_str(),
+            superseded.as_str()
+        ),
+        ("", "", "", "")
+    );
+}
+
+#[test]
+fn a_conflict_group_larger_than_the_share_is_taken_whole() {
+    let store = Store::open_in_memory().unwrap();
+    let ids = ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"];
+    for (index, id) in ids.iter().enumerate() {
+        let source = session_source(
+            &format!("claim {index}"),
+            &format!("2026-09-0{}T00:00:00Z", index + 1),
+        );
+        raw_record(
+            &store,
+            id,
+            &format!("Group {index}"),
+            Status::Conflict,
+            None,
+            at(T0),
+            std::slice::from_ref(&source),
+        );
+    }
+    raw_link(
+        &store,
+        "aaaaaaaaaa",
+        crate::model::CONFLICTS_WITH,
+        "bbbbbbbbbb",
+    );
+    raw_link(
+        &store,
+        "bbbbbbbbbb",
+        crate::model::CONFLICTS_WITH,
+        "cccccccccc",
+    );
+    let used = t_run() - Duration::from_secs(24 * 60 * 60);
+    for id in ids {
+        store
+            .conn
+            .execute(
+                "INSERT INTO record_usage (record_id, search_hits, gets, related_hits, first_used_at, last_used_at)
+                 VALUES (?1, 1, 0, 0, ?2, ?2)",
+                params![id, used.to_string()],
+            )
+            .unwrap();
+    }
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    apply_now(&store, now, 8);
+
+    assert_eq!(status_of(&store, "aaaaaaaaaa"), Status::Outdated);
+    assert_eq!(status_of(&store, "bbbbbbbbbb"), Status::Outdated);
+    assert_eq!(status_of(&store, "cccccccccc"), Status::Unverified);
+}
+
+#[test]
+fn settle_group_is_examined_at_its_lowest_conflict_member() {
+    let store = Store::open_in_memory().unwrap();
+    raw_record(
+        &store,
+        "aaaaaaaaaa",
+        "Confirmed side",
+        Status::Conflict,
+        None,
+        at(T0),
+        &[session_source("a", "2026-09-01T00:00:00Z")],
+    );
+    raw_record(
+        &store,
+        "bbbbbbbbbb",
+        "Conflict side",
+        Status::Conflict,
+        None,
+        at(T0),
+        &[session_source("b", "2026-09-02T00:00:00Z")],
+    );
+    raw_link(
+        &store,
+        "aaaaaaaaaa",
+        crate::model::CONFLICTS_WITH,
+        "bbbbbbbbbb",
+    );
+    let now = t_run();
+    let transaction = store.conn.unchecked_transaction().unwrap();
+    transaction
+        .execute(
+            "UPDATE records SET status = 'confirmed' WHERE id = 'aaaaaaaaaa'",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "UPDATE record_versions SET status = 'confirmed' WHERE record_id = 'aaaaaaaaaa'",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute("UPDATE records SET version = 2 WHERE id = 'aaaaaaaaaa'", [])
+        .unwrap();
+    let owner_source = serde_json::to_string(&vec![Source::Owner {
+        note: None,
+        added_at: now,
+    }])
+    .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO record_versions (record_id, version, kind, title, body, aliases, scope,
+                                          status, valid_from, valid_until, sources, links,
+                                          created_at, device, action, restored_from)
+             SELECT record_id, 2, kind, title, body, aliases, scope, 'confirmed', valid_from,
+                    valid_until, ?2, links, ?1, NULL, 'confirm', NULL
+             FROM record_versions WHERE record_id = 'aaaaaaaaaa' AND version = 1",
+            params![now.to_string(), owner_source],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [now.to_string()],
+        )
+        .unwrap();
+    apply_now(&store, now, 8);
+
+    assert_eq!(status_of(&store, "aaaaaaaaaa"), Status::Confirmed);
+    assert_eq!(status_of(&store, "bbbbbbbbbb"), Status::Outdated);
+}
+
+#[test]
+fn cut_record_is_never_archived_as_trivial() {
+    let mut store = Store::open_in_memory().unwrap();
+    let long_body = format!("{}the important end", "x".repeat(BODY_CUT + 10));
+    let record = make_record(
+        &mut store,
+        "Long record",
+        &long_body,
+        "global",
+        Status::Unverified,
+        Vec::new(),
+        at(T0),
+        None,
+    );
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let row = crate::store::jobs::load_job(&store.conn, run)
+        .unwrap()
+        .unwrap();
+    let mut progress = ConsolidationProgress::start(90);
+    progress.bound = true;
+    progress.proposals.push(Proposal {
+        input: ItemInput::Record(record.id.clone()),
+        op: Op::Trivial {
+            record: record.id.clone(),
+        },
+        bases: vec![Base {
+            id: record.id.clone(),
+            key: crate::consolidate::claim_key(&record.state),
+            cut: false,
+        }],
+        reason: "not important".to_string(),
+    });
+    let transaction = store.conn.unchecked_transaction().unwrap();
+    super::apply_run(&transaction, &row, &mut progress, now, 1000).unwrap();
+    transaction.commit().unwrap();
+
+    assert_eq!(status_of(&store, &record.id), Status::Unverified);
+    let report = report_of(&store, run);
+    assert!(
+        report.notes.iter().any(|note| note.contains("part of it")),
+        "{:?}",
+        report.notes
+    );
+}
+
+fn seed_input(store: &mut Store, id: &str, record_ids: &[String]) {
+    seed_session(
+        store,
+        id,
+        None,
+        &[(Author::Assistant, Some(at(T0)), "seed turn")],
+    );
+    let seq: i64 = store
+        .conn
+        .query_row(
+            "SELECT seq FROM sessions WHERE native_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO jobs (job_type, state, session_seq, from_turn, to_turn, order_at, step,
+                               progress, created_at, updated_at, finished_at)
+             VALUES ('extraction', 'done', ?1, 0, 1, ?2, 'extract', '{}', ?2, ?2, ?2)",
+            params![seq, T0],
+        )
+        .unwrap();
+    let job = store.conn.last_insert_rowid();
+    store
+        .conn
+        .execute(
+            "INSERT INTO session_summaries (session_seq, summary, through_turn, record_ids, job_id, updated_at)
+             VALUES (?1, 'summary', 1, ?2, ?3, ?4)",
+            params![seq, serde_json::to_string(record_ids).unwrap(), job, T0],
+        )
+        .unwrap();
+}
+
+#[test]
+fn inputs_are_consumed_once_and_capped() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut records = Vec::new();
+    for index in 0..5 {
+        records.push(
+            make_record(
+                &mut store,
+                &format!("Input record {index}"),
+                &format!("body {index}"),
+                "global",
+                Status::Unverified,
+                Vec::new(),
+                at(T0),
+                None,
+            )
+            .id,
+        );
+    }
+    for (index, id) in records.iter().enumerate() {
+        seed_input(&mut store, &format!("s{index}"), std::slice::from_ref(id));
+    }
+    let now = t_run();
+    let mut progress = ConsolidationProgress::start(90);
+    super::bind(&store.conn, &mut progress, now, 3, 4).unwrap();
+    assert_eq!(progress.inputs.len(), 3);
+    assert_eq!(progress.left.jobs, 2);
+    for input in &progress.inputs {
+        store
+            .conn
+            .execute(
+                "INSERT INTO consolidation_inputs (extraction_job, run_job) VALUES (?1, 1)",
+                [input],
+            )
+            .unwrap();
+    }
+    let mut second = ConsolidationProgress::start(90);
+    super::bind(&store.conn, &mut second, now, 3, 4).unwrap();
+    assert_eq!(second.inputs.len(), 2);
+
+    let mut store = Store::open_in_memory().unwrap();
+    let mut sizes = Vec::new();
+    for (index, count) in [3usize, 2, 1].into_iter().enumerate() {
+        let mut ids = Vec::new();
+        for item in 0..count {
+            ids.push(
+                make_record(
+                    &mut store,
+                    &format!("Aggregate {index} {item}"),
+                    "body",
+                    "global",
+                    Status::Unverified,
+                    Vec::new(),
+                    at(T0),
+                    None,
+                )
+                .id,
+            );
+        }
+        seed_input(&mut store, &format!("agg{index}"), &ids);
+        sizes.push(ids);
+    }
+    let mut first = ConsolidationProgress::start(90);
+    super::bind(&store.conn, &mut first, t_run(), 10, 4).unwrap();
+    assert_eq!(first.inputs.len(), 1);
+    assert_eq!(first.records.len(), 3);
+
+    let mut store = Store::open_in_memory().unwrap();
+    let mut ids = Vec::new();
+    for item in 0..6 {
+        ids.push(
+            make_record(
+                &mut store,
+                &format!("Large {item}"),
+                "body",
+                "global",
+                Status::Unverified,
+                Vec::new(),
+                at(T0),
+                None,
+            )
+            .id,
+        );
+    }
+    seed_input(&mut store, "large", &ids);
+    let mut progress = ConsolidationProgress::start(90);
+    super::bind(&store.conn, &mut progress, t_run(), 10, 4).unwrap();
+    assert_eq!(progress.records.len(), 6, "the first job is never cut");
+    let _ = sizes;
+}
+
+#[test]
+fn apply_error_fails_the_run_and_frees_the_queue() {
+    let mut store = Store::open_in_memory().unwrap();
+    make_record(
+        &mut store,
+        "Expired record",
+        "body",
+        "global",
+        Status::Unverified,
+        Vec::new(),
+        at(T0),
+        Some(at("2026-09-10T00:00:00Z")),
+    );
+    seed_session(
+        &mut store,
+        "pending",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "new turn")],
+    );
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER boom BEFORE INSERT ON record_versions
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+
+    let step = store
+        .claim_step("worker", &offers(), &settings(), now)
+        .unwrap()
+        .expect("the extraction step is still claimable");
+    assert_eq!(step.step, "extract");
+
+    let (state, error) = run_state(&store, run);
+    assert_eq!(state, "failed");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("apply failed:"), "{error}");
+    assert!(error.contains("boom"), "{error}");
+    let version: i64 = store
+        .conn
+        .query_row("SELECT version FROM records LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+}
+
+#[test]
+fn replace_import_leaves_run_progress_alone() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy notes")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    let record = record_by_title(&store, "Deploy cadence");
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "review");
+
+    let history = store.record_history(&record.id).unwrap().unwrap();
+    let counts = store.import_histories(vec![Ok(history)], true).unwrap();
+    assert_eq!(counts.records, 1);
+
+    let error = store
+        .submit_step(step.job, &step.lease, "{}", &settings, now)
+        .unwrap_err();
+    assert!(matches!(error, StoreError::LeaseLost(_)), "{error:?}");
+    let progress_text: String = store
+        .conn
+        .query_row("SELECT progress FROM jobs WHERE id = ?1", [run], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(serde_json::from_str::<ConsolidationProgress>(&progress_text).is_ok());
+
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "review");
+    store
+        .submit_step(step.job, &step.lease, "{}", &settings, now)
+        .unwrap();
+}
+
+#[test]
+fn claim_priority_runs_consolidation_before_extraction() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy notes")],
+        &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+        at(T0),
+    );
+    seed_session(
+        &mut store,
+        "pending",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "another turn")],
+    );
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+
+    let step = store
+        .claim_step("worker", &offers(), &settings(), now)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(step.job_type, "consolidation");
+    assert_eq!(step.step, "review");
+}
+
+#[test]
+fn unroutable_run_leaves_extraction_claims_unchanged() {
+    let mut store = Store::open_in_memory().unwrap();
+    seed_session(
+        &mut store,
+        "pending",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "a turn")],
+    );
+    let now = t_run();
+    let settings = settings_with_routes(&[("consolidation", "big")]);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let small = vec![ProviderOffer {
+        name: "small".to_string(),
+        max_input_chars: 32_000,
+    }];
+
+    let step = store
+        .claim_step("worker", &small, &settings, now)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(step.job_type, "extraction");
+    assert_eq!(step.step, "extract");
+    assert_eq!(run_state(&store, run).0, "pending");
+}
+
+#[test]
+fn check_proposals_queue_one_open_check_per_record() {
+    let mut store = Store::open_in_memory().unwrap();
+    let record = make_record(
+        &mut store,
+        "API port",
+        "The API listens on port 7878.",
+        "github.com/acme/api",
+        Status::Unverified,
+        Vec::new(),
+        at(T0),
+        None,
+    );
+    seed_input(
+        &mut store,
+        "check-input-1",
+        std::slice::from_ref(&record.id),
+    );
+    let now = t_run();
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [now.to_string()],
+        )
+        .unwrap();
+    let answer = |step: &ClaimedStep| {
+        if step.step != "review" {
+            return "{}".to_string();
+        }
+        let message: Value = serde_json::from_str(&step.prompt).unwrap();
+        let handle = message["items"][0]["record"]["handle"].clone();
+        json!({"checks": [{"record": handle, "terms": ["7878"], "paths": ["config.toml"],
+                            "reason": "the port is in the config"}]})
+        .to_string()
+    };
+    let (first, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &answer);
+    let jobs: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE job_type = 'repo_check'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(jobs, 1);
+    let job_record: Option<String> = store
+        .conn
+        .query_row(
+            "SELECT record_id FROM jobs WHERE job_type = 'repo_check'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(job_record, Some(record.id.clone()));
+
+    seed_input(
+        &mut store,
+        "check-input-2",
+        std::slice::from_ref(&record.id),
+    );
+    let (second, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &answer);
+    let jobs: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE job_type = 'repo_check'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(jobs, 1, "a second open check was queued");
+    let report = report_of(&store, second);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("already open")),
+        "{:?}",
+        report.notes
+    );
+    let _ = first;
+}
+
+#[test]
+fn previous_schema_upgrades_with_consolidation_tables() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ck.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        run_migrations(&conn, &schema::MIGRATIONS[..schema::MIGRATIONS.len() - 1]).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (job_type, state, order_at, step, progress, created_at, updated_at)
+             VALUES ('extraction', 'done', '2026-12-01T00:00:00Z', 'extract',
+                     '{\"next_turn\":1}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE usage_state SET generation = 3 WHERE id = 1", [])
+            .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+
+    let version: i64 = store
+        .conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, schema::MIGRATIONS.len() as i64);
+    for table in [
+        "consolidation_runs",
+        "consolidation_inputs",
+        "consolidation_changes",
+        "consolidation_state",
+        "schedules",
+    ] {
+        let count: i64 = store
+            .conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(count <= 1, "{table} has rows");
+    }
+    let (generation, since): (i64, String) = store
+        .conn
+        .query_row(
+            "SELECT usage_generation, usage_since FROM consolidation_state WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(generation, 3);
+    let since: Timestamp = since.parse().unwrap();
+    let now = Timestamp::now();
+    assert!(since >= now - Duration::from_secs(5) && since <= now + Duration::from_secs(5));
+    assert_eq!(
+        cursors(&store),
+        ("".into(), "".into(), "".into(), "".into())
+    );
+}
+
+#[test]
+fn open_consolidation_and_repo_checks_are_unique() {
+    let store = Store::open_in_memory().unwrap();
+
+    insert_job(&store, "consolidation", "pending", None);
+    let second = store.conn.execute(
+        "INSERT INTO jobs (job_type, state, order_at, step, progress, created_at, updated_at)
+         VALUES ('consolidation', 'running', '2026-12-01T00:00:00Z', 'review', '{}',
+                 '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+        [],
+    );
+    assert!(second.is_err());
+    insert_job(&store, "consolidation", "done", None);
+
+    insert_job(&store, "repo_check", "pending", Some("0123456789"));
+    let second = store.conn.execute(
+        "INSERT INTO jobs (job_type, state, order_at, step, progress, created_at, updated_at, record_id)
+         VALUES ('repo_check', 'pending', '2026-12-01T00:00:00Z', 'gather', '{}',
+                 '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '0123456789')",
+        [],
+    );
+    assert!(second.is_err());
+    insert_job(&store, "repo_check", "done", Some("0123456789"));
+}

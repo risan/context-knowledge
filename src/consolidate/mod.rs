@@ -86,6 +86,10 @@ pub struct Batch {
     pub kind: BatchKind,
     pub handles: BTreeMap<String, Base>,
     pub items: Vec<BatchItem>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub start_record: usize,
 }
 
 impl Batch {
@@ -183,6 +187,7 @@ pub struct ConsolidationProgress {
     pub answers: Vec<Answer>,
     pub gaps: Vec<usize>,
     pub notes: Vec<String>,
+    pub conflicts: Vec<String>,
     pub invalid: i64,
     pub recomputes: i64,
     pub redos: i64,

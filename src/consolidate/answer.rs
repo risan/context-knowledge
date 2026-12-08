@@ -683,6 +683,8 @@ mod tests {
             kind: BatchKind::Review,
             handles,
             items,
+            prompt: String::new(),
+            start_record: 0,
         }
     }
 
@@ -745,6 +747,8 @@ mod tests {
                     handles: vec!["r5".to_string(), "r6".to_string()],
                 },
             ],
+            prompt: String::new(),
+            start_record: 0,
         };
         let all = reviews(&[a, a2, conflict, repo, other, cut]);
         let answer = json!({
@@ -805,6 +809,8 @@ mod tests {
                 input: ItemInput::Query(3),
                 handles: vec!["q1".to_string()],
             }],
+            prompt: String::new(),
+            start_record: 0,
         };
         let answer = json!({"queries": [
             {"query": "q1", "searches": ["one", "two", "three", "four", "five", "six"]},
@@ -838,6 +844,8 @@ mod tests {
                 input: ItemInput::Query(0),
                 handles: vec!["q1".to_string(), "r1".to_string()],
             }],
+            prompt: String::new(),
+            start_record: 0,
         };
         let good =
             json!({"answers": [{"query": "q1", "record": "r1", "reason": "fits"}]}).to_string();

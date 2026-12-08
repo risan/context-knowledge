@@ -1403,6 +1403,8 @@ pub fn parse_providers(
 struct RawJobSettings {
     extraction: Option<String>,
     correction: Option<String>,
+    consolidation: Option<String>,
+    repo_check: Option<String>,
     settle_minutes: Option<i64>,
     poll_secs: Option<u64>,
     step_timeout_secs: Option<u64>,
@@ -1432,6 +1434,21 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
             ));
         }
         settings.routes.insert("correction".to_string(), route);
+    }
+    for (job_type, route) in [
+        ("consolidation", raw.consolidation),
+        ("repo_check", raw.repo_check),
+    ] {
+        let Some(route) = route else {
+            continue;
+        };
+        if !valid_provider_name(&route) {
+            return Err(format!(
+                "invalid [jobs] {job_type} in {}: {route:?} is not a provider name",
+                path.display()
+            ));
+        }
+        settings.routes.insert(job_type.to_string(), route);
     }
     if let Some(settle) = raw.settle_minutes {
         if !(0..=10_080).contains(&settle) {
@@ -1760,6 +1777,25 @@ mod provider_tests {
         assert_eq!(
             config.jobs.routes.get("extraction").map(String::as_str),
             Some("claude")
+        );
+    }
+
+    #[test]
+    fn jobs_routes_accept_consolidation_and_repo_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(
+            temp.path(),
+            "[jobs]\nconsolidation = \"fake\"\nrepo_check = \"other\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.jobs.routes.get("consolidation").map(String::as_str),
+            Some("fake")
+        );
+        assert_eq!(
+            config.jobs.routes.get("repo_check").map(String::as_str),
+            Some("other")
         );
     }
 

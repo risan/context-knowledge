@@ -6,7 +6,9 @@ Branch: feat/consolidation in /home/risan/code/context-knowledge/.claude/worktre
 Builder: deepseek (implementer)
 
 ## Steps
-- (in progress)
+- S1 — e6e5a95 — Schema, actions and table classes
+- S2 — 1774e97 — Pure consolidation rules, prompts and answer parsing
+- S3 — pending — A run in the queue: bind, review, expand, answer, apply
 
 ## Deviations
 

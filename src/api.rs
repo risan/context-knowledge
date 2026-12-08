@@ -537,6 +537,73 @@ pub struct GapView {
     pub last_at: Timestamp,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub run: i64,
+    pub trigger: String,
+    pub state: JobState,
+    pub created_at: Timestamp,
+    pub applied_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
+    pub changes: i64,
+    pub reverted: i64,
+    pub gaps: i64,
+    pub checks: i64,
+    pub conflicts: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationView {
+    pub op: String,
+    pub reason: String,
+    pub evidence: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertedView {
+    pub at: Timestamp,
+    pub by: String,
+    pub version: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeView {
+    pub seq: i64,
+    pub record: String,
+    pub title: String,
+    pub from_version: Option<i64>,
+    pub to_version: i64,
+    pub operations: Vec<OperationView>,
+    pub created_at: Timestamp,
+    pub reverted: Option<RevertedView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckView {
+    pub job: i64,
+    pub record: String,
+    pub repo: String,
+    pub state: JobState,
+    pub step: String,
+    pub outcome: Option<String>,
+    pub commit: Option<String>,
+    pub reason: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReportView {
+    pub summary: RunSummary,
+    pub inputs: crate::consolidate::InputCounts,
+    pub changes: Vec<ChangeView>,
+    pub gaps: Vec<GapView>,
+    pub checks: Vec<CheckView>,
+    pub conflicts: Vec<String>,
+    pub notes: Vec<String>,
+    pub invalid: i64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobCounts {
     pub pending: i64,
