@@ -3868,6 +3868,47 @@ fn frozen_conflict_records_do_not_hold_the_settle_cursor() {
 }
 
 #[test]
+fn a_settle_with_sub_second_evidence_can_be_reverted() {
+    let mut store = Store::open_in_memory().unwrap();
+    let older = session_source("the cache TTL is 60 s", "2026-09-01T00:00:00.250Z");
+    let newer = session_source("the cache TTL is 90 s", "2026-09-02T00:00:00.750Z");
+    raw_record(
+        &store,
+        "aaaaaaaaaa",
+        "Cache TTL 60",
+        Status::Conflict,
+        None,
+        at(T0),
+        std::slice::from_ref(&older),
+    );
+    raw_record(
+        &store,
+        "bbbbbbbbbb",
+        "Cache TTL 90",
+        Status::Conflict,
+        None,
+        at(T0),
+        std::slice::from_ref(&newer),
+    );
+    raw_link(
+        &store,
+        "aaaaaaaaaa",
+        crate::model::CONFLICTS_WITH,
+        "bbbbbbbbbb",
+    );
+    let now = t_run();
+    let run = apply_now(&store, now, 1_000);
+    assert_eq!(status_of(&store, "aaaaaaaaaa"), Status::Outdated);
+
+    let outcome = store
+        .revert_consolidation(run, None, "laptop", now)
+        .unwrap();
+
+    assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+    assert_eq!(status_of(&store, "aaaaaaaaaa"), Status::Conflict);
+}
+
+#[test]
 fn settle_does_not_load_sides_that_are_not_current() {
     let store = Store::open_in_memory().unwrap();
     conflict_chain(&store, &["aaaaaaaaaa", "bbbbbbbbbb"]);

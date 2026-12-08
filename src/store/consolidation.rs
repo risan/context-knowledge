@@ -2456,7 +2456,6 @@ fn apply_run(
             continue;
         }
         let from_fingerprint = state_fingerprint(&working.original);
-        let to_fingerprint = state_fingerprint(&working.state);
         let written = write_version_tx(
             conn,
             id,
@@ -2472,6 +2471,9 @@ fn apply_run(
         if !written {
             continue;
         }
+        // The write normalizes the state (whole-second times, trimmed text),
+        // so the revert guard compares against what was stored.
+        let to_fingerprint = written_fingerprint(conn, id)?;
         applier.seq += 1;
         applier.changes += 1;
         let operations = serde_json::to_string(&working.ops)
@@ -2936,6 +2938,14 @@ impl Store {
 
         Ok(outcome)
     }
+}
+
+/// The fingerprint of the head version just written for `id`.
+pub(crate) fn written_fingerprint(conn: &Connection, id: &str) -> Result<String, StoreError> {
+    let head = load_record(conn, id, None)?
+        .ok_or_else(|| StoreError::Data(format!("record {id} vanished after its write")))?;
+
+    Ok(state_fingerprint(&head.state))
 }
 
 fn rewind_batch(progress: &mut ConsolidationProgress, batch: &Batch) {

@@ -385,7 +385,6 @@ pub(crate) fn submit_repo_check(
         }
     }
     let from_fingerprint = state_fingerprint(&head.state);
-    let to_fingerprint = state_fingerprint(&state);
     let written = write_version_tx(
         conn,
         &progress.record,
@@ -399,6 +398,8 @@ pub(crate) fn submit_repo_check(
         now,
     )?;
     if written {
+        let to_fingerprint =
+            crate::store::consolidation::written_fingerprint(conn, &progress.record)?;
         let seq: i64 = conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM consolidation_changes WHERE run_job = ?1",
             [progress.run],
