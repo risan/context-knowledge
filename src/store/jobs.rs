@@ -1520,9 +1520,11 @@ impl Store {
             )));
         }
         // Only extraction progress carries `rejudges`; a correction resumes with
-        // a fresh recompute budget instead.
+        // a fresh recompute budget, and a consolidation run with a fresh redo
+        // budget, as `ck consolidate` gives it.
         let progress_reset = match row.job_type.as_str() {
             "correction" => "json_set(progress, '$.recomputes', 0)",
+            "consolidation" => "json_set(progress, '$.redos', 0)",
             _ => "json_set(progress, '$.rejudges', 0)",
         };
         transaction.execute(
