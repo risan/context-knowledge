@@ -179,6 +179,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/records/{id}/confirm", post(actions::confirm))
         .route("/records/{id}/restore", post(actions::restore))
+        .route("/records/{id}/corrections", post(actions::mark))
+        .route("/records/{id}/jobs/{job}/retry", post(actions::retry))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,

@@ -392,7 +392,7 @@ fn version_rows(id: &str, versions: &[VersionSummary]) -> Markup {
     }
 }
 
-fn job_outcome(id: &str, job: &CorrectionJob) -> Markup {
+fn job_outcome(id: &str, job: &CorrectionJob, csrf: &str) -> Markup {
     html! {
         @if let Some(stats) = &job.stats {
             @if stats["outcome"] == "applied" {
@@ -410,6 +410,42 @@ fn job_outcome(id: &str, job: &CorrectionJob) -> Markup {
         }
         @if let Some(error) = &job.last_error {
             p class="error" { (error) }
+        }
+        @if job.state == crate::api::JobState::Failed {
+            form method="post" action=(format!("/records/{id}/jobs/{}/retry", job.id)) {
+                input type="hidden" name="csrf" value=(csrf);
+                button type="submit" { "Retry" }
+            }
+        }
+    }
+}
+
+pub fn correction_form(head: &StoredRecord, csrf: &str) -> Markup {
+    let fingerprint = state_fingerprint(&head.state);
+    let lines = crate::correct::body_lines(&head.state.content.body);
+
+    html! {
+        form method="post" action=(format!("/records/{}/corrections", head.id)) {
+            input type="hidden" name="csrf" value=(csrf);
+            input type="hidden" name="base_version" value=(head.version);
+            input type="hidden" name="base_fingerprint" value=(fingerprint);
+            label {
+                input type="checkbox" name="title" value="1";
+                " the title"
+            }
+            table class="lines" {
+                tbody {
+                    @for (index, line) in lines.iter().enumerate() {
+                        tr {
+                            td class="check" { input type="checkbox" name="line" value=(index + 1); }
+                            td class="num" { (index + 1) }
+                            td class="pre" { (line) }
+                        }
+                    }
+                }
+            }
+            label { "What is wrong with the marked parts?" (textarea("note", "", 3)) }
+            button type="submit" { "Mark inaccurate" }
         }
     }
 }
@@ -474,6 +510,8 @@ pub fn record_body(session: &WebSession, page: &RecordPage<'_>) -> Markup {
         h2 { "Body" }
         (lines_table(&view.body))
         @if !showing_old {
+            h2 { "Mark lines inaccurate" }
+            (correction_form(page.head, &session.csrf))
             p { a href=(format!("/records/{id}/edit")) { "Edit this record" } }
             form method="post" action=(format!("/records/{id}/confirm")) {
                 input type="hidden" name="csrf" value=(session.csrf);
@@ -537,7 +575,7 @@ pub fn record_body(session: &WebSession, page: &RecordPage<'_>) -> Markup {
                         }
                         p { "Marked: " (marks_text(&job.progress.marks)) }
                         p { "Note: " (job.progress.note) }
-                        (job_outcome(id, job))
+                        (job_outcome(id, job, &session.csrf))
                     }
                 }
             }
@@ -724,5 +762,56 @@ pub fn edit_body(
             label { "Body" (textarea("body", &values.body, 12)) }
             button type="submit" { "Save" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Action, Change, RecordContent, RecordState};
+
+    #[test]
+    fn correction_form_binds_lines_and_fingerprint_to_one_state() {
+        let now: jiff::Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        let record = StoredRecord {
+            id: "0123456789".to_string(),
+            version: 3,
+            current_version: 3,
+            state: RecordState {
+                content: RecordContent {
+                    kind: "fact".to_string(),
+                    title: "Title".to_string(),
+                    body: "one\n<b>&\"\nthree".to_string(),
+                    aliases: Vec::new(),
+                    scope: "global".to_string(),
+                    valid_from: None,
+                    valid_until: None,
+                },
+                status: Status::Unverified,
+                sources: Vec::new(),
+                links: Vec::new(),
+            },
+            created_at: now,
+            updated_at: now,
+            change: Change {
+                action: Action::Add,
+                device: None,
+                restored_from: None,
+            },
+        };
+
+        let html = correction_form(&record, "csrf-value").0;
+
+        assert_eq!(html.matches("name=\"line\"").count(), 3);
+        assert!(html.contains("&lt;b&gt;&amp;&quot;"), "{html}");
+        assert!(html.contains("name=\"base_version\" value=\"3\""), "{html}");
+        assert!(html.contains("name=\"title\" value=\"1\""), "{html}");
+        assert!(
+            html.contains(&format!(
+                "name=\"base_fingerprint\" value=\"{}\"",
+                state_fingerprint(&record.state)
+            )),
+            "{html}"
+        );
     }
 }

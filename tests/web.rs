@@ -131,7 +131,7 @@ struct Protected {
     fields: Vec<(&'static str, String)>,
 }
 
-fn protected_routes(id: &str, _job: i64) -> Vec<Protected> {
+fn protected_routes(id: &str, job: i64) -> Vec<Protected> {
     vec![
         Protected {
             method: "GET",
@@ -161,6 +161,16 @@ fn protected_routes(id: &str, _job: i64) -> Vec<Protected> {
         Protected {
             method: "POST",
             path: format!("/records/{id}/restore"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: format!("/records/{id}/corrections"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: format!("/records/{id}/jobs/{job}/retry"),
             fields: Vec::new(),
         },
         Protected {

@@ -3,8 +3,10 @@ mod common;
 use std::process::Output;
 
 use ck::correct::CORRECT_MARKER;
+use ck::model::{Action, Change};
 use common::provider::{FakeProvider, deepseek_config};
-use common::{TestServer, seed_record, wait_until};
+use common::web::{Web, WebResponse, ensure_owner_password, input_value, textarea_value};
+use common::{OWNER_PASSWORD, TestServer, seed_record, wait_until};
 use serde_json::{Value, json};
 
 const NOTE: &str = "the port is 8080, not 8000";
@@ -249,4 +251,415 @@ fn status_shows_a_failed_correction() {
         "{text}"
     );
     assert_eq!(server.store().get_record(&id).unwrap().unwrap().version, 1);
+}
+
+fn login(server: &TestServer) -> Web {
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    web
+}
+
+fn post_pairs(web: &Web, path: &str, pairs: &[(String, String)]) -> WebResponse {
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+
+    web.post(path, &refs)
+}
+
+fn marking_pairs(
+    page: &WebResponse,
+    lines: &[usize],
+    title: bool,
+    note: &str,
+) -> Vec<(String, String)> {
+    let mut pairs = vec![
+        ("csrf".to_string(), input_value(&page.body, "csrf")),
+        (
+            "base_version".to_string(),
+            input_value(&page.body, "base_version"),
+        ),
+        (
+            "base_fingerprint".to_string(),
+            input_value(&page.body, "base_fingerprint"),
+        ),
+        ("note".to_string(), note.to_string()),
+    ];
+    if title {
+        pairs.push(("title".to_string(), "1".to_string()));
+    }
+    for line in lines {
+        pairs.push(("line".to_string(), line.to_string()));
+    }
+
+    pairs
+}
+
+fn mark(web: &Web, id: &str, lines: &[usize], title: bool, note: &str) -> WebResponse {
+    let page = web.get(&format!("/records/{id}"));
+
+    post_pairs(
+        web,
+        &format!("/records/{id}/corrections"),
+        &marking_pairs(&page, lines, title, note),
+    )
+}
+
+fn web_edit(web: &Web, id: &str, body: &str) -> WebResponse {
+    let page = web.get(&format!("/records/{id}/edit"));
+    let pairs = vec![
+        ("kind".to_string(), input_value(&page.body, "kind")),
+        ("title".to_string(), input_value(&page.body, "title")),
+        ("scope".to_string(), input_value(&page.body, "scope")),
+        ("aliases".to_string(), textarea_value(&page.body, "aliases")),
+        (
+            "valid_from".to_string(),
+            input_value(&page.body, "valid_from"),
+        ),
+        (
+            "valid_until".to_string(),
+            input_value(&page.body, "valid_until"),
+        ),
+        ("body".to_string(), body.to_string()),
+        (
+            "base_version".to_string(),
+            input_value(&page.body, "base_version"),
+        ),
+        (
+            "base_fingerprint".to_string(),
+            input_value(&page.body, "base_fingerprint"),
+        ),
+        ("csrf".to_string(), input_value(&page.body, "csrf")),
+    ];
+
+    post_pairs(web, &format!("/records/{id}/edit"), &pairs)
+}
+
+fn api_record(server: &TestServer, id: &str, version: Option<i64>) -> Value {
+    let path = match version {
+        Some(version) => format!("/api/v1/records/{id}?version={version}"),
+        None => format!("/api/v1/records/{id}"),
+    };
+    let (status, body) = server.api("GET", &path, Some(server.token()), None);
+    assert_eq!(status, 200, "{body}");
+
+    serde_json::from_str(&body).unwrap()
+}
+
+fn wait_version(server: &TestServer, id: &str, version: i64) {
+    wait_until(40, "the record version", || {
+        server.store().get_record(id).unwrap().unwrap().version >= version
+    });
+}
+
+fn wait_job(server: &TestServer, id: &str, state: ck::api::JobState) {
+    wait_until(40, "the correction job state", || {
+        correction_jobs(server, id)
+            .iter()
+            .any(|job| job.state == state)
+    });
+}
+
+#[test]
+fn marking_two_lines_queues_a_correction_job() {
+    let fake = FakeProvider::start();
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(
+        &mut server.store(),
+        "Title",
+        "one\ntwo\nthree\nfour",
+        "global",
+    )
+    .id;
+    let web = login(&server);
+
+    let response = mark(&web, &id, &[2, 3], false, "these lines are wrong");
+
+    assert_eq!(response.status, 303);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/records/{id}?notice=queued").as_str())
+    );
+    let jobs = correction_jobs(&server, &id);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].progress.marks.runs, vec![(2, 3)]);
+    assert_eq!(jobs[0].progress.origin, ck::correct::Origin::Owner);
+    assert_eq!(jobs[0].progress.note, "these lines are wrong");
+}
+
+#[test]
+fn web_correction_applies_unverified_and_the_page_shows_the_difference() {
+    let fake = FakeProvider::start();
+    fake.on_with(CORRECT_MARKER, |user| {
+        answer_for(user, |_, _| "TWO\nTHREE".to_string(), None, false, None)
+    });
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(
+        &mut server.store(),
+        "Title",
+        "one\ntwo\nthree\nfour",
+        "global",
+    )
+    .id;
+    let web = login(&server);
+
+    assert_eq!(mark(&web, &id, &[2, 3], false, "wrong").status, 303);
+    wait_version(&server, &id, 2);
+    wait_job(&server, &id, ck::api::JobState::Done);
+
+    let view = api_record(&server, &id, None);
+    assert_eq!(view["status"], "unverified");
+    assert_eq!(view["body"], "one\nTWO\nTHREE\nfour");
+    assert_eq!(view["sources"].as_array().unwrap().len(), 1);
+
+    let page = web.get(&format!("/records/{id}"));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains(&format!("/records/{id}/diff?from=1&amp;to=2")),
+        "{}",
+        page.body
+    );
+    let diff = web.get(&format!("/records/{id}/diff?from=1&to=2"));
+    assert!(diff.body.contains("<del>two</del>"), "{}", diff.body);
+    assert!(diff.body.contains("<ins>TWO</ins>"), "{}", diff.body);
+}
+
+#[test]
+fn note_that_states_the_new_content_makes_it_confirmed() {
+    let fake = FakeProvider::start();
+    fake.on_with(CORRECT_MARKER, |user| {
+        answer_for(
+            user,
+            |_, _| "Deploys run on Mondays.".to_string(),
+            None,
+            true,
+            Some("deploys moved to Mondays"),
+        )
+    });
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(
+        &mut server.store(),
+        "Deploy day",
+        "Deploys run on Fridays.",
+        "global",
+    )
+    .id;
+    let web = login(&server);
+
+    assert_eq!(
+        mark(&web, &id, &[1], false, "deploys moved to Mondays").status,
+        303
+    );
+    wait_version(&server, &id, 2);
+
+    let view = api_record(&server, &id, None);
+    assert_eq!(view["status"], "confirmed");
+    assert_eq!(view["body"], "Deploys run on Mondays.");
+    assert!(view["sources"].as_array().unwrap().iter().any(|source| {
+        source["type"] == "owner" && source["note"] == "deploys moved to Mondays"
+    }));
+}
+
+#[test]
+fn failed_correction_leaves_the_record_and_offers_retry() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((
+        503,
+        r#"{"error":{"message":"unavailable"}}"#.to_string(),
+    )));
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(&mut server.store(), "Title", "one\ntwo", "global").id;
+    let web = login(&server);
+
+    assert_eq!(mark(&web, &id, &[2], false, "wrong").status, 303);
+    wait_job(&server, &id, ck::api::JobState::Failed);
+    let mut jobs = correction_jobs(&server, &id);
+    let job = jobs.remove(0);
+    assert_eq!(api_record(&server, &id, None)["version"], 1);
+    let page = web.get(&format!("/records/{id}"));
+    assert!(
+        page.body
+            .contains(&format!("/records/{id}/jobs/{}/retry", job.id)),
+        "{}",
+        page.body
+    );
+
+    fake.set_status(None);
+    fake.on_with(CORRECT_MARKER, |user| {
+        answer_for(user, |_, _| "TWO".to_string(), None, false, None)
+    });
+    let csrf = input_value(&page.body, "csrf");
+    let response = web.post(
+        &format!("/records/{id}/jobs/{}/retry", job.id),
+        &[("csrf", &csrf)],
+    );
+    assert_eq!(response.status, 303);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/records/{id}?notice=retried").as_str())
+    );
+    wait_version(&server, &id, 2);
+    assert_eq!(api_record(&server, &id, None)["body"], "one\nTWO");
+}
+
+#[test]
+fn owner_edit_during_a_correction_is_not_overwritten() {
+    let fake = FakeProvider::start();
+    fake.set_delay(std::time::Duration::from_secs(3));
+    fake.on_with(CORRECT_MARKER, |user| {
+        answer_for(user, |_, _| "TWO".to_string(), None, false, None)
+    });
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(
+        &mut server.store(),
+        "Title",
+        "one\ntwo\nthree\nfour",
+        "global",
+    )
+    .id;
+    let web = login(&server);
+
+    assert_eq!(mark(&web, &id, &[2], false, "wrong").status, 303);
+    wait_job(&server, &id, ck::api::JobState::Running);
+    let edit = web_edit(&web, &id, "one\ntwo\nthree\nFOUR");
+    assert_eq!(edit.status, 303, "{}", edit.body);
+    wait_version(&server, &id, 3);
+    wait_job(&server, &id, ck::api::JobState::Done);
+
+    let view = api_record(&server, &id, None);
+    assert_eq!(view["body"], "one\nTWO\nthree\nFOUR");
+    let second = api_record(&server, &id, Some(2));
+    assert_eq!(second["updated_by"]["device"], "@web");
+    assert_eq!(second["updated_by"]["action"], "edit");
+    let mut jobs = correction_jobs(&server, &id);
+    let job = jobs.remove(0);
+    assert_eq!(job.stats.as_ref().unwrap()["from_version"], 2);
+}
+
+#[test]
+fn owner_edit_of_the_marked_line_turns_the_correction_into_a_conflict() {
+    let fake = FakeProvider::start();
+    fake.set_delay(std::time::Duration::from_secs(3));
+    fake.on_with(CORRECT_MARKER, |user| {
+        answer_for(user, |_, _| "TWO".to_string(), None, false, None)
+    });
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(
+        &mut server.store(),
+        "Title",
+        "one\ntwo\nthree\nfour",
+        "global",
+    )
+    .id;
+    let web = login(&server);
+
+    assert_eq!(mark(&web, &id, &[2], false, "wrong").status, 303);
+    wait_job(&server, &id, ck::api::JobState::Running);
+    let edit = web_edit(&web, &id, "one\nTWO\nthree\nfour");
+    assert_eq!(edit.status, 303, "{}", edit.body);
+    wait_job(&server, &id, ck::api::JobState::Failed);
+
+    let view = api_record(&server, &id, None);
+    assert_eq!(view["version"], 2);
+    assert_eq!(view["body"], "one\nTWO\nthree\nfour");
+    let page = web.get(&format!("/records/{id}"));
+    assert!(page.body.contains("conflict:"), "{}", page.body);
+}
+
+#[test]
+fn stale_marking_is_refused() {
+    let fake = FakeProvider::start();
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(
+        &mut server.store(),
+        "Title",
+        "one\ntwo\nthree\nfour",
+        "global",
+    )
+    .id;
+    let web = login(&server);
+    let page = web.get(&format!("/records/{id}"));
+    let mut store = server.store();
+    let head = store.get_record(&id).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.content.body = "one\nTWO\nthree\nfour".to_string();
+    store
+        .write_version(
+            &id,
+            head.version,
+            state,
+            &Change {
+                action: Action::Edit,
+                device: Some("owner".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/corrections"),
+        &marking_pairs(&page, &[2], false, "wrong"),
+    );
+
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert!(correction_jobs(&server, &id).is_empty());
+}
+
+#[test]
+fn marking_after_a_replace_import_is_refused() {
+    let fake = FakeProvider::start();
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(
+        &mut server.store(),
+        "Title",
+        "one\ntwo\nthree\nfour",
+        "global",
+    )
+    .id;
+    let web = login(&server);
+    let page = web.get(&format!("/records/{id}"));
+    let mut store = server.store();
+    let mut history = store.record_history(&id).unwrap().unwrap();
+    history.versions.last_mut().unwrap().state.content.body = "four\nthree\ntwo\none".to_string();
+    store.import_histories(vec![Ok(history)], true).unwrap();
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/corrections"),
+        &marking_pairs(&page, &[2, 3], false, "wrong"),
+    );
+
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert!(correction_jobs(&server, &id).is_empty());
+}
+
+#[test]
+fn marking_nothing_is_refused() {
+    let fake = FakeProvider::start();
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    ensure_owner_password(&server);
+    let id = seed_record(&mut server.store(), "Title", "one\ntwo", "global").id;
+    let web = login(&server);
+    let page = web.get(&format!("/records/{id}"));
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/corrections"),
+        &marking_pairs(&page, &[], false, "wrong"),
+    );
+
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(correction_jobs(&server, &id).is_empty());
 }

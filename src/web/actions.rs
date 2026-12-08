@@ -3,8 +3,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use jiff::Timestamp;
 
+use crate::correct::{MarkRequest, Origin};
 use crate::model::{self, RecordContent};
 use crate::server::{AppState, run_store};
+use crate::store::StoreError;
+use crate::store::corrections::CorrectionRequest;
 use crate::store::web::{OwnerChange, OwnerOutcome};
 use crate::web::auth::WebSession;
 use crate::web::view::EditValues;
@@ -260,6 +263,89 @@ pub async fn restore(
             StatusCode::CONFLICT,
             "the record changed; reload it",
         )),
+        Err(error) => Err(WebError::from(error)),
+    }
+}
+
+pub async fn mark(
+    State(state): State<AppState>,
+    Extension(_session): Extension<WebSession>,
+    Extension(form): Extension<FormPairs>,
+    Path(id): Path<String>,
+) -> Result<Response, WebError> {
+    valid_id(&id)?;
+    let base_version = form_i64(&form, "base_version")?;
+    let base_fingerprint = form_string(&form, "base_fingerprint")?;
+    let mut lines = Vec::new();
+    for value in form.all("line") {
+        lines.push(
+            value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| WebError::new(StatusCode::BAD_REQUEST, "line must be a number"))?,
+        );
+    }
+    let title = form.one("title").is_some();
+    let note = form.one("note").unwrap_or("").to_string();
+
+    let wanted = id.clone();
+    let result = run_store(&state, move |store| {
+        store.enqueue_correction(
+            &CorrectionRequest {
+                record: wanted,
+                base_version,
+                base_fingerprint: Some(base_fingerprint),
+                marks: MarkRequest::Lines { title, lines },
+                note,
+                origin: Origin::Owner,
+            },
+            model::now(),
+        )
+    })
+    .await;
+
+    match result {
+        Ok(_) => Ok(notice_redirect(&id, Notice::Queued)),
+        Err(error) if error.body.error == "invalid" => {
+            Err(WebError::new(StatusCode::BAD_REQUEST, error.body.message))
+        }
+        Err(error) if error.body.error == "version_conflict" => Err(WebError::new(
+            StatusCode::CONFLICT,
+            "the record changed since you marked it; reload and mark again",
+        )),
+        Err(error) => Err(WebError::from(error)),
+    }
+}
+
+pub async fn retry(
+    State(state): State<AppState>,
+    Extension(_session): Extension<WebSession>,
+    Path((id, job)): Path<(String, i64)>,
+) -> Result<Response, WebError> {
+    valid_id(&id)?;
+    let wanted = id.clone();
+    let result = run_store(&state, move |store| {
+        let Some(correction) = store.correction_job(job)? else {
+            return Err(StoreError::NotFound(format!("no correction job {job}")));
+        };
+        if correction.progress.record != wanted {
+            return Err(StoreError::NotFound(format!(
+                "no correction job {job} of {wanted}"
+            )));
+        }
+
+        store.retry_job(job, model::now())
+    })
+    .await;
+
+    match result {
+        Ok(_) => Ok(notice_redirect(&id, Notice::Retried)),
+        Err(error) if error.status == StatusCode::NOT_FOUND => {
+            Err(WebError::new(StatusCode::NOT_FOUND, error.body.message))
+        }
+        Err(error) if error.body.error == "invalid" => {
+            Err(WebError::new(StatusCode::BAD_REQUEST, error.body.message))
+        }
         Err(error) => Err(WebError::from(error)),
     }
 }
