@@ -637,6 +637,12 @@ pub fn report_text(report: &RunReportView) -> String {
         report.summary.checks,
         report.summary.conflicts
     );
+    if !report.sweeps_unfinished.is_empty() {
+        text.push_str(&format!(
+            "unfinished sweeps: {}\n",
+            report.sweeps_unfinished.join(", ")
+        ));
+    }
     for change in &report.changes {
         text.push_str(&change_line(change));
         text.push('\n');

@@ -1658,3 +1658,41 @@ fn web_revert_needs_csrf() {
         before
     );
 }
+
+#[test]
+fn web_run_page_shows_unfinished_sweeps() {
+    let server = TestServer::start();
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Sweep change", "one", 1, run);
+    let report = json!({
+        "inputs": {
+            "jobs": 0, "sessions": 0, "records": 0, "jobs_left": 0,
+            "queries": 0, "queries_left": 0
+        },
+        "sweeps_unfinished": ["expire", "settle"],
+        "gaps": [],
+        "conflicts": [],
+        "notes": [],
+        "invalid": 0
+    });
+    rusqlite::Connection::open(server.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE consolidation_runs SET report = ?2 WHERE job_id = ?1",
+            rusqlite::params![run, report.to_string()],
+        )
+        .unwrap();
+    let mut web = Web::new(server.url());
+    web.login(OWNER_PASSWORD);
+
+    let page = html_page(&web, &format!("/consolidation/{run}"));
+
+    let line = "unfinished sweeps: expire, settle";
+    let line_at = page
+        .find(line)
+        .unwrap_or_else(|| panic!("no {line:?} in {page}"));
+    let summary_at = page
+        .find(&format!("Consolidation run {run}"))
+        .unwrap_or_else(|| panic!("no summary in {page}"));
+    assert!(summary_at < line_at, "the line is not after the summary");
+}

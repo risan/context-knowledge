@@ -602,6 +602,7 @@ pub struct CheckView {
 pub struct RunReportView {
     pub summary: RunSummary,
     pub inputs: crate::consolidate::InputCounts,
+    pub sweeps_unfinished: Vec<String>,
     pub changes: Vec<ChangeView>,
     pub gaps: Vec<GapView>,
     pub checks: Vec<CheckView>,

@@ -298,6 +298,7 @@ impl Store {
         Ok(Some(RunReportView {
             summary,
             inputs: stored.inputs,
+            sweeps_unfinished: stored.sweeps_unfinished,
             changes,
             gaps: stored.gaps,
             checks,

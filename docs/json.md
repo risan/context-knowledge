@@ -277,9 +277,10 @@ A run summary (`RunSummary`) has `run` (the job id), `trigger` (`schedule` or
 `conflicts` and `last_error`.
 
 A report (`RunReportView`) has `summary`, `inputs` (`jobs`, `sessions`,
-`records`, `jobs_left`, `queries`, `queries_left`), `changes`, `gaps`,
-`checks`, `conflicts`, `notes` and `invalid` (the number of dropped model
-entries).
+`records`, `jobs_left`, `queries`, `queries_left`), `sweeps_unfinished` (the
+deterministic sweeps a run's budget left for the next run: `expire`, `settle`,
+`unused`, `superseded`), `changes`, `gaps`, `checks`, `conflicts`, `notes` and
+`invalid` (the number of dropped model entries).
 
 A change (`ChangeView`) has `seq`, `record`, `title`, `from_version` (`null`
 for a created record), `to_version`, `operations`, `created_at` and `reverted`

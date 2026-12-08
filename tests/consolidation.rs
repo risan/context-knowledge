@@ -213,6 +213,59 @@ fn ck_consolidate_runs_and_reports_with_reason_and_evidence() {
     assert!(text.contains("contradiction"), "{text}");
 }
 
+fn set_unfinished_sweeps(server: &TestServer, run: i64, names: &[&str]) {
+    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT report FROM consolidation_runs WHERE job_id = ?1",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut report: Value = text
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_else(|| json!({}));
+    report["sweeps_unfinished"] = json!(names);
+    conn.execute(
+        "UPDATE consolidation_runs SET report = ?2 WHERE job_id = ?1",
+        rusqlite::params![run, report.to_string()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn report_shows_unfinished_sweeps() {
+    let fake = FakeProvider::start();
+    let server = fixture(&fake);
+    let root = server.root().to_path_buf();
+    let run = start_run(&server, &root);
+
+    let empty = report_json(&server, &root, Some(run));
+    assert_eq!(empty["sweeps_unfinished"], json!([]));
+    let text = server.ck(&root, &["consolidate", "report"]);
+    assert!(
+        !String::from_utf8_lossy(&text.stdout).contains("unfinished sweeps:"),
+        "a finished report printed an unfinished-sweeps line"
+    );
+
+    set_unfinished_sweeps(&server, run, &["expire", "settle"]);
+    let report = report_json(&server, &root, Some(run));
+    assert_eq!(report["sweeps_unfinished"], json!(["expire", "settle"]));
+
+    let text = server.ck(&root, &["consolidate", "report", &run.to_string()]);
+    assert_eq!(text.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&text.stdout);
+    let line = "unfinished sweeps: expire, settle";
+    let line_at = text
+        .find(line)
+        .unwrap_or_else(|| panic!("no {line:?} in {text}"));
+    let summary_at = text
+        .find(&format!("run {run} "))
+        .unwrap_or_else(|| panic!("no summary in {text}"));
+    assert!(summary_at < line_at, "the line is not after the summary");
+}
+
 #[test]
 fn ck_consolidate_revert_restores_prior_versions() {
     let fake = FakeProvider::start();

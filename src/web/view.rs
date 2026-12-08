@@ -820,6 +820,9 @@ pub fn consolidation_report(
             (report.summary.changes) " changes, " (report.summary.gaps) " gaps, "
             (report.summary.checks) " checks, " (report.summary.conflicts) " conflicts"
         }
+        @if !report.sweeps_unfinished.is_empty() {
+            p { "unfinished sweeps: " (report.sweeps_unfinished.join(", ")) }
+        }
         @if let Some(error) = &report.summary.last_error {
             p class="error" { (error) }
         }
