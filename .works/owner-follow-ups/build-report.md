@@ -25,3 +25,50 @@ Builder: DeepSeek Flash high (opencode), sandboxed
 - S7: one of the six new English HOLD questions expects the repo-scoped record `r000000045` (with `repo` set) so that rule is exercised; the other seventeen expect global records, where the rule is conditional.
 - 6b5260a is a mechanical follow-up: clippy requires a `while let` loop instead of `loop { let Some(..) else break }` in an S4 test.
 - S10 (the real-model v2 measurement) is the orchestrator's step; the builder never ran the real model or `ck eval` with v2. AC6's numbers are not in this report. v2 was committed in S7 (1615fbf) before any real-model run.
+
+## S10 — Real-model v2 measurement (orchestrator)
+Run on 2026-12-09 by the orchestrator, after the build, with the pinned
+multilingual-e5-small (int8 ONNX, revision 761b726, both SHA-256 values checked)
+through `CK_TEST_MODEL_DIR=<dir> cargo test -j 2 --lib questions_v2_on_the_real_model -- --ignored --nocapture --test-threads=1`.
+Pre-check: `git log --oneline -1 -- eval/questions-v2.toml` → `1615fbf Add the frozen v2 question set (S7)`;
+`git status --porcelain eval/` empty. This is v2's first real-model run.
+The test's v1 assertion passed: v1 matches the hybrid-search build-report table.
+
+Hybrid hit@5: overall 0.93, paraphrased 0.82, cross-language 0.69,
+paraphrased tune 0.90, paraphrased hold 0.72.
+
+**Gate missed:** hybrid hit@5 paraphrased 0.82 < 0.85. Reported to the owner as
+is; no question, constant or threshold was tuned (AC6). The other three gates pass.
+`ck eval` now runs v2 by default, so on the real model it exits `1` until search
+improves; `ck eval --questions v1` still passes.
+
+```text
+ck eval: fixture v1 (146 records), questions v2 (114), model multilingual-e5-small@761b726/384
+type           questions  keyword@1  keyword@5  hybrid@1  hybrid@5
+exact_id             10       1.00       1.00      1.00      1.00
+alias                10       1.00       1.00      1.00      1.00
+relationship         10       0.50       0.70      0.60      0.90
+direct               15       0.87       0.93      0.93      1.00
+paraphrased          39       0.21       0.33      0.51      0.82
+time_scoped          10       1.00       1.00      0.90      1.00
+superseded           10       0.20       0.30      0.90      1.00
+unseen_topic         10       0.90       0.90      1.00      1.00
+all                 114       0.59       0.67      0.77      0.93
+paraphrased tune     21       0.24       0.33      0.38      0.90
+paraphrased hold     18       0.17       0.33      0.67      0.72
+cross-language       16       0.00       0.06      0.50      0.69
+gate: exact IDs and aliases at rank 1 in both modes: pass
+gate: hybrid hit@5 overall 0.93 >= 0.85: pass
+gate: hybrid hit@5 paraphrased 0.82 >= 0.85: fail
+gate: hybrid no worse than keyword-only at hit@5 on every type: pass
+hybrid misses:
+  relationship "which record does the widgets release checklist depend on" expected r000000032, got r000000040 r000000048 r000000053 r000000099 r000000047
+  paraphrased "should I add React to the UI" expected r000000006, got r000000083 r000000007 r000000026 r000000018 r000000030
+  paraphrased "is the test environment turned off on weekends" expected r000000020, got r000000009 r000000000 r000000010 r000000015 r000000012
+  paraphrased "where should someone record a summary of a discussion and when" expected r000000091, got r000000097 r000000073 r000000004 r000000105 r000000078
+  paraphrased "di mana tombol rilis disimpan" expected r000000012, got r000000020 r000000007 r000000028 r000000029 r000000010
+  paraphrased "wie werden änderungen zusammengeführt und was passiert mit dem zweig" expected r000000013, got r000000115 r000000130
+  paraphrased "in welchem abstand sammelt der überwacher messwerte" expected r000000081, got r000000082 r000000127 r000000012 r000000021 r000000028
+  paraphrased "woraus erzeugt die pipeline die ankündigung für nutzer" expected r000000099, got nothing
+result: fail
+```
