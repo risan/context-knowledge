@@ -254,6 +254,10 @@ fn git(
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("the repo check ran out of time".to_string());
+    }
     let mut command = Command::new("git");
     command
         .args([
@@ -296,7 +300,8 @@ fn git(
         .spawn()
         .map_err(|error| format!("cannot run git: {error}"))?;
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let finished = crate::providers::cli::supervise(child, "", remaining.as_secs().max(1))?;
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+    let finished = crate::providers::cli::supervise(child, "", seconds.max(1))?;
     if finished.overflow {
         return Err("git output is larger than the limit".to_string());
     }
@@ -432,6 +437,21 @@ fn file_evidence(
         ));
     }
 
+    // A file too large to scan whole gives no excerpt and no matches; reading
+    // it would only hit the output limit and fail the whole gather.
+    let (code, stdout) = git(dir, &["cat-file", "-s", &object], deadline)?;
+    let size: Option<usize> = stdout_text(&stdout).parse().ok();
+    if code == 0 && size.is_some_and(|size| size > SCAN_BYTES) {
+        return Ok((
+            EvidenceFile {
+                path: path.to_string(),
+                kind: "binary".to_string(),
+                lines: Vec::new(),
+                entries: Vec::new(),
+            },
+            None,
+        ));
+    }
     let (code, stdout) = git(dir, &["cat-file", "blob", &object], deadline)?;
     if code != 0 {
         return Ok((

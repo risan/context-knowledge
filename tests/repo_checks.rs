@@ -634,3 +634,59 @@ fn check_repo_without_identity_exits_2() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn a_file_too_large_to_scan_is_dropped_not_fatal() {
+    let server = TestServer::start();
+    let root = server.root().to_path_buf();
+    let (_bare, clone) = git_fixture(&root.join("fixture"));
+    // A 9 MiB text file on the default branch, larger than the scan limit and
+    // than the process output limit, that also matches the search term.
+    git(&root, &clone, &["checkout", "-q", "-b", "big", "origin/main"]);
+    let mut text = String::new();
+    while text.len() < 9 * 1024 * 1024 {
+        text.push_str("filler line without the term\n");
+    }
+    text.push_str("port 7878 appears in the big file\n");
+    std::fs::write(clone.join("big.txt"), text).unwrap();
+    git(&root, &clone, &["add", "big.txt"]);
+    git(
+        &root,
+        &clone,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "big file",
+        ],
+    );
+    git(&root, &clone, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let record = seed_repo_record(&server, "Port", "The API listens on port 7878.");
+    let job = enqueue_gather(&server, &record, &["7878"], &["config.toml", "big.txt"]);
+    write_client_config(
+        &root,
+        &format!("[checks]\nrepos = [\"{}\"]\n", clone.display()),
+    );
+
+    let output = server.ck(&root, &["worker"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (state, error) = job_state(&server, job);
+    assert_ne!(state, "failed", "{error:?}");
+    let evidence = &job_progress(&server, job)["evidence"];
+    let matches = evidence["matches"].as_array().unwrap();
+    assert!(matches.iter().any(|entry| entry["path"] == "config.toml"));
+    assert!(!matches.iter().any(|entry| entry["path"] == "big.txt"));
+    let files = evidence["files"].as_array().unwrap();
+    let big = files.iter().find(|file| file["path"] == "big.txt").unwrap();
+    assert_eq!(big["kind"], "binary");
+    assert!(big["lines"].as_array().unwrap().is_empty());
+}
