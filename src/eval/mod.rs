@@ -109,6 +109,7 @@ impl QuestionType {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Question {
     #[serde(rename = "type")]
     pub kind: QuestionType,
@@ -820,6 +821,16 @@ mod tests {
         let mut report = sample_report();
         report.no_worse_pass = false;
         assert!(!report.passed());
+    }
+
+    #[test]
+    fn unknown_question_keys_are_errors() {
+        let text = "version = 1\n[[questions]]\ntype = \"direct\"\ntext = \"x\"\nexpect = \"y\"\nanswer = \"z\"\n";
+        let Err(error) = toml::from_str::<QuestionFile>(text) else {
+            panic!("an unknown key inside [[questions]] must be an error");
+        };
+
+        assert!(error.to_string().contains("answer"), "{error}");
     }
 
     #[test]
