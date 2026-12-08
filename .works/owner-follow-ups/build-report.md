@@ -72,3 +72,52 @@ hybrid misses:
   paraphrased "woraus erzeugt die pipeline die ankündigung für nutzer" expected r000000099, got nothing
 result: fail
 ```
+
+### Factual correction and remeasurement (2026-12-09)
+The check's Codex gate found that the Indonesian HOLD question
+`di mana tombol rilis disimpan` asks "where is the release button kept", while
+its expected record r000000012 is about storefront feature toggles managed in
+LaunchDarkly. That is a factual error in the question, so under the frozen-set
+policy it was corrected to `di mana sakelar fitur untuk toko daring dikelola`
+("where are the online store's feature switches managed"). The expected record,
+split, origin and language are unchanged. The text was written before the
+remeasurement. No other question, constant or threshold changed.
+
+Remeasured with the same pinned model (SHA-256 checked) and command; v2
+validation tests pass and the v1 assertion still holds.
+
+Hybrid hit@5 after the correction: overall 0.94, paraphrased 0.846 (33/39,
+printed 0.85), cross-language 0.75, paraphrased tune 0.90, paraphrased hold 0.78.
+
+**Gate still missed:** paraphrased 33/39 = 0.846 < 0.85 (the render rounds it
+to 0.85). Reported to the owner as is.
+
+```text
+ck eval: fixture v1 (146 records), questions v2 (114), model multilingual-e5-small@761b726/384
+type           questions  keyword@1  keyword@5  hybrid@1  hybrid@5
+exact_id             10       1.00       1.00      1.00      1.00
+alias                10       1.00       1.00      1.00      1.00
+relationship         10       0.50       0.70      0.60      0.90
+direct               15       0.87       0.93      0.93      1.00
+paraphrased          39       0.21       0.33      0.51      0.85
+time_scoped          10       1.00       1.00      0.90      1.00
+superseded           10       0.20       0.30      0.90      1.00
+unseen_topic         10       0.90       0.90      1.00      1.00
+all                 114       0.59       0.67      0.77      0.94
+paraphrased tune     21       0.24       0.33      0.38      0.90
+paraphrased hold     18       0.17       0.33      0.67      0.78
+cross-language       16       0.00       0.06      0.50      0.75
+gate: exact IDs and aliases at rank 1 in both modes: pass
+gate: hybrid hit@5 overall 0.94 >= 0.85: pass
+gate: hybrid hit@5 paraphrased 0.85 >= 0.85: fail
+gate: hybrid no worse than keyword-only at hit@5 on every type: pass
+hybrid misses:
+  relationship "which record does the widgets release checklist depend on" expected r000000032, got r000000040 r000000048 r000000053 r000000099 r000000047
+  paraphrased "should I add React to the UI" expected r000000006, got r000000083 r000000007 r000000026 r000000018 r000000030
+  paraphrased "is the test environment turned off on weekends" expected r000000020, got r000000009 r000000000 r000000010 r000000015 r000000012
+  paraphrased "where should someone record a summary of a discussion and when" expected r000000091, got r000000097 r000000073 r000000004 r000000105 r000000078
+  paraphrased "wie werden änderungen zusammengeführt und was passiert mit dem zweig" expected r000000013, got r000000115 r000000130
+  paraphrased "in welchem abstand sammelt der überwacher messwerte" expected r000000081, got r000000082 r000000127 r000000012 r000000021 r000000028
+  paraphrased "woraus erzeugt die pipeline die ankündigung für nutzer" expected r000000099, got nothing
+result: fail
+```

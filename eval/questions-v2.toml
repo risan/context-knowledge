@@ -771,7 +771,7 @@ lang = "en"
 
 [[questions]]
 type = "paraphrased"
-text = "di mana tombol rilis disimpan"
+text = "di mana sakelar fitur untuk toko daring dikelola"
 expect = "r000000012"
 split = "hold"
 origin = "new"
