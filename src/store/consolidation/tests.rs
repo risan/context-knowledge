@@ -3286,3 +3286,37 @@ fn queries_left_out_of_a_full_answer_batch_are_asked_later() {
     let report = store.consolidation_report(run).unwrap().unwrap();
     assert!(report.gaps.is_empty(), "{:?}", report.gaps);
 }
+
+#[test]
+fn all_repos_query_candidates_stay_bounded_across_scopes() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    for index in 0..12 {
+        make_record(
+            &mut store,
+            &format!("Release train {index}"),
+            "Releases ship every second Tuesday.",
+            &format!("github.com/acme/repo{index}"),
+            Status::Unverified,
+            Vec::new(),
+            now,
+            None,
+        );
+    }
+    let query = crate::consolidate::QueryInput {
+        seq: 1,
+        text: "release train".to_string(),
+        repo: None,
+        all_repos: true,
+        count: 1,
+        at: now,
+        phrasings: vec!["release cadence".to_string(), "train schedule".to_string()],
+    };
+
+    let found = super::query_candidates(&store.conn, None, &query).unwrap();
+
+    assert_eq!(found.len(), crate::consolidate::QUERY_CANDIDATES);
+    let ids: std::collections::BTreeSet<&str> =
+        found.iter().map(|record| record.id.as_str()).collect();
+    assert_eq!(ids.len(), found.len(), "a candidate is listed twice");
+}

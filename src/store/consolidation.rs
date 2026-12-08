@@ -1291,17 +1291,17 @@ fn query_candidates(
             body: String::new(),
         })
         .collect();
+    // Each search keeps at most `cap` records whatever the number of scopes,
+    // so an `all_repos` query holds a bounded set while the store is locked.
+    let cap = crate::consolidate::QUERY_CANDIDATES * 2;
     let mut lists: Vec<std::vec::IntoIter<StoredRecord>> = Vec::new();
     for search in &searches {
         let mut list = Vec::new();
         for scope in &scopes {
-            list.extend(candidates(
-                conn,
-                semantic,
-                scope,
-                search,
-                crate::consolidate::QUERY_CANDIDATES * 2,
-            )?);
+            if list.len() >= cap {
+                break;
+            }
+            list.extend(candidates(conn, semantic, scope, search, cap - list.len())?);
         }
         lists.push(list.into_iter());
     }
