@@ -14,6 +14,7 @@ use ck::model::Harness;
 use ck::portable::format;
 use common::consolidation::{item_handles, review_answer};
 use common::embedding::{test_hash_config, wait_embedded};
+use common::portable::{no_network, views};
 use common::provider::{FakeProvider, extract_json, finding_json};
 use common::sessions::{
     CollectHome, FixtureTurn, append_claude, append_codex, append_omp, append_opencode,
@@ -520,11 +521,11 @@ fn session_to_restored_export() {
         "{service}"
     );
     assert!(service.contains("Environment=\"CK_CONFIG="), "{service}");
-    assert!(
-        home.home()
-            .join("config/systemd/user/ck-collect.timer")
-            .is_file()
-    );
+    let timer =
+        std::fs::read_to_string(home.home().join("config/systemd/user/ck-collect.timer")).unwrap();
+    assert!(timer.contains("OnCalendar=*:0/15"), "{timer}");
+    assert!(timer.contains("Persistent=true"), "{timer}");
+    assert!(timer.contains("WantedBy=timers.target"), "{timer}");
     assert_eq!(
         home.systemctl_calls(),
         [
@@ -803,6 +804,11 @@ fn session_to_restored_export() {
         });
         assert!(quoted, "{title} lost its evidence from {marker}");
     }
+    assert_eq!(
+        record_titles(&server).len(),
+        5,
+        "appended turns added a record"
+    );
 
     let titles_before = record_titles(&server);
     let ids_before = server.store().record_ids().unwrap();
@@ -838,7 +844,7 @@ fn session_to_restored_export() {
     let mut web = Web::new(server.url());
     assert_eq!(web.login(OWNER_PASSWORD).status, 303);
     let page = web.get(&format!("/records/{codex_id}"));
-    let pairs = vec![
+    let pairs = [
         ("csrf".to_string(), input_value(&page.body, "csrf")),
         (
             "base_version".to_string(),
@@ -897,9 +903,17 @@ fn session_to_restored_export() {
     wait_until(60, "the scheduled consolidation run", || {
         schedule(&status_json(&server), "consolidation")["last_run"].is_number()
     });
-    let run = schedule(&status_json(&server), "consolidation")["last_run"]
+    let body = status_json(&server);
+    let run = schedule(&body, "consolidation")["last_run"]
         .as_i64()
         .expect("a run id");
+    assert!(
+        schedule(&body, "consolidation")["last_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("queued run {run}")),
+        "{body}"
+    );
     write_server_config(&server, off_schedules());
     server.restart();
     wait_embedded(&server);
@@ -1001,4 +1015,66 @@ fn session_to_restored_export() {
     let body = status_json(&server);
     assert_eq!(schedule(&body, "consolidation")["state"], "off", "{body}");
     assert_eq!(schedule(&body, "export")["state"], "off", "{body}");
+
+    // D6: the pushed export restores into a fresh database with no network.
+    let restore = export_temp.path().join("restore");
+    git(
+        export_temp.path(),
+        export_temp.path(),
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            restore.to_str().unwrap(),
+        ],
+    );
+    let mut target = TestServer::start_with_config(
+        "[embedding]\nmodel = \"none\"\n[consolidation]\nevery = \"off\"\n[export]\nevery = \"off\"\n",
+    );
+    let source_ids = server.store().record_ids().unwrap();
+    let source_versions = version_total(&server, &source_ids);
+    let import = no_network(
+        target.root(),
+        &[
+            "import",
+            restore.to_str().unwrap(),
+            "--db",
+            target.db_path().to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        import.status.success(),
+        "import failed: {}",
+        stderr_of(&import)
+    );
+    assert!(
+        stdout_of(&import).contains(&format!(
+            "imported {} records ({} versions)",
+            source_ids.len(),
+            source_versions
+        )),
+        "{}",
+        stdout_of(&import)
+    );
+    let isolated = no_network(
+        target.root(),
+        &["status"],
+        &[("CK_SERVER", server.url()), ("CK_TOKEN", server.token())],
+    );
+    assert_eq!(isolated.status.code(), Some(2), "{}", stdout_of(&isolated));
+    assert!(
+        stderr_of(&isolated).contains("cannot reach"),
+        "{}",
+        stderr_of(&isolated)
+    );
+    target.restart();
+
+    // D7: every record, version and view matches the source exactly.
+    let source_counts = server.store().counts().unwrap();
+    let target_counts = target.store().counts().unwrap();
+    assert_eq!(target_counts, source_counts);
+    assert_eq!(target.store().record_ids().unwrap(), source_ids);
+    assert_eq!(version_total(&target, &source_ids), source_versions);
+    assert_eq!(views(&target, &source_ids), views(&server, &source_ids));
 }
