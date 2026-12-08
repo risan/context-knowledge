@@ -2758,3 +2758,56 @@ fn every_zero_result_query_is_expanded_and_answered_or_a_gap() {
     assert_eq!(gaps.len(), 24);
     assert!(!gaps.contains("deploy question 0"));
 }
+
+#[test]
+fn records_left_out_of_a_full_batch_are_reviewed_later() {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let mut ids = Vec::new();
+    let mut titles = BTreeSet::new();
+    // Each fits a batch alone, but 20 of them do not fit one 32 000-char prompt.
+    for index in 0..20 {
+        let title = format!("Long note {index}");
+        let body = format!("{index} {}", "lorem ipsum dolor sit amet ".repeat(70));
+        let record = make_record(
+            &mut store,
+            &title,
+            &body[..1_900],
+            "global",
+            Status::Unverified,
+            Vec::new(),
+            now,
+            None,
+        );
+        ids.push(record.id);
+        titles.insert(title);
+    }
+    seed_input(&mut store, "s1", &ids);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let reviewed: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let reviews = drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => {
+            for item in items(&step.prompt) {
+                reviewed.borrow_mut().push(item.record);
+            }
+            "{}".to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    assert!(reviews > 1, "the records fit one batch; the test proves nothing");
+    let reviewed = reviewed.into_inner();
+    assert_eq!(reviewed.len(), 20, "a record was reviewed twice or never");
+    assert_eq!(reviewed.into_iter().collect::<BTreeSet<_>>(), titles);
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(
+        !report.notes.iter().any(|note| note.contains("too large")),
+        "{:?}",
+        report.notes
+    );
+}

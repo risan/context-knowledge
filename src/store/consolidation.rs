@@ -1137,6 +1137,7 @@ fn review_pack(
     max_input_chars: usize,
     now: Timestamp,
 ) -> Result<Option<crate::consolidate::prompt::ReviewPack>, StoreError> {
+    let start = progress.next_record;
     let mut pool: Vec<StoredRecord> = Vec::new();
     let mut entry_indexes: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut scanned_ids = Vec::new();
@@ -1217,13 +1218,37 @@ fn review_pack(
             ItemInput::Query(_) => None,
         })
         .collect();
+    // A record left out only because the batch filled waits for the next
+    // batch; only one too large for an empty batch is skipped.
+    let mut requeued: HashSet<String> = HashSet::new();
     for (record, _) in &entry_indexes {
         let id = &pool[*record].id;
-        if !packed.contains(id) {
+        if packed.contains(id) {
+            continue;
+        }
+        let alone = ReviewEntry {
+            record: &pool[*record],
+            candidates: Vec::new(),
+        };
+        if pack_review(&[alone], &[], max_input_chars).is_some() {
+            requeued.insert(id.clone());
+        } else {
             progress.note(format!(
                 "record {id} is too large for the review prompt; skipped"
             ));
         }
+    }
+    if !requeued.is_empty() {
+        let end = progress.next_record;
+        let (waiting, done): (Vec<String>, Vec<String>) = progress.records[start..end]
+            .iter()
+            .cloned()
+            .partition(|id| requeued.contains(id));
+        let waiting_count = waiting.len();
+        progress
+            .records
+            .splice(start..end, done.into_iter().chain(waiting));
+        progress.next_record = end - waiting_count;
     }
 
     Ok(Some(pack))
