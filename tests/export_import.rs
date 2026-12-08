@@ -10,7 +10,8 @@ use ck::model::{
 };
 use ck::portable::format;
 use ck::store::{Store, StoredRecord};
-use common::{TestServer, base_command, ck_bin, run_with_timeout};
+use common::portable::{no_network, views};
+use common::{TestServer, base_command, run_with_timeout};
 
 const REPO: &str = "github.com/acme/api";
 
@@ -574,59 +575,6 @@ fn export_refuses_a_missing_database() {
     );
     assert!(!missing.exists());
     assert!(!dir.exists());
-}
-
-fn views(server: &TestServer, ids: &[String]) -> BTreeMap<String, serde_json::Value> {
-    let mut out = BTreeMap::new();
-    for id in ids {
-        let output = server.ck(server.root(), &["get", id, "--json"]);
-        assert!(
-            output.status.success(),
-            "get {id} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let current = value["current_version"]
-            .as_i64()
-            .unwrap_or_else(|| panic!("no current_version for {id}"));
-        out.insert(id.clone(), value);
-        for version in 1..current {
-            let version = version.to_string();
-            let output = server.ck(server.root(), &["get", id, "--version", &version, "--json"]);
-            assert!(output.status.success(), "get {id} v{version} failed");
-            out.insert(
-                format!("{id}@{version}"),
-                serde_json::from_slice(&output.stdout).unwrap(),
-            );
-        }
-        let output = server.ck(server.root(), &["related", id, "--json"]);
-        assert!(
-            matches!(output.status.code(), Some(0) | Some(1)),
-            "related {id} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        out.insert(
-            format!("{id}#related"),
-            serde_json::from_slice(&output.stdout).unwrap(),
-        );
-    }
-
-    out
-}
-
-fn no_network(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut command = base_command(root, "unshare");
-    command
-        .args(["--user", "--map-root-user", "--net", "--"])
-        .arg(ck_bin())
-        .args(args);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let finished = run_with_timeout(&mut command, 60);
-    assert!(!finished.timed_out, "ck {args:?} timed out without network");
-
-    finished.output
 }
 
 fn seeded_ids(seeded: &Seeded) -> Vec<String> {
