@@ -2879,3 +2879,54 @@ fn settle_never_revives_an_archived_or_expired_side() {
     assert_eq!(status_of(&store, "cccccccccc"), Status::Conflict);
     assert_eq!(status_of(&store, "dddddddddd"), Status::Outdated);
 }
+
+#[test]
+fn a_later_phrasing_finds_an_answer_behind_a_long_query() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let record = make_record(
+        &mut store,
+        "Release train schedule",
+        "Releases ship every second Tuesday.",
+        "global",
+        Status::Unverified,
+        Vec::new(),
+        now,
+        None,
+    );
+    // Sixteen words that match no record fill the keyword search's term cap.
+    let query = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima \
+                 mike november oscar papa quebec romeo";
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES (?1, NULL, 0, 0, 'laptop', ?2)",
+            params![query, T0],
+        )
+        .unwrap();
+    let (_run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => "{}".to_string(),
+        "expand" => json!({"queries": [
+            {"query": "q1", "searches": ["sierra tango", "release train"]}
+        ]})
+        .to_string(),
+        "answer" => {
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let item = &message["queries"][0];
+            let candidates = item["candidates"].as_array().cloned().unwrap_or_default();
+            assert!(!candidates.is_empty(), "the phrasing found no candidate");
+            json!({"answers": [
+                {"query": item["handle"], "record": candidates[0]["handle"], "reason": "releases"}
+            ]})
+            .to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let head = load_record(&store.conn, &record.id, None).unwrap().unwrap();
+    assert!(head.state.content.aliases.contains(&query.to_string()));
+}

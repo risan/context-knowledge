@@ -1271,21 +1271,41 @@ fn query_candidates(
         scopes.push("global".to_string());
         scopes
     };
-    let candidate_query = CandidateQuery {
-        title: query.text.clone(),
-        aliases: query.phrasings.clone(),
-        body: String::new(),
-    };
+    // The query text and each phrasing are searched on their own (D13), so a
+    // long query cannot crowd a phrasing's terms out of one combined search.
+    let searches: Vec<CandidateQuery> = std::iter::once(&query.text)
+        .chain(query.phrasings.iter())
+        .map(|text| CandidateQuery {
+            title: text.clone(),
+            aliases: Vec::new(),
+            body: String::new(),
+        })
+        .collect();
+    let mut lists: Vec<std::vec::IntoIter<StoredRecord>> = Vec::new();
+    for search in &searches {
+        let mut list = Vec::new();
+        for scope in &scopes {
+            list.extend(candidates(
+                conn,
+                semantic,
+                scope,
+                search,
+                crate::consolidate::QUERY_CANDIDATES * 2,
+            )?);
+        }
+        lists.push(list.into_iter());
+    }
+    // Take the searches' results in turn, so every phrasing contributes its
+    // best candidates before any search contributes its weaker ones.
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    for scope in scopes {
-        for record in candidates(
-            conn,
-            semantic,
-            &scope,
-            &candidate_query,
-            crate::consolidate::QUERY_CANDIDATES * 2,
-        )? {
+    loop {
+        let mut took_any = false;
+        for list in &mut lists {
+            let Some(record) = list.next() else {
+                continue;
+            };
+            took_any = true;
             if seen.insert(record.id.clone()) {
                 found.push(record);
             }
@@ -1293,9 +1313,10 @@ fn query_candidates(
                 return Ok(found);
             }
         }
+        if !took_any {
+            return Ok(found);
+        }
     }
-
-    Ok(found)
 }
 
 fn apply_with_savepoint(
