@@ -52,6 +52,7 @@ pub fn collect(history: bool, dry_run: bool) -> Result<(), Failure> {
         &config,
         client.as_ref(),
         model::now(),
+        crate::collect::progress::Progress::stderr(),
     )
     .map_err(Failure::error)?;
 

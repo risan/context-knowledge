@@ -24,6 +24,7 @@ use crate::config::{CollectConfig, LocalPaths};
 use crate::model::{self, Author, Harness, Turn};
 
 use self::privacy::{PrivateScan, clean_turn};
+use self::progress::Progress;
 use self::scope::{
     Identities, IncludeWalk, MAX_WALK_DIRS, ScopeRules, SkipReason, ancestors, repos_under,
 };
@@ -463,6 +464,16 @@ fn client_message(client: &Client, error: ClientError) -> String {
     crate::cli::client_failure(error, client.base_url()).message
 }
 
+fn scan_line(harness: Harness, count: usize) -> String {
+    format!("scanning {}: {count} sessions", harness.as_str())
+}
+
+const LOOKING_LINE: &str = "looking for repositories under include roots";
+
+fn upload_line(done: usize, total: usize, turns: i64) -> String {
+    format!("uploading {done}/{total} sessions, {turns} turns")
+}
+
 fn clean_records(read: &TurnsRead, start: &Position) -> (Vec<AckRecord>, Vec<NumberedTurn>) {
     let mut scan = PrivateScan::default();
     let mut scan_message: Option<String> = None;
@@ -513,6 +524,7 @@ pub fn run(
     config: &CollectConfig,
     client: Option<&Client>,
     now: jiff::Timestamp,
+    mut progress: Progress,
 ) -> Result<RunSummary, String> {
     let _lock = if options.dry_run {
         None
@@ -531,7 +543,10 @@ pub fn run(
     let rules = ScopeRules::new(paths, config);
     let mut harness_runs = Vec::new();
     for harness in Harness::ALL {
-        let discovery = discover_harness(harness, paths, &mut state, &mut |_| {});
+        progress.phase(&scan_line(harness, 0));
+        let discovery = discover_harness(harness, paths, &mut state, &mut |count| {
+            progress.update(&scan_line(harness, count));
+        });
         harness_runs.push((
             HarnessRunReport {
                 harness,
@@ -596,7 +611,10 @@ pub fn run(
             if decision == Err(SkipReason::OutsideInclude) {
                 if let Some(repos) = include_walk.repos(
                     &config.include,
-                    |roots| repos_under(roots, MAX_WALK_DIRS),
+                    |roots| {
+                        progress.phase(LOOKING_LINE);
+                        repos_under(roots, MAX_WALK_DIRS)
+                    },
                     &mut refused,
                 ) {
                     decision = rules.decide(
@@ -665,6 +683,8 @@ pub fn run(
             *groups.entry((*harness, identity.clone())).or_insert(0) += 1;
         }
 
+        progress.clear();
+
         return Ok(RunSummary {
             harnesses: harness_runs.into_iter().map(|(report, _)| report).collect(),
             skipped,
@@ -688,6 +708,12 @@ pub fn run(
         .iter()
         .flat_map(|(_, discovery)| discovery.unknown.iter().cloned())
         .collect();
+
+    let total = candidates.len();
+    let mut done = 0;
+    if total > 0 {
+        progress.phase(&upload_line(0, total, 0));
+    }
 
     for (harness, found, identity, initial) in candidates {
         let harness_index = harness_runs
@@ -772,6 +798,7 @@ pub fn run(
                             session_uploaded = true;
                             uploaded_turns += response.accepted;
                         }
+                        progress.update(&upload_line(done, total, uploaded_turns));
                         let next = checkpoint(&start, &records, read.end, known - start.turns);
                         if let Err(error) =
                             state.save_position(harness, &found.header.native_id, &next)
@@ -834,10 +861,19 @@ pub fn run(
         harness_runs[harness_index].0.sessions += 1;
         harness_runs[harness_index].0.turns += session_turns;
         harness_runs[harness_index].0.malformed += session_malformed;
+        if aborted.is_none() {
+            done += 1;
+        }
+        progress.update(&upload_line(done, total, uploaded_turns));
         if aborted.is_some() {
             break;
         }
     }
+
+    if total > 0 {
+        progress.end_phase();
+    }
+    progress.clear();
 
     let mut summary = RunSummary {
         harnesses: harness_runs.into_iter().map(|(report, _)| report).collect(),
