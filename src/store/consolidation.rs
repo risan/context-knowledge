@@ -1273,11 +1273,11 @@ fn review_pack(
     Ok(Some(pack))
 }
 
-fn query_candidates(
+pub(crate) fn query_candidate_lists(
     conn: &Connection,
     semantic: Option<&Semantic>,
     query: &QueryInput,
-) -> Result<Vec<StoredRecord>, StoreError> {
+) -> Result<Vec<Vec<StoredRecord>>, StoreError> {
     let scopes: Vec<String> = if query.all_repos {
         let mut statement = conn.prepare("SELECT DISTINCT scope FROM records ORDER BY scope")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
@@ -1303,7 +1303,7 @@ fn query_candidates(
     // Each search keeps at most `cap` records whatever the number of scopes,
     // so an `all_repos` query holds a bounded set while the store is locked.
     let cap = crate::consolidate::QUERY_CANDIDATES * 2;
-    let mut lists: Vec<std::vec::IntoIter<StoredRecord>> = Vec::new();
+    let mut lists = Vec::new();
     for search in &searches {
         let mut list = Vec::new();
         for scope in &scopes {
@@ -1312,8 +1312,20 @@ fn query_candidates(
             }
             list.extend(candidates(conn, semantic, scope, search, cap - list.len())?);
         }
-        lists.push(list.into_iter());
+        lists.push(list);
     }
+
+    Ok(lists)
+}
+
+fn query_candidates(
+    conn: &Connection,
+    semantic: Option<&Semantic>,
+    query: &QueryInput,
+) -> Result<Vec<StoredRecord>, StoreError> {
+    let lists = query_candidate_lists(conn, semantic, query)?;
+    let mut lists: Vec<std::vec::IntoIter<StoredRecord>> =
+        lists.into_iter().map(Vec::into_iter).collect();
     // Take the searches' results in turn, so every phrasing contributes its
     // best candidates before any search contributes its weaker ones.
     let mut found = Vec::new();

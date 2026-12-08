@@ -3536,6 +3536,21 @@ fn all_repos_query_candidates_stay_bounded_across_scopes() {
         phrasings: vec!["release cadence".to_string(), "train schedule".to_string()],
     };
 
+    let cap = crate::consolidate::QUERY_CANDIDATES * 2;
+    let lists = super::query_candidate_lists(&store.conn, None, &query).unwrap();
+    assert_eq!(lists.len(), 3, "one list per search text and phrasing");
+    for list in &lists {
+        assert!(
+            list.len() <= cap,
+            "a search kept {} records, over the bound of {cap}",
+            list.len()
+        );
+    }
+    assert!(
+        lists.iter().all(|list| list.len() == cap),
+        "no search reached the {cap}-record bound across the twelve scopes"
+    );
+
     let found = super::query_candidates(&store.conn, None, &query).unwrap();
 
     assert_eq!(found.len(), crate::consolidate::QUERY_CANDIDATES);
