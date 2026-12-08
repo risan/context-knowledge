@@ -27,6 +27,8 @@ pub struct Progress {
     /// Per finding: the store candidate set `(id, version)` its decision was
     /// made against.
     pub judged_against: Vec<Option<Vec<(String, i64)>>>,
+    /// Per finding: the earlier-finding candidates its decision was made with.
+    pub judged_earlier: Vec<Option<Vec<usize>>>,
     /// Findings to judge again (D27).
     pub retarget: BTreeMap<usize, Retarget>,
     /// The judge batch of the current claim.
@@ -43,6 +45,11 @@ impl Progress {
             next_turn: from_turn,
             ..Progress::default()
         }
+    }
+
+    /// Stored progress from before this version has no per-finding entry yet.
+    pub fn align_snapshots(&mut self) {
+        self.judged_earlier.resize(self.findings.len(), None);
     }
 }
 
@@ -96,6 +103,9 @@ pub struct Listed {
     pub finding: usize,
     /// Store candidates at claim time.
     pub set: Vec<(String, i64)>,
+    /// Earlier-finding candidates at claim time, before retarget offers.
+    #[serde(default)]
+    pub earlier: Vec<usize>,
     /// Handle (`"R1"..` or `"F<j>"`) to the target it names.
     pub handles: Vec<(String, Target)>,
 }

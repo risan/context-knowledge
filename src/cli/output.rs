@@ -2,7 +2,8 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::api::{
-    CollectionStatus, Direction, JobsStatus, RecordView, RelatedItem, SearchHit, StatusResponse,
+    CollectionStatus, Direction, EmbeddingStatus, JobsStatus, ProcessStatus, RecordView,
+    RelatedItem, SearchHit, StatusResponse, UsageStatus,
 };
 use crate::model::{Author, Source, Status};
 
@@ -275,6 +276,94 @@ pub fn status_text(server: &str, status: &StatusResponse, client_version: &str) 
     )
 }
 
+pub fn embedding_text(status: &EmbeddingStatus) -> String {
+    let mut text = format!(
+        "embedding: {} {}; {} indexed, {} pending",
+        status.model,
+        status.state.as_str(),
+        status.indexed,
+        status.pending
+    );
+    match status.state {
+        crate::api::EmbeddingState::Missing => {
+            text.push_str(" — run ck model install on the server host");
+        }
+        crate::api::EmbeddingState::Failed => {
+            if let Some(error) = &status.error {
+                text.push_str(&format!(": {error}"));
+            }
+        }
+        _ => {}
+    }
+
+    text
+}
+
+pub fn usage_text(status: &UsageStatus) -> String {
+    let mut text = String::new();
+    if status.most_used.is_empty() {
+        text.push_str("most used: none yet\n");
+    } else {
+        text.push_str("most used:\n");
+        for item in &status.most_used {
+            let last = item
+                .last_used_at
+                .map(|at| at.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            text.push_str(&format!(
+                "  {} {} — {} search, {} get, {} related; last {}\n",
+                item.id, item.title, item.search_hits, item.gets, item.related_hits, last
+            ));
+        }
+    }
+    if status.unused.is_empty() {
+        text.push_str("unused: none\n");
+    } else {
+        text.push_str("unused:\n");
+        for item in &status.unused {
+            match item.last_used_at {
+                Some(at) => text.push_str(&format!(
+                    "  {} {} — last used {}\n",
+                    item.id, item.title, at
+                )),
+                None => text.push_str(&format!(
+                    "  {} {} — never used, added {}\n",
+                    item.id, item.title, item.created_at
+                )),
+            }
+        }
+    }
+    if status.zero_result_queries.is_empty() {
+        text.push_str("zero-result searches: none\n");
+    } else {
+        text.push_str("zero-result searches:\n");
+        for entry in &status.zero_result_queries {
+            // An all-repos search from inside a repo still carries that repo.
+            let mut scope = match &entry.repo {
+                _ if entry.all_repos => "all repos".to_string(),
+                Some(repo) => format!("in {repo}"),
+                None => "global only".to_string(),
+            };
+            if entry.history {
+                scope.push_str(" with history");
+            }
+            text.push_str(&format!(
+                "  \"{}\" {} by {} at {}\n",
+                entry.query, scope, entry.device, entry.at
+            ));
+        }
+    }
+
+    text
+}
+
+pub fn process_text(status: &ProcessStatus) -> String {
+    let mib = status.rss_bytes as f64 / (1024.0 * 1024.0);
+    let peak = status.peak_rss_bytes as f64 / (1024.0 * 1024.0);
+
+    format!("server memory: {mib:.1} MB resident, peak {peak:.1} MB")
+}
+
 fn job_identity(job: &crate::api::JobView) -> String {
     let harness = job
         .harness
@@ -410,6 +499,46 @@ mod tests {
 
     fn ts(text: &str) -> Timestamp {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn zero_result_scope_names_all_repos_first() {
+        let entry =
+            |repo: Option<&str>, all_repos: bool, history: bool| crate::api::ZeroResultQuery {
+                query: "zzqqxx".to_string(),
+                repo: repo.map(str::to_string),
+                all_repos,
+                history,
+                device: "laptop".to_string(),
+                at: ts("2026-12-08T00:00:00Z"),
+            };
+        let status = UsageStatus {
+            most_used: Vec::new(),
+            unused: Vec::new(),
+            zero_result_queries: vec![
+                entry(Some("github.com/acme/widgets"), false, false),
+                entry(Some("github.com/acme/widgets"), true, false),
+                entry(None, true, true),
+                entry(None, false, false),
+            ],
+        };
+
+        let text = usage_text(&status);
+
+        assert!(
+            text.contains("\"zzqqxx\" in github.com/acme/widgets by laptop"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("\"zzqqxx\" all repos by laptop").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("\"zzqqxx\" all repos with history by laptop"),
+            "{text}"
+        );
+        assert!(text.contains("\"zzqqxx\" global only by laptop"), "{text}");
     }
 
     fn hit() -> SearchHit {
@@ -655,6 +784,9 @@ mod tests {
             },
             collection: CollectionStatus::default(),
             jobs: JobsStatus::default(),
+            embedding: None,
+            usage: None,
+            process: None,
         };
 
         let text = status_text("http://127.0.0.1:7878", &response, "0.1.0");
@@ -767,6 +899,7 @@ mod tests {
                 rejected: 2,
                 invalid: 1,
             },
+            failure_events: 0,
             pending: vec![pending],
             running: vec![running],
             failed: vec![failed_retry, failed_manual],

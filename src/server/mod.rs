@@ -1,6 +1,8 @@
 pub mod jobs;
+pub mod memory;
 pub mod owner;
 pub mod routes;
+pub mod usage;
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -14,9 +16,11 @@ use axum::{Json, Router};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::ErrorBody;
-use crate::config::{JobSettings, ServerConfig, check_listen_address};
+use crate::config::{EmbeddingModel, JobSettings, ServerConfig, check_listen_address};
+use crate::embedding::{EngineState, Semantic};
 use crate::model;
 use crate::server::owner::OwnerGate;
+use crate::server::usage::UsageBuffer;
 use crate::store::jobs::BUILTIN_WORKER;
 use crate::store::{Store, StoreError};
 
@@ -25,13 +29,19 @@ pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub owner_gate: Arc<OwnerGate>,
     pub jobs: Arc<JobSettings>,
+    pub semantic: Arc<Semantic>,
+    pub usage: Arc<UsageBuffer>,
+    pub prepare_budget: Duration,
 }
+
+pub const PREPARE_BUDGET: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct Device {
     pub name: String,
 }
 
+#[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub body: ErrorBody,
@@ -62,6 +72,14 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(message) => ApiError::not_found(message),
+            StoreError::Preparing(message) => {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "preparing", message)
+            }
+            StoreError::NotPrepared { .. } => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "a passage was not prepared outside the store lock",
+            ),
             StoreError::VersionConflict {
                 id,
                 current_version,
@@ -221,12 +239,28 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
     runtime.block_on(run(config, store))
 }
 
-async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
+async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
     let settings = Arc::new(config.jobs.clone());
+    let initial = match config.embedding.model {
+        EmbeddingModel::None => EngineState::Disabled,
+        _ => EngineState::Loading,
+    };
+    let semantic = Semantic::new(config.embedding.model.name(), initial);
+    store.set_semantic(Arc::clone(&semantic));
+    let embedding_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::embedding::sync::start(
+        config.db.clone(),
+        config.embedding.clone(),
+        Arc::clone(&semantic),
+        Arc::clone(&embedding_stop),
+    );
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
         owner_gate: Arc::new(OwnerGate::new()),
         jobs: Arc::clone(&settings),
+        semantic,
+        usage: Arc::new(UsageBuffer::new()),
+        prepare_budget: PREPARE_BUDGET,
     };
     let app = router(state.clone());
 
@@ -243,6 +277,7 @@ async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
     }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let flusher = usage::spawn_flusher(state.clone(), usage::FLUSH_EVERY, shutdown_rx.clone());
     let mut tasks = Vec::new();
     let mut tick_shutdown = shutdown_rx.clone();
     let tick_state = state.clone();
@@ -298,13 +333,21 @@ async fn run(config: ServerConfig, store: Store) -> Result<(), String> {
     if let Some(stop) = &worker_stop {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    embedding_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = shutdown_tx.send(true);
+    let mut failure = None;
     for task in tasks {
         match task.await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(format!("server failed: {error}")),
-            Err(error) => return Err(format!("server task failed: {error}")),
+            Ok(Err(error)) => failure = Some(format!("server failed: {error}")),
+            Err(error) => failure = Some(format!("server task failed: {error}")),
         }
+    }
+    // Shutdown never cancels a running flush; it finishes and restores its counts.
+    let _ = flusher.await;
+    usage::final_flush(&state).await;
+    if let Some(failure) = failure {
+        return Err(failure);
     }
 
     Ok(())
@@ -320,6 +363,22 @@ async fn terminate_signal() {
 }
 
 #[cfg(test)]
+pub(crate) fn test_state(store: Store) -> AppState {
+    let semantic = store
+        .semantic()
+        .cloned()
+        .unwrap_or_else(|| Semantic::new("test", EngineState::Disabled));
+    AppState {
+        store: Arc::new(Mutex::new(store)),
+        owner_gate: Arc::new(OwnerGate::new()),
+        jobs: Arc::new(JobSettings::default()),
+        semantic,
+        usage: Arc::new(UsageBuffer::new()),
+        prepare_budget: PREPARE_BUDGET,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -329,6 +388,10 @@ mod tests {
             db: db.to_path_buf(),
             jobs: Default::default(),
             providers: Vec::new(),
+            embedding: crate::config::EmbeddingConfig {
+                model: crate::config::EmbeddingModel::None,
+                dir: std::path::PathBuf::from("/nonexistent"),
+            },
         }
     }
 

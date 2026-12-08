@@ -22,6 +22,8 @@ rpassword = "7.5.5"
 toml_edit = "0.25.21"
 regex = "1.13.2"
 libc = "0.2.191"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-31"] }
+unicode-segmentation = "1.13.3"
 
 [profile.dev.package.argon2]
 opt-level = 3

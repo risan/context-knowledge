@@ -1,5 +1,6 @@
 pub mod collect_commands;
 pub mod edit;
+pub mod eval_commands;
 pub mod output;
 pub mod password;
 pub mod portable_commands;
@@ -139,6 +140,50 @@ pub enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
+    Eval {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Bench {
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BenchCommand {
+    Prepare {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        listen: String,
+        #[arg(long, default_value_t = 50_000)]
+        records: usize,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Run {
+        #[arg(long, default_value_t = 200)]
+        searches: usize,
+        #[arg(long, default_value_t = 2)]
+        step_secs: u64,
+        #[arg(long, default_value_t = 10)]
+        findings: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ModelCommand {
+    Install {
+        #[arg(long)]
+        from: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -223,6 +268,9 @@ pub fn client_failure(error: ClientError, server: &str) -> Failure {
         }
         ClientError::Rejected { status, message } => {
             Failure::error(format!("{message} (server {server}, HTTP {status})"))
+        }
+        ClientError::Preparing(message) => {
+            Failure::error(format!("{message} (server {server}, HTTP 503)"))
         }
     }
 }
@@ -335,6 +383,23 @@ pub fn run() -> ExitCode {
             config,
             db,
         } => portable_commands::import(&dir, replace, config, db),
+        Command::Model { command } => match command {
+            ModelCommand::Install { from, config } => eval_commands::model_install(from, config),
+        },
+        Command::Eval { config } => eval_commands::eval(config),
+        Command::Bench { command } => match command {
+            BenchCommand::Prepare {
+                dir,
+                listen,
+                records,
+                config,
+            } => eval_commands::bench_prepare(&dir, &listen, records, config),
+            BenchCommand::Run {
+                searches,
+                step_secs,
+                findings,
+            } => eval_commands::bench_run(searches, step_secs, findings),
+        },
     };
 
     match result {

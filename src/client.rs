@@ -25,6 +25,7 @@ pub enum ClientError {
         status: u16,
         message: String,
     },
+    Preparing(String),
 }
 
 pub struct Client {
@@ -51,6 +52,11 @@ impl Client {
         }
     }
 
+    /// A second client for the same server and token, for a worker thread.
+    pub fn duplicate(&self) -> Client {
+        Client::new(self.server.clone(), self.token.clone())
+    }
+
     pub fn base_url(&self) -> &str {
         &self.server
     }
@@ -70,11 +76,28 @@ impl Client {
         if query.history {
             params.push(("history", "true".to_string()));
         }
+        if query.semantic {
+            params.push(("semantic", "true".to_string()));
+        }
         if let Some(limit) = query.limit {
             params.push(("limit", limit.to_string()));
         }
 
         self.read_json(self.get("/api/v1/search", &params)?)
+    }
+
+    /// `ck get`: counts the retrieval in the usage signals.
+    pub fn retrieve_record(
+        &self,
+        id: &str,
+        version: Option<i64>,
+    ) -> Result<RecordView, ClientError> {
+        let mut params = vec![("usage", "true".to_string())];
+        if let Some(version) = version {
+            params.push(("version", version.to_string()));
+        }
+
+        self.read_json(self.get(&format!("/api/v1/records/{id}"), &params)?)
     }
 
     pub fn get_record(&self, id: &str, version: Option<i64>) -> Result<RecordView, ClientError> {
@@ -259,6 +282,10 @@ fn error_from_body(status: u16, text: &str) -> ClientError {
         None => text.to_string(),
     };
 
+    if status == 503 && body.as_ref().is_some_and(|body| body.error == "preparing") {
+        return ClientError::Preparing(message);
+    }
+
     match status {
         404 => ClientError::NotFound(message),
         409 => ClientError::Conflict {
@@ -266,5 +293,25 @@ fn error_from_body(status: u16, text: &str) -> ClientError {
             current_version: body.and_then(|body| body.current_version),
         },
         _ => ClientError::Rejected { status, message },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparing_answer_is_its_own_error() {
+        match error_from_body(503, r#"{"error":"preparing","message":"still embedding"}"#) {
+            ClientError::Preparing(message) => assert_eq!(message, "still embedding"),
+            other => panic!("{other:?}"),
+        }
+        match error_from_body(503, r#"{"error":"store_busy","message":"busy"}"#) {
+            ClientError::Rejected { status, message } => {
+                assert_eq!(status, 503);
+                assert_eq!(message, "busy");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

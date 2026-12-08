@@ -13,6 +13,8 @@ pub const RECORD_TABLES: &[&str] = &[
     "records_fts",
     "record_versions",
     "records",
+    "record_vectors",
+    "record_usage",
 ];
 
 pub struct ReadSnapshot<'a> {
@@ -131,6 +133,12 @@ impl Store {
                     .execute(&format!("DELETE FROM {table}"), [])
                     .map_err(StoreError::from)?;
             }
+            transaction
+                .execute(
+                    "UPDATE usage_state SET generation = generation + 1 WHERE id = 1",
+                    [],
+                )
+                .map_err(StoreError::from)?;
         }
 
         let mut counts = ImportCounts {
@@ -237,11 +245,13 @@ fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         progress.batch = Vec::new();
         progress.decided.fill(None);
         progress.judged_against.fill(None);
+        progress.judged_earlier.fill(None);
+        progress.align_snapshots();
         progress.rejudges = 0;
         progress.retarget.clear();
 
         let scope = session_scope(transaction, session_seq)?;
-        crate::store::jobs::decide(transaction, &mut progress, &scope)?;
+        crate::store::jobs::decide(transaction, None, &mut progress, &scope)?;
 
         let text = serde_json::to_string(&progress)
             .map_err(|error| StoreError::Data(format!("cannot serialize progress: {error}")))?;
@@ -1126,11 +1136,15 @@ mod tests {
         let kept = [
             "collect_runs",
             "devices",
+            "embed_queue",
+            "job_failure_events",
             "jobs",
             "owner",
             "session_summaries",
             "session_turns",
             "sessions",
+            "usage_state",
+            "zero_result_queries",
         ];
 
         for table in &tables {

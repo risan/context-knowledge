@@ -280,6 +280,8 @@ fn search_json_has_documented_shape() {
         top,
         vec![
             "all_repos",
+            "fallback",
+            "fallback_reason",
             "history",
             "query",
             "repo",

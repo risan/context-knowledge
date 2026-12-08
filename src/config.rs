@@ -9,6 +9,7 @@ pub struct ServerConfig {
     pub db: PathBuf,
     pub jobs: JobSettings,
     pub providers: Vec<ProviderConfig>,
+    pub embedding: EmbeddingConfig,
 }
 
 pub struct ServerConfigInput<'a> {
@@ -319,6 +320,8 @@ struct FileConfig {
     providers: Option<toml::Table>,
     #[serde(default)]
     jobs: Option<toml::Table>,
+    #[serde(default)]
+    embedding: Option<toml::Table>,
 }
 
 pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, String> {
@@ -342,12 +345,19 @@ pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, 
 
     let providers = parse_providers(file.providers.as_ref(), false, &config_path)?;
     let jobs = parse_jobs(file.jobs.as_ref(), &config_path)?;
+    let embedding = parse_embedding(
+        file.embedding.as_ref(),
+        &config_path,
+        input.xdg_data_home,
+        input.home,
+    )?;
 
     Ok(ServerConfig {
         listen,
         db,
         jobs,
         providers,
+        embedding,
     })
 }
 
@@ -924,6 +934,124 @@ mod client_tests {
 
         assert_eq!(config.server, "http://host:7878");
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmbeddingModel {
+    None,
+    E5Small,
+    TestHash { concepts: Vec<Vec<String>> },
+}
+
+impl EmbeddingModel {
+    pub fn name(&self) -> &'static str {
+        match self {
+            EmbeddingModel::None => "none",
+            EmbeddingModel::E5Small => crate::embedding::e5::E5_SMALL.name,
+            EmbeddingModel::TestHash { .. } => "test-hash",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddingConfig {
+    pub model: EmbeddingModel,
+    pub dir: PathBuf,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEmbedding {
+    model: Option<String>,
+    dir: Option<String>,
+    concepts: Option<Vec<Vec<String>>>,
+}
+
+const DEFAULT_EMBEDDING_MODEL: &str = "multilingual-e5-small";
+
+pub fn default_model_dir(
+    name: &str,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> Result<PathBuf, String> {
+    let base = if let Some(xdg) = xdg_data_home {
+        PathBuf::from(xdg)
+    } else if let Some(home) = home {
+        PathBuf::from(home).join(".local").join("share")
+    } else {
+        return Err(
+            "no data directory to store the embedding model; set XDG_DATA_HOME or HOME".to_string(),
+        );
+    };
+
+    Ok(base.join("ck").join("models").join(name))
+}
+
+fn parse_embedding(
+    table: Option<&toml::Table>,
+    path: &Path,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> Result<EmbeddingConfig, String> {
+    let raw = match table {
+        Some(table) => RawEmbedding::deserialize(toml::Value::Table(table.clone()))
+            .map_err(|error| format!("invalid [embedding] in {}: {error}", path.display()))?,
+        None => RawEmbedding::default(),
+    };
+
+    let name = raw
+        .model
+        .clone()
+        .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_string());
+    let model = match name.as_str() {
+        "none" => EmbeddingModel::None,
+        "test-hash" => EmbeddingModel::TestHash {
+            concepts: raw.concepts.clone().unwrap_or_default(),
+        },
+        DEFAULT_EMBEDDING_MODEL => EmbeddingModel::E5Small,
+        other => {
+            return Err(format!(
+                "invalid [embedding] in {}: unknown model {other:?}; use {DEFAULT_EMBEDDING_MODEL}, none or test-hash",
+                path.display()
+            ));
+        }
+    };
+    if raw.concepts.is_some() && !matches!(model, EmbeddingModel::TestHash { .. }) {
+        return Err(format!(
+            "invalid [embedding] in {}: concepts are only for test-hash",
+            path.display()
+        ));
+    }
+
+    let dir = match &raw.dir {
+        Some(dir) => {
+            if !Path::new(dir).is_absolute() {
+                return Err(format!(
+                    "invalid [embedding] in {}: dir must be an absolute path",
+                    path.display()
+                ));
+            }
+
+            PathBuf::from(dir)
+        }
+        None => default_model_dir(&name, xdg_data_home, home)?,
+    };
+
+    Ok(EmbeddingConfig { model, dir })
+}
+
+/// Reads only `[embedding]`; `ck model install`, `ck eval` and `ck bench prepare`
+/// use it. A missing default config file gives the defaults.
+pub fn load_embedding_config(
+    config_path: Option<&Path>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+) -> Result<EmbeddingConfig, String> {
+    let path = server_config_path(config_path, xdg_config_home, home)?;
+    let file = read_file(&path, config_path.is_some())?;
+
+    parse_embedding(file.embedding.as_ref(), &path, xdg_data_home, home)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1656,5 +1784,163 @@ mod provider_tests {
         .unwrap_or_else(|error| panic!("{error}"));
 
         assert!(db.ends_with("ck.db"));
+    }
+}
+
+#[cfg(test)]
+mod embedding_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    fn table(text: &str) -> toml::Table {
+        let root = toml::from_str::<toml::Table>(text).unwrap();
+        root.get("embedding")
+            .and_then(|value| value.as_table())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn parse(text: Option<&str>) -> Result<EmbeddingConfig, String> {
+        let table = text.map(table);
+        parse_embedding(
+            table.as_ref(),
+            Path::new("/etc/ck/server.toml"),
+            Some("/data"),
+            Some("/home/u"),
+        )
+    }
+
+    #[test]
+    fn embedding_defaults_to_e5_in_the_data_dir() {
+        let config = parse(None).unwrap();
+
+        assert_eq!(config.model, EmbeddingModel::E5Small);
+        assert_eq!(
+            config.dir,
+            PathBuf::from("/data/ck/models/multilingual-e5-small")
+        );
+
+        let config = parse(Some("[embedding]\nmodel = \"multilingual-e5-small\"\n")).unwrap();
+        assert_eq!(config.model, EmbeddingModel::E5Small);
+    }
+
+    #[test]
+    fn embedding_none_and_test_hash_parse() {
+        assert_eq!(
+            parse(Some("[embedding]\nmodel = \"none\"\n"))
+                .unwrap()
+                .model,
+            EmbeddingModel::None
+        );
+
+        let config = parse(Some(
+            "[embedding]\nmodel = \"test-hash\"\nconcepts = [[\"ship\", \"deploy\"]]\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            config.model,
+            EmbeddingModel::TestHash {
+                concepts: vec![vec!["ship".to_string(), "deploy".to_string()]]
+            }
+        );
+    }
+
+    #[test]
+    fn embedding_rejects_unknown_model_key_and_relative_dir() {
+        let error = parse(Some("[embedding]\nmodel = \"mini\"\n")).unwrap_err();
+        assert!(error.contains("unknown model \"mini\""), "{error}");
+
+        let error = parse(Some(
+            "[embedding]\nmodel = \"static-similarity-mrl-multilingual-v1\"\n",
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains(
+                "unknown model \"static-similarity-mrl-multilingual-v1\"; use multilingual-e5-small, none or test-hash"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("server.toml"), "{error}");
+
+        let error = parse(Some("[embedding]\nmodel = \"none\"\ndir = \"relative\"\n")).unwrap_err();
+        assert!(error.contains("absolute"), "{error}");
+
+        let error = parse(Some("[embedding]\nmodle = \"none\"\n")).unwrap_err();
+        assert!(error.contains("invalid [embedding]"), "{error}");
+    }
+
+    #[test]
+    fn concepts_only_for_test_hash() {
+        for text in [
+            "[embedding]\nconcepts = [[\"a\", \"b\"]]\n",
+            "[embedding]\nmodel = \"none\"\nconcepts = [[\"a\", \"b\"]]\n",
+        ] {
+            let error = parse(Some(text)).unwrap_err();
+
+            assert!(error.contains("concepts are only for test-hash"), "{error}");
+        }
+    }
+
+    fn write_config(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join("server.toml");
+        std::fs::write(&path, text).unwrap();
+
+        path
+    }
+
+    #[test]
+    fn device_add_ignores_an_invalid_embedding_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_config(
+            temp.path(),
+            "listen = [\"127.0.0.1:7878\"]\n[embedding]\nmodel = \"mini\"\n",
+        );
+
+        let config = load_server_config(ServerConfigInput {
+            config_path: Some(&path),
+            listen: Vec::new(),
+            db: None,
+            xdg_config_home: None,
+            home: Some("/home/u"),
+            xdg_data_home: Some("/data"),
+        });
+        assert!(config.unwrap_err().contains("unknown model"));
+
+        let db = resolve_db_path(Some(Path::new("/flag.db")), Some(&path), None, None, None);
+        assert_eq!(db.unwrap(), PathBuf::from("/flag.db"));
+    }
+
+    #[test]
+    fn load_embedding_config_reads_only_embedding() {
+        let temp = tempfile::tempdir().unwrap();
+        let default = load_embedding_config(
+            None,
+            Some(temp.path().join("config").to_str().unwrap()),
+            Some(temp.path().join("home").to_str().unwrap()),
+            Some(temp.path().join("data").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(default.model, EmbeddingModel::E5Small);
+
+        let path = write_config(
+            temp.path(),
+            "listen = [\"127.0.0.1:1\"]\n[embedding]\nmodel = \"test-hash\"\n",
+        );
+        let config = load_embedding_config(
+            Some(&path),
+            None,
+            Some(temp.path().join("home").to_str().unwrap()),
+            Some(temp.path().join("data").to_str().unwrap()),
+        )
+        .unwrap();
+        assert!(matches!(config.model, EmbeddingModel::TestHash { .. }));
+
+        let missing = temp.path().join("missing.toml");
+        assert!(
+            load_embedding_config(Some(&missing), None, Some("/home/u"), None)
+                .unwrap_err()
+                .contains("cannot read server config")
+        );
     }
 }

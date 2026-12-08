@@ -1,4 +1,5 @@
 pub mod devices;
+pub mod hybrid;
 pub mod jobs;
 pub mod owner;
 pub mod portable;
@@ -7,13 +8,17 @@ pub mod schema;
 pub mod search;
 pub mod sessions;
 pub mod similar;
+pub mod usage;
+pub mod vectors;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 
+use crate::embedding::{NotPrepared, Semantic};
 use crate::model::{Change, RecordState};
 
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -21,6 +26,7 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    semantic: Option<Arc<Semantic>>,
 }
 
 #[derive(Debug)]
@@ -43,6 +49,8 @@ pub struct WriteResult {
 #[derive(Debug)]
 pub enum StoreError {
     NotFound(String),
+    NotPrepared { job: Option<i64>, text: String },
+    Preparing(String),
     VersionConflict { id: String, current_version: i64 },
     Invalid(String),
     Busy(String),
@@ -55,6 +63,13 @@ impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::NotFound(message) => write!(f, "{message}"),
+            StoreError::NotPrepared { job: Some(job), .. } => {
+                write!(f, "no prepared passage for job {job}")
+            }
+            StoreError::NotPrepared { job: None, .. } => {
+                write!(f, "no prepared passage")
+            }
+            StoreError::Preparing(message) => write!(f, "{message}"),
             StoreError::VersionConflict {
                 id,
                 current_version,
@@ -72,6 +87,28 @@ impl std::fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+impl StoreError {
+    /// Names the job a passage miss belongs to; any other error is unchanged.
+    pub fn in_job(self, job: i64) -> StoreError {
+        match self {
+            StoreError::NotPrepared { job: None, text } => StoreError::NotPrepared {
+                job: Some(job),
+                text,
+            },
+            other => other,
+        }
+    }
+}
+
+impl From<NotPrepared> for StoreError {
+    fn from(error: NotPrepared) -> StoreError {
+        StoreError::NotPrepared {
+            job: None,
+            text: error.text,
+        }
+    }
+}
 
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
@@ -122,14 +159,28 @@ impl Store {
         let conn = open_file(path)?;
         run_migrations(&conn, schema::MIGRATIONS)?;
 
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            semantic: None,
+        })
     }
 
     pub fn open_in_memory() -> Result<Store, StoreError> {
         let conn = open_memory()?;
         run_migrations(&conn, schema::MIGRATIONS)?;
 
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            semantic: None,
+        })
+    }
+
+    pub fn set_semantic(&mut self, semantic: Arc<Semantic>) {
+        self.semantic = Some(semantic);
+    }
+
+    pub fn semantic(&self) -> Option<&Arc<Semantic>> {
+        self.semantic.as_ref()
     }
 }
 

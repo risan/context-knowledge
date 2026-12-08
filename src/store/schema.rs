@@ -1,4 +1,4 @@
-pub const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE records (
@@ -148,4 +148,62 @@ CREATE TABLE session_summaries (
     job_id INTEGER NOT NULL REFERENCES jobs (id),
     updated_at TEXT NOT NULL
 ) STRICT;
+"#;
+
+const MIGRATION_4: &str = r#"
+CREATE TABLE record_vectors (
+    record_id TEXT PRIMARY KEY REFERENCES records (id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    scale REAL NOT NULL,
+    vector BLOB NOT NULL,
+    embedded_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE embed_queue (
+    record_id TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER records_embed_insert AFTER INSERT ON records
+BEGIN INSERT INTO embed_queue (record_id) SELECT NEW.id
+      WHERE NOT EXISTS (SELECT 1 FROM embed_queue WHERE record_id = NEW.id); END;
+CREATE TRIGGER records_embed_update AFTER UPDATE ON records
+BEGIN INSERT INTO embed_queue (record_id) SELECT NEW.id
+      WHERE NOT EXISTS (SELECT 1 FROM embed_queue WHERE record_id = NEW.id); END;
+CREATE TRIGGER records_embed_delete AFTER DELETE ON records
+BEGIN INSERT INTO embed_queue (record_id) SELECT OLD.id
+      WHERE NOT EXISTS (SELECT 1 FROM embed_queue WHERE record_id = OLD.id); END;
+
+INSERT OR IGNORE INTO embed_queue (record_id) SELECT id FROM records;
+
+CREATE TABLE record_usage (
+    record_id TEXT PRIMARY KEY REFERENCES records (id) ON DELETE CASCADE,
+    search_hits INTEGER NOT NULL DEFAULT 0,
+    gets INTEGER NOT NULL DEFAULT 0,
+    related_hits INTEGER NOT NULL DEFAULT 0,
+    first_used_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE zero_result_queries (
+    seq INTEGER PRIMARY KEY,
+    query TEXT NOT NULL,
+    repo TEXT,
+    all_repos INTEGER NOT NULL,
+    history INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE usage_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    generation INTEGER NOT NULL
+) STRICT;
+INSERT INTO usage_state (id, generation) VALUES (1, 0);
+
+CREATE TABLE job_failure_events (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    count INTEGER NOT NULL
+) STRICT;
+INSERT INTO job_failure_events (id, count) VALUES (1, 0);
 "#;

@@ -63,10 +63,28 @@ A refused HTTP request answers with:
     (why the report could not be posted, or `null`). A run's `result` is
     `failed` when it stopped early, for example with the server unreachable.
 - `jobs` — the job queue: `counts` (`pending`, `running`, `failed`, `done`),
-  `waiting_sessions` (sessions with unextracted turns and no open job), and
-  `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs. The
+  `waiting_sessions` (sessions with unextracted turns and no open job),
+  `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs, and
+  `failure_events` (every job failure since the store was created; unlike a
+  job's `failures`, it never resets). The
   `pending`, `running` and `failed` arrays hold `JobView` objects, described
   under `Job API`.
+- `embedding` — the embedding engine: `model` (the installed model's id, or the
+  configured name before it loads), `state` (`disabled`, `missing`, `loading`,
+  `indexing`, `ready` or `failed`), `error` (the failure, or `null`), `dims`
+  (or `null` before an embedder is installed), `indexed` (records in the vector
+  index) and `pending` (records waiting to be embedded).
+- `usage` — the retrieval signals: `most_used`, `unused` and
+  `zero_result_queries`.
+  - `most_used` — records returned by searches, gets and related lookups, most
+    used first. Each has `id`, `title`, `status`, `scope`, `search_hits`,
+    `gets`, `related_hits`, `last_used_at` and `created_at`.
+  - `unused` — current records, never used before used ones; `last_used_at` is
+    `null` for a record that was never returned.
+  - `zero_result_queries` — the newest searches that returned nothing: `query`,
+    `repo`, `all_repos`, `history`, `device` and `at`.
+- `process` — the server process's memory: `rss_bytes` resident and
+  `peak_rss_bytes` since it started, or `null` when `/proc` is unavailable.
 
 ## `ck search --json`
 
@@ -79,6 +97,11 @@ A refused HTTP request answers with:
 - `repo` — the current repository's identity, or `null` outside a repository.
 - `repo_note` — why there is no repository identity (`not a git repository`,
   `no git remote`, and so on), or `null`.
+- `fallback` — `true` when the answer came from keywords only, because the
+  embedding engine is off, missing, loading, indexing or failed.
+- `fallback_reason` — why the answer fell back, or `null` for a hybrid answer.
+  A server that predates hybrid search answers `true` and
+  `"the server predates hybrid search"`.
 - `results` — up to `--limit` hits (5 by default), best first.
 
 Each result:
@@ -89,7 +112,9 @@ Each result:
 - `scope` — `global` or a repository identity.
 - `kind`, `title` — the record's kind and title.
 - `snippet` — one line of the body, at most 160 characters.
-- `match` — `id`, `title`, `alias` or `keyword`.
+- `match` — `id`, `title`, `alias`, `keyword` or `semantic`. `semantic` marks a
+  hit only the vector side found, and is sent only to clients that ask with
+  `semantic=true`; other clients get `keyword`.
 - `valid_from`, `valid_until` — the validity window, or `null`.
 
 ## `ck get --json`

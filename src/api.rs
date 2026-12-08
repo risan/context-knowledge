@@ -90,6 +90,7 @@ pub enum MatchKind {
     Title,
     Alias,
     Keyword,
+    Semantic,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -159,6 +160,82 @@ pub struct StatusResponse {
     pub collection: CollectionStatus,
     #[serde(default)]
     pub jobs: JobsStatus,
+    #[serde(default)]
+    pub embedding: Option<EmbeddingStatus>,
+    #[serde(default)]
+    pub usage: Option<UsageStatus>,
+    #[serde(default)]
+    pub process: Option<ProcessStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UsageItem {
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    pub scope: String,
+    pub search_hits: i64,
+    pub gets: i64,
+    pub related_hits: i64,
+    pub last_used_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ZeroResultQuery {
+    pub query: String,
+    pub repo: Option<String>,
+    pub all_repos: bool,
+    pub history: bool,
+    pub device: String,
+    pub at: Timestamp,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageStatus {
+    pub most_used: Vec<UsageItem>,
+    pub unused: Vec<UsageItem>,
+    pub zero_result_queries: Vec<ZeroResultQuery>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingState {
+    Disabled,
+    Missing,
+    Loading,
+    Indexing,
+    Ready,
+    Failed,
+}
+
+impl EmbeddingState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EmbeddingState::Disabled => "disabled",
+            EmbeddingState::Missing => "missing",
+            EmbeddingState::Loading => "loading",
+            EmbeddingState::Indexing => "indexing",
+            EmbeddingState::Ready => "ready",
+            EmbeddingState::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingStatus {
+    pub model: String,
+    pub state: EmbeddingState,
+    pub error: Option<String>,
+    pub dims: Option<usize>,
+    pub indexed: i64,
+    pub pending: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessStatus {
+    pub rss_bytes: u64,
+    pub peak_rss_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -169,6 +246,8 @@ pub struct SearchQuery {
     pub all_repos: bool,
     #[serde(default)]
     pub history: bool,
+    #[serde(default)]
+    pub semantic: bool,
     pub limit: Option<usize>,
 }
 
@@ -179,6 +258,19 @@ pub struct SearchResponse {
     pub all_repos: bool,
     pub history: bool,
     pub results: Vec<SearchHit>,
+    #[serde(default = "predates_hybrid")]
+    pub fallback: bool,
+    #[serde(default = "predates_hybrid_reason")]
+    pub fallback_reason: Option<String>,
+}
+
+// A new client reading an old server must report keyword fallback, not hybrid.
+fn predates_hybrid() -> bool {
+    true
+}
+
+fn predates_hybrid_reason() -> Option<String> {
+    Some("the server predates hybrid search".to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -443,6 +535,8 @@ pub struct JobsStatus {
     pub counts: JobCounts,
     pub waiting_sessions: i64,
     pub findings: FindingCounts,
+    #[serde(default)]
+    pub failure_events: i64,
     pub pending: Vec<JobView>,
     pub running: Vec<JobView>,
     pub failed: Vec<JobView>,
