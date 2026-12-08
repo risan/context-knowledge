@@ -16,6 +16,14 @@ cargo build --release
 ./target/release/ck --version
 ```
 
+The first build downloads ONNX Runtime 1.31 once from cdn.pyke.io (a
+112 MB static archive) through `ort-sys`, then links it into `ck`. An offline
+build sets `ORT_LIB_LOCATION` to a directory holding `libonnxruntime.a` and
+`CARGO_NET_OFFLINE=true`. `ck` needs `libstdc++.so.6` (any host that runs the
+current glibc build has it). On x86_64 the embedding model needs AVX2
+(`grep -c avx2 /proc/cpuinfo`); without it the server refuses the model and
+search stays keyword-only with the reason in `ck status`.
+
 ## Run the server
 
 The server has no default address: it refuses to start without one and refuses
@@ -42,19 +50,20 @@ Tailscale address (or a trusted LAN). There is no TLS yet.
 ## Embeddings and hybrid search
 
 `ck search` combines keyword results with a small local multilingual embedding
-model. The model runs on the server host, in pure Rust, and its vectors live in
-the same SQLite database.
+model. The model is `multilingual-e5-small` (MIT), an int8 ONNX export run by
+ONNX Runtime linked into `ck`; its vectors live in the same SQLite database.
 
-Install it once on the server host with one HTTPS download of about 436 MB
-(`tokenizer.json` and `model.safetensors`, pinned by size and sha256):
+Install it once on the server host with one HTTPS download of about 135 MB
+(`tokenizer.json` and `onnx/model_quantized.onnx`, pinned by size and sha256):
 
 ```sh
 ck model install
 ```
 
-`--from <dir>` copies an offline copy of the two files instead (one `tokenizer.json`
-and one `model.safetensors`, in the model directory). Nothing is downloaded in
-tests or in `ck serve`. The server must be restarted after the install to load
+`--from <dir>` copies an offline copy instead; `<dir>` has the repository's own
+layout (`tokenizer.json` and `onnx/model_quantized.onnx`), so a `git clone` or a
+`huggingface-cli download` of `Xenova/multilingual-e5-small` works. Nothing is
+downloaded in tests or in `ck serve`. The server must be restarted after the install to load
 the model; until then, and whenever the model is missing, loading, indexing or
 has failed, search answers from keywords only and `--json` says so:
 
@@ -67,21 +76,23 @@ The shape is documented in [docs/json.md](docs/json.md). The server's
 
 ```toml
 [embedding]
-model = "static-similarity-mrl-multilingual-v1"   # default; "none" turns embeddings off; "test-hash" is for tests
-# dir = "/srv/ck/models/static-similarity-mrl-multilingual-v1"   # default: <data dir>/ck/models/<model>
-# concepts = [["ship", "deploy"]]                  # test-hash only: words that share one vector key
+model = "multilingual-e5-small"   # default; "none" turns embeddings off; "test-hash" is for tests
+# dir = "/srv/ck/models/multilingual-e5-small"   # default: <data dir>/ck/models/<model>
+# concepts = [["ship", "deploy"]]   # test-hash only: words that share one vector key
 ```
 
 New and edited records are embedded in the background; writes never wait for
 the model. After a model change, the server re-embeds every record in the
 background while keyword search keeps answering. The search also returns the
 extraction merge step's candidate matches: a finding worded differently from an
-existing record is offered to the judge as a candidate.
+existing record is offered to the judge as a candidate. The first indexing of a
+large store takes about 75 ms per record with two threads (50 000 records about
+an hour); keyword search keeps answering meanwhile.
 
 `ck status` shows the embedding state and its counts:
 
 ```
-embedding: static-similarity-mrl-multilingual-v1@b68f412/512 ready; 1200 indexed, 0 pending
+embedding: multilingual-e5-small@761b726/384 ready; 1200 indexed, 0 pending
 ```
 
 `ck status` also shows the record usage signals: the most used records, records
@@ -118,13 +129,15 @@ On a client with the printed device token:
 CK_SERVER=http://100.64.0.10:7979 CK_TOKEN=ck_... ck bench run
 ```
 
-`bench run` waits until embedding is ready, runs a canned extraction worker
-through the job API, times 200 sequential `ck search` processes in each
-question's repository scope, and reads the server's peak resident memory from
-`ck status`. It reports p50, p95, max and memory, and exits `0` only when the
-target (p95 under 100 ms, peak resident under 300 MB) is met and every R8
-condition holds. A small or `test-hash` store only measures; it never
-certifies.
+`bench run` waits up to three hours until embedding is ready, runs a canned
+extraction worker through the job API (`--findings`, default 10 new findings of
+about 1 000 characters per extract step; `--findings 0` is a baseline), times
+200 sequential `ck search` processes in each question's repository scope, and
+reads the server's peak resident memory from `ck status`. It reports p50, p95,
+max and memory, and exits `0` only when the target (p95 under 100 ms, peak
+resident under 300 MB) is met and every R8 condition holds, including findings
+embedded while the searches ran. A small or `test-hash` store only measures; it
+never certifies.
 
 ## Devices
 
@@ -450,6 +463,14 @@ upgrading:
 1. Stop `ck serve`.
 2. Copy the database file together with the `-wal` and `-shm` files beside it.
 3. Start the new `ck`. The model install is separate (`ck model install`).
+
+The embedding model changed to `multilingual-e5-small`: a `server.toml` that
+still names `static-similarity-mrl-multilingual-v1` fails at start with an
+unknown-model error naming the valid models. The next start queues every record
+for the new model in the background (keyword search answers meanwhile); each
+record's single vector row is overwritten, so no old vector is loaded. The old
+model directory (`<data dir>/ck/models/static-similarity-mrl-multilingual-v1`,
+about 436 MB) is no longer read and can be deleted.
 
 To roll back: stop the new server, run `ck export <dir>` with the new binary
 (records only), put the copy back, start the previous binary, and run

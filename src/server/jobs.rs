@@ -483,6 +483,74 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    #[ignore = "needs CK_TEST_MODEL_DIR with the real model"]
+    fn prepared_extract_submit_on_the_real_model() {
+        let Ok(dir) = std::env::var("CK_TEST_MODEL_DIR") else {
+            println!("CK_TEST_MODEL_DIR is not set; skipping the real-model contention test");
+
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("ck.db")).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let model =
+            crate::embedding::e5::load(std::path::Path::new(&dir), &crate::embedding::e5::E5_SMALL)
+                .unwrap();
+        let semantic = Semantic::with_embedder(Arc::new(model));
+        store.set_semantic(Arc::clone(&semantic));
+        let findings: Vec<serde_json::Value> = (0..50)
+            .map(|index| {
+                let body = format!(
+                    "ck bench finding {index} {}",
+                    "deploy monday release billing queue invoice ".repeat(50)
+                );
+                serde_json::json!({
+                    "kind": "fact",
+                    "title": format!("ck bench finding {index}"),
+                    "body": body,
+                    "aliases": [],
+                    "valid_from": null,
+                    "valid_until": null,
+                    "links": [],
+                    "quotes": [{"turn": 0, "text": "we deploy", "states_fact": true}],
+                })
+            })
+            .collect();
+        let output = serde_json::json!({"summary": "s", "findings": findings}).to_string();
+        let texts = store.submit_passages(job, &lease, &output).unwrap();
+        assert_eq!(texts.len(), 50);
+        let started = Instant::now();
+        let preparation = semantic.prepare(job, &texts, None);
+        let preparation_time = started.elapsed();
+        assert_eq!(preparation, crate::embedding::Preparation::Done);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        let started = Instant::now();
+        let outcome = {
+            let _guard = semantic.strict(&[job]);
+            store
+                .submit_step(job, &lease, &output, &settings, at("2026-12-03T00:00:00Z"))
+                .unwrap()
+        };
+        let locked_time = started.elapsed();
+        println!(
+            "preparation of 50 findings: {:.0} ms; guarded submit: {:.0} ms",
+            preparation_time.as_secs_f64() * 1000.0,
+            locked_time.as_secs_f64() * 1000.0
+        );
+        assert!(matches!(
+            outcome.state,
+            crate::api::JobState::Done | crate::api::JobState::Pending
+        ));
+        assert!(
+            locked_time < Duration::from_millis(250),
+            "guarded submit took {locked_time:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn extract_submit_embeds_outside_the_store_lock() {
         let temp = tempfile::tempdir().unwrap();
