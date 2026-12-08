@@ -60,7 +60,6 @@ CREATE TABLE touched_repos (
 ) STRICT;
 "#;
 
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Carry {
     pub message: String,

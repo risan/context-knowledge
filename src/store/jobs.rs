@@ -199,9 +199,8 @@ fn load_session(conn: &Connection, seq: i64) -> Result<Option<JobSession>, Store
     let harness = Harness::parse(&harness)
         .ok_or_else(|| StoreError::Data(format!("unknown session harness {harness:?}")))?;
     let touched = {
-        let mut statement = conn.prepare(
-            "SELECT repo FROM session_repos WHERE session_seq = ?1 ORDER BY ord",
-        )?;
+        let mut statement =
+            conn.prepare("SELECT repo FROM session_repos WHERE session_seq = ?1 ORDER BY ord")?;
         let rows = statement.query_map([seq], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
@@ -1161,7 +1160,11 @@ fn claim_attempt(
             );
             progress.part = Some(span);
             progress.offered = prefix;
-            ("extract".to_string(), extract_system(&prompt_session), prompt)
+            (
+                "extract".to_string(),
+                extract_system(&prompt_session),
+                prompt,
+            )
         } else {
             let undecided: Vec<usize> = (0..progress.findings.len())
                 .filter(|index| progress.decided.get(*index).cloned().flatten().is_none())
@@ -1177,8 +1180,9 @@ fn claim_attempt(
 
             fill_job_findings(conn, semantic, &progress.findings)
                 .map_err(|error| error.in_job(row.id))?;
-            let built = build_judge_items(conn, semantic, &progress.findings, &progress, &undecided)
-                .map_err(|error| error.in_job(row.id))?;
+            let built =
+                build_judge_items(conn, semantic, &progress.findings, &progress, &undecided)
+                    .map_err(|error| error.in_job(row.id))?;
             let budget = judge_budget(max_input_chars);
             let items: Vec<JudgeItem<'_>> = built
                 .iter()
@@ -3862,9 +3866,14 @@ mod tests {
         assert_eq!(progress.decided[1], None);
 
         let undecided = [1];
-        let built =
-            build_judge_items(&store.conn, Some(&semantic), &progress.findings, &progress, &undecided)
-                .unwrap();
+        let built = build_judge_items(
+            &store.conn,
+            Some(&semantic),
+            &progress.findings,
+            &progress,
+            &undecided,
+        )
+        .unwrap();
         let handles: Vec<&str> = built[0]
             .handles
             .iter()
@@ -5840,7 +5849,10 @@ mod tests {
             .collect();
         let refs: Vec<&str> = repos.iter().map(String::as_str).collect();
         seed_touched(&mut store, Harness::Claude, "s1", &refs);
-        assert_eq!(store.touched_repos(Harness::Claude, "s1").unwrap().len(), 20);
+        assert_eq!(
+            store.touched_repos(Harness::Claude, "s1").unwrap().len(),
+            20
+        );
         let settings = settings();
         store.job_tick(&settings, at(T2)).unwrap();
         let step = claim_at(&mut store, &settings, &offers(&[("fake", 32_000)]), at(T2)).unwrap();
@@ -5977,24 +5989,14 @@ mod tests {
     fn submission_uses_the_offered_list_of_its_step() {
         let mut store = Store::open_in_memory().unwrap();
         seed_session(&mut store, Harness::Claude, "s1", None, &[user("hello")]);
-        seed_touched(
-            &mut store,
-            Harness::Claude,
-            "s1",
-            &["github.com/acme/a"],
-        );
+        seed_touched(&mut store, Harness::Claude, "s1", &["github.com/acme/a"]);
         let settings = settings();
         store.job_tick(&settings, at(T2)).unwrap();
         let step = claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), at(T2)).unwrap();
         let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
         assert_eq!(prompt["session"]["repos"], json!(["github.com/acme/a"]));
 
-        seed_touched(
-            &mut store,
-            Harness::Claude,
-            "s1",
-            &["github.com/acme/b"],
-        );
+        seed_touched(&mut store, Harness::Claude, "s1", &["github.com/acme/b"]);
         let finding = finding_json(
             "fact",
             "Deploy day",
@@ -6032,7 +6034,11 @@ mod tests {
         assert_eq!(step.system, EXTRACT_SYSTEM);
         let text: String = store
             .conn
-            .query_row("SELECT progress FROM jobs WHERE id = ?1", [step.job], |row| row.get(0))
+            .query_row(
+                "SELECT progress FROM jobs WHERE id = ?1",
+                [step.job],
+                |row| row.get(0),
+            )
             .unwrap();
         let progress: Value = serde_json::from_str(&text).unwrap();
         assert!(progress.get("offered").is_none(), "{progress}");
@@ -6126,11 +6132,7 @@ mod tests {
     fn findings_match_only_records_of_their_scope() {
         let mut store = Store::open_in_memory().unwrap();
         let mut ids = Vec::new();
-        for scope in [
-            "github.com/acme/a",
-            "github.com/acme/b",
-            "global",
-        ] {
+        for scope in ["github.com/acme/a", "github.com/acme/b", "global"] {
             let record = seed_record(
                 &mut store,
                 "Deploy day is Monday",
@@ -6142,18 +6144,12 @@ mod tests {
             ids.push(record.id);
         }
         let mut progress = Progress::start(0);
-        for scope in [
-            "github.com/acme/a",
-            "github.com/acme/b",
-            "global",
-        ] {
-            progress
-                .findings
-                .push(scoped_finding(
-                    "Deploy day is Monday",
-                    "Production deploys happen on Monday.",
-                    scope,
-                ));
+        for scope in ["github.com/acme/a", "github.com/acme/b", "global"] {
+            progress.findings.push(scoped_finding(
+                "Deploy day is Monday",
+                "Production deploys happen on Monday.",
+                scope,
+            ));
             progress.decided.push(None);
             progress.judged_against.push(None);
             progress.judged_earlier.push(None);
@@ -6215,13 +6211,7 @@ mod tests {
     #[test]
     fn same_title_in_three_scopes_makes_three_records() {
         let mut store = Store::open_in_memory().unwrap();
-        seed_session(
-            &mut store,
-            Harness::Claude,
-            "s1",
-            None,
-            &[user("hello")],
-        );
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("hello")]);
         seed_touched(
             &mut store,
             Harness::Claude,
@@ -6232,11 +6222,7 @@ mod tests {
         store.job_tick(&settings, at(T2)).unwrap();
         let step = claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), at(T2)).unwrap();
         let mut findings = Vec::new();
-        for scope in [
-            "github.com/acme/a",
-            "github.com/acme/b",
-            "global",
-        ] {
+        for scope in ["github.com/acme/a", "github.com/acme/b", "global"] {
             let mut finding = finding_json(
                 "fact",
                 "Deploy day",
@@ -6296,5 +6282,4 @@ mod tests {
             ]
         );
     }
-
 }

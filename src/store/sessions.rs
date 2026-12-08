@@ -205,9 +205,9 @@ impl Store {
         let Some(session_seq) = session_seq else {
             return Ok(Vec::new());
         };
-        let mut statement = self.conn.prepare(
-            "SELECT repo FROM session_repos WHERE session_seq = ?1 ORDER BY ord",
-        )?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT repo FROM session_repos WHERE session_seq = ?1 ORDER BY ord")?;
         let rows = statement.query_map([session_seq], |row| row.get::<_, String>(0))?;
 
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -948,7 +948,9 @@ mod tests {
         );
 
         let wide = meta(Harness::Claude, "s2");
-        let first: Vec<String> = (0..20).map(|index| format!("github.com/acme/r{index:02}")).collect();
+        let first: Vec<String> = (0..20)
+            .map(|index| format!("github.com/acme/r{index:02}"))
+            .collect();
         let second: Vec<String> = (20..40)
             .map(|index| format!("github.com/acme/r{index:02}"))
             .collect();
@@ -1012,7 +1014,10 @@ mod tests {
                 accepted: 0
             }
         );
-        assert_eq!(store.list_sessions(false, 10).unwrap()[0].updated_at, before);
+        assert_eq!(
+            store.list_sessions(false, 10).unwrap()[0].updated_at,
+            before
+        );
         assert_eq!(
             store.touched_repos(Harness::Claude, "s1").unwrap(),
             list(&["x"])
@@ -1135,7 +1140,8 @@ mod tests {
 
     fn raw_version_6(path: &Path) {
         let conn = Connection::open(path).unwrap();
-        conn.execute_batch(&schema::MIGRATIONS[..6].join("\n")).unwrap();
+        conn.execute_batch(&schema::MIGRATIONS[..6].join("\n"))
+            .unwrap();
         conn.pragma_update(None, "user_version", 6).unwrap();
         conn.execute(
             "INSERT INTO sessions
@@ -1149,4 +1155,3 @@ mod tests {
         .unwrap();
     }
 }
-

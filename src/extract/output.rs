@@ -811,7 +811,10 @@ mod tests {
         assert_eq!(
             default_scope(
                 None,
-                &["github.com/acme/a".to_string(), "github.com/acme/b".to_string()]
+                &[
+                    "github.com/acme/a".to_string(),
+                    "github.com/acme/b".to_string()
+                ]
             ),
             "global"
         );
@@ -826,5 +829,4 @@ mod tests {
 
         assert_eq!(result.findings[0].content.scope, "github.com/acme/w");
     }
-
 }

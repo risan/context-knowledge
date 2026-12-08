@@ -433,10 +433,7 @@ mod tests {
             lexical(Path::new("/h/code/a/../c")),
             PathBuf::from("/h/code/c")
         );
-        assert_eq!(
-            lexical(Path::new("/abs/./x/../y")),
-            PathBuf::from("/abs/y")
-        );
+        assert_eq!(lexical(Path::new("/abs/./x/../y")), PathBuf::from("/abs/y"));
         assert_eq!(lexical(Path::new("/../x")), PathBuf::from("/x"));
     }
 
@@ -486,7 +483,11 @@ mod tests {
 
         assert_eq!(ranked.len(), 20);
         assert_eq!(ranked[0], "github.com/acme/own");
-        assert!(!ranked.iter().any(|identity| identity == "github.com/acme/r03"));
+        assert!(
+            !ranked
+                .iter()
+                .any(|identity| identity == "github.com/acme/r03")
+        );
     }
 
     #[test]

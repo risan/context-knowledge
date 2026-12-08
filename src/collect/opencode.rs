@@ -4,11 +4,11 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 
+use super::touched;
 use super::{
     ContentValue, Discovery, Found, SessionHeader, SourceRecord, SourceRef, ToolCall, TurnsRead,
     content_text, major_version, make_turn, timestamp_from_millis, tool_text,
 };
-use super::touched;
 use crate::api::UnknownFormatSession;
 use crate::model::{Author, Harness};
 

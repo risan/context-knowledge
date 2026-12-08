@@ -885,7 +885,9 @@ fn scoped_ids(server: &TestServer) -> Vec<(String, String)> {
         .unwrap();
 
     statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
@@ -895,7 +897,9 @@ fn scoped_ids(server: &TestServer) -> Vec<(String, String)> {
 fn multi_repo_session_files_records_under_their_repos() {
     let fake = FakeProvider::start();
     fake.on_judge_all_new();
-    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| reply_with_three_repos());
+    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| {
+        reply_with_three_repos()
+    });
     let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
     let home = CollectHome::new();
     let (a, _b) = two_repo_session(&home);
@@ -973,7 +977,9 @@ fn assert_backfilled(server: &TestServer) {
 fn backfilled_repos_reach_a_job_queued_before_the_backfill() {
     let fake = FakeProvider::start();
     fake.on_judge_all_new();
-    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| reply_with_three_repos());
+    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| {
+        reply_with_three_repos()
+    });
     let mut server = TestServer::start_with_config("[jobs]\nsettle_minutes = 0\npoll_secs = 1\n");
     let home = CollectHome::new();
     two_repo_session(&home);
@@ -1002,7 +1008,9 @@ fn backfilled_repos_reach_a_job_queued_before_the_backfill() {
 fn backfilled_repos_reach_the_first_extraction() {
     let fake = FakeProvider::start();
     fake.on_judge_all_new();
-    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| reply_with_three_repos());
+    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| {
+        reply_with_three_repos()
+    });
     let mut server = TestServer::start_with_config("[jobs]\nsettle_minutes = 600\npoll_secs = 1\n");
     let home = CollectHome::new();
     two_repo_session(&home);

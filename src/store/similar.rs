@@ -940,9 +940,21 @@ mod tests {
                 confirmed: false,
             });
         };
-        scoped("Deploy day is Monday", "production deploys on monday", "github.com/acme/a");
-        scoped("Deploy day is Monday", "production deploys on monday", "github.com/acme/b");
-        scoped("Deploy day for widgets is Friday", "widgets deploys happen on friday", "github.com/acme/a");
+        scoped(
+            "Deploy day is Monday",
+            "production deploys on monday",
+            "github.com/acme/a",
+        );
+        scoped(
+            "Deploy day is Monday",
+            "production deploys on monday",
+            "github.com/acme/b",
+        );
+        scoped(
+            "Deploy day for widgets is Friday",
+            "widgets deploys happen on friday",
+            "github.com/acme/a",
+        );
         fill_job_findings(&store.conn, None, &progress.findings).unwrap();
 
         assert_eq!(
@@ -954,5 +966,4 @@ mod tests {
             vec![0]
         );
     }
-
 }

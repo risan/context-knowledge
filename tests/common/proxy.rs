@@ -169,9 +169,7 @@ impl RecordingProxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("cannot bind the recording proxy");
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let upstream = upstream_url
-            .trim_start_matches("http://")
-            .to_string();
+        let upstream = upstream_url.trim_start_matches("http://").to_string();
         let state = Arc::new(ProxyState {
             upstream,
             bodies: Mutex::new(Vec::new()),

@@ -264,7 +264,6 @@ fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

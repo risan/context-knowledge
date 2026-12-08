@@ -581,11 +581,7 @@ fn count_source(
                 }
                 let mut identities = Vec::new();
                 for candidate in &call.candidates {
-                    let path = touched::resolve(
-                        candidate,
-                        Path::new(&found.header.cwd),
-                        home,
-                    );
+                    let path = touched::resolve(candidate, Path::new(&found.header.cwd), home);
                     if let Some(identity) = finder.identity(&path) {
                         identities.push(identity);
                     }
@@ -831,13 +827,7 @@ pub fn run(
         if touched.rules_key != key || found.end < touched.position.offset {
             touched = Touched::start(harness, &key);
         }
-        let counted = match count_source(
-            harness,
-            &found,
-            &mut touched,
-            &mut finder,
-            &paths.home,
-        ) {
+        let counted = match count_source(harness, &found, &mut touched, &mut finder, &paths.home) {
             Ok(_) => match state.save_touched(harness, &found.header.native_id, &touched) {
                 Ok(()) => true,
                 Err(error) => {
@@ -859,153 +849,152 @@ pub fn run(
         let list = touched.ranked(identity.as_deref(), |id| rules.excludes_identity(id));
 
         if counted {
-        'read: loop {
-            let read = match read_harness(harness, &found.source, start.offset, found.header.child)
-            {
-                Ok(read) => read,
-                Err(error) => {
-                    refused.push(format!(
-                        "{} {}: {error}",
-                        harness.as_str(),
-                        found.header.native_id
-                    ));
+            'read: loop {
+                let read =
+                    match read_harness(harness, &found.source, start.offset, found.header.child) {
+                        Ok(read) => read,
+                        Err(error) => {
+                            refused.push(format!(
+                                "{} {}: {error}",
+                                harness.as_str(),
+                                found.header.native_id
+                            ));
 
-                    break;
-                }
-            };
-            session_malformed += read.malformed;
-            let (records, numbered, _calls) = clean_records(&read, &start);
-            session_turns += numbered.len() as i64;
-
-            loop {
-                let mut batch: Vec<Turn> = Vec::new();
-                let mut first_turn = None;
-                let mut bytes = 0;
-                for turn in numbered.iter().filter(|turn| turn.seq >= known) {
-                    if batch.len() == MAX_BATCH_TURNS {
-                        break;
-                    }
-                    if !batch.is_empty() && bytes + turn.turn.text.len() > MAX_BATCH_BYTES {
-                        break;
-                    }
-                    if first_turn.is_none() {
-                        first_turn = Some(turn.seq);
-                    }
-                    bytes += turn.turn.text.len();
-                    batch.push(turn.turn.clone());
-                }
-                let (first_turn, batch) = match first_turn {
-                    Some(first_turn) => (first_turn, batch),
-                    None => {
-                        if touched.delivered || read.more {
                             break;
                         }
+                    };
+                session_malformed += read.malformed;
+                let (records, numbered, _calls) = clean_records(&read, &start);
+                session_turns += numbered.len() as i64;
 
-                        (known, Vec::new())
+                loop {
+                    let mut batch: Vec<Turn> = Vec::new();
+                    let mut first_turn = None;
+                    let mut bytes = 0;
+                    for turn in numbered.iter().filter(|turn| turn.seq >= known) {
+                        if batch.len() == MAX_BATCH_TURNS {
+                            break;
+                        }
+                        if !batch.is_empty() && bytes + turn.turn.text.len() > MAX_BATCH_BYTES {
+                            break;
+                        }
+                        if first_turn.is_none() {
+                            first_turn = Some(turn.seq);
+                        }
+                        bytes += turn.turn.text.len();
+                        batch.push(turn.turn.clone());
                     }
-                };
-                let upload = SessionUpload {
-                    harness,
-                    session: found.header.native_id.clone(),
-                    parent: found.header.parent.clone(),
-                    cwd: found.header.cwd.clone(),
-                    repo: identity.clone(),
-                    started_at: found.header.started_at,
-                    first_turn,
-                    turns: batch,
-                    touched_repos: list.clone(),
-                };
-                match client.upload_session(&upload) {
-                    Ok(response) => {
-                        if response.turn_count < first_turn {
-                            if gap_seen {
-                                refused.push(format!(
-                                    "{} {}: the server lost turns again",
-                                    harness.as_str(),
-                                    found.header.native_id
-                                ));
-
-                                break 'read;
+                    let (first_turn, batch) = match first_turn {
+                        Some(first_turn) => (first_turn, batch),
+                        None => {
+                            if touched.delivered || read.more {
+                                break;
                             }
-                            gap_seen = true;
-                            known = response.turn_count;
-                            start = Position::start(harness);
 
-                            continue 'read;
+                            (known, Vec::new())
                         }
-                        known = response.turn_count;
-                        if response.accepted > 0 {
-                            session_uploaded = true;
-                            uploaded_turns += response.accepted;
-                        }
-                        if !touched.delivered {
-                            touched.delivered = true;
-                            if let Err(error) = state.save_touched(
-                                harness,
-                                &found.header.native_id,
-                                &touched,
-                            ) {
+                    };
+                    let upload = SessionUpload {
+                        harness,
+                        session: found.header.native_id.clone(),
+                        parent: found.header.parent.clone(),
+                        cwd: found.header.cwd.clone(),
+                        repo: identity.clone(),
+                        started_at: found.header.started_at,
+                        first_turn,
+                        turns: batch,
+                        touched_repos: list.clone(),
+                    };
+                    match client.upload_session(&upload) {
+                        Ok(response) => {
+                            if response.turn_count < first_turn {
+                                if gap_seen {
+                                    refused.push(format!(
+                                        "{} {}: the server lost turns again",
+                                        harness.as_str(),
+                                        found.header.native_id
+                                    ));
+
+                                    break 'read;
+                                }
+                                gap_seen = true;
+                                known = response.turn_count;
+                                start = Position::start(harness);
+
+                                continue 'read;
+                            }
+                            known = response.turn_count;
+                            if response.accepted > 0 {
+                                session_uploaded = true;
+                                uploaded_turns += response.accepted;
+                            }
+                            if !touched.delivered {
+                                touched.delivered = true;
+                                if let Err(error) =
+                                    state.save_touched(harness, &found.header.native_id, &touched)
+                                {
+                                    aborted = Some(error);
+
+                                    break 'read;
+                                }
+                            }
+                            progress.update(&upload_line(done, total, uploaded_turns));
+                            let next = checkpoint(&start, &records, read.end, known - start.turns);
+                            if let Err(error) =
+                                state.save_position(harness, &found.header.native_id, &next)
+                            {
                                 aborted = Some(error);
 
                                 break 'read;
                             }
                         }
-                        progress.update(&upload_line(done, total, uploaded_turns));
-                        let next = checkpoint(&start, &records, read.end, known - start.turns);
-                        if let Err(error) =
-                            state.save_position(harness, &found.header.native_id, &next)
-                        {
-                            aborted = Some(error);
+                        Err(ClientError::Rejected {
+                            status: 400,
+                            message,
+                        }) => {
+                            refused.push(format!(
+                                "{} {}: {message}",
+                                harness.as_str(),
+                                found.header.native_id
+                            ));
+
+                            break 'read;
+                        }
+                        Err(error) => {
+                            aborted = Some(client_message(client, error));
 
                             break 'read;
                         }
                     }
-                    Err(ClientError::Rejected {
-                        status: 400,
-                        message,
-                    }) => {
-                        refused.push(format!(
-                            "{} {}: {message}",
-                            harness.as_str(),
-                            found.header.native_id
-                        ));
-
-                        break 'read;
-                    }
-                    Err(error) => {
-                        aborted = Some(client_message(client, error));
-
-                        break 'read;
-                    }
                 }
-            }
 
-            if let Some(version) = &read.unknown_version {
-                harness_runs[harness_index].0.unknown_format += 1;
-                unknown_format_sessions.push(UnknownFormatSession {
-                    harness,
-                    session: found.header.native_id.clone(),
-                    version: Some(version.clone()),
-                });
+                if let Some(version) = &read.unknown_version {
+                    harness_runs[harness_index].0.unknown_format += 1;
+                    unknown_format_sessions.push(UnknownFormatSession {
+                        harness,
+                        session: found.header.native_id.clone(),
+                        version: Some(version.clone()),
+                    });
+                    let next = checkpoint(&start, &records, read.end, known - start.turns);
+                    if let Err(error) = state.save_position(harness, &found.header.native_id, &next)
+                    {
+                        aborted = Some(error);
+                    }
+
+                    break;
+                }
+
                 let next = checkpoint(&start, &records, read.end, known - start.turns);
                 if let Err(error) = state.save_position(harness, &found.header.native_id, &next) {
                     aborted = Some(error);
+
+                    break;
                 }
-
-                break;
+                if !read.more || next.offset == start.offset {
+                    break;
+                }
+                start = next;
             }
-
-            let next = checkpoint(&start, &records, read.end, known - start.turns);
-            if let Err(error) = state.save_position(harness, &found.header.native_id, &next) {
-                aborted = Some(error);
-
-                break;
-            }
-            if !read.more || next.offset == start.offset {
-                break;
-            }
-            start = next;
-        }
         }
 
         if session_uploaded {
@@ -1217,12 +1206,7 @@ mod tests {
             records: vec![
                 record(10, "m0", "Bash {\"command\":\"ls /abs/x\"}", vec!["/abs/x"]),
                 record(20, "m1", "before <private>alpha", Vec::new()),
-                record(
-                    30,
-                    "m1",
-                    "Read {\"file_path\":\"/abs/p\"}",
-                    vec!["/abs/p"],
-                ),
+                record(30, "m1", "Read {\"file_path\":\"/abs/p\"}", vec!["/abs/p"]),
                 record(
                     40,
                     "m2",
@@ -1252,5 +1236,4 @@ mod tests {
             ]
         );
     }
-
 }

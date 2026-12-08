@@ -103,9 +103,7 @@ impl ScopeRules {
     /// Whether one canonical identity is excluded, by exact entry or owner
     /// pattern (exclude wins over every include).
     pub fn excludes_identity(&self, identity: &str) -> bool {
-        self.exclude_repos
-            .iter()
-            .any(|repo| repo == identity)
+        self.exclude_repos.iter().any(|repo| repo == identity)
             || self
                 .exclude_owners
                 .iter()
@@ -1836,10 +1834,7 @@ mod tests {
             finder.identity(&a.join("src/missing.rs")).as_deref(),
             Some("github.com/acme/a")
         );
-        assert_eq!(
-            finder.identity(&a).as_deref(),
-            Some("github.com/acme/a")
-        );
+        assert_eq!(finder.identity(&a).as_deref(), Some("github.com/acme/a"));
         assert_eq!(finder.identity(&n.join("f")), None);
         assert_eq!(finder.identity(&plain.join("f")), None);
         assert_eq!(finder.identity(&s.join("f")), None);

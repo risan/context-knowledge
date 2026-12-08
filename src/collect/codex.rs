@@ -5,12 +5,12 @@ use serde_json::Value;
 
 use super::jsonl::JsonlReader;
 use super::state::CollectState;
+use super::touched;
 use super::{
     ContentValue, Discovery, Found, IN_MEMORY_LINE, READ_CHUNK_TURNS, SessionHeader, SourceRecord,
     SourceRef, ToolCall, TurnsRead, content_text, major_version, make_turn, parse_timestamp,
     tool_input_text, tool_text,
 };
-use super::touched;
 use crate::api::UnknownFormatSession;
 use crate::model::{Author, Harness};
 

@@ -1,11 +1,11 @@
 mod common;
 
+use common::proxy::RecordingProxy;
 use common::sessions::{
     CollectHome, FixtureTurn, append_claude, append_codex, append_omp, append_opencode, append_raw,
     claude_session, claude_subagent, codex_session, forget_touched, omp_child, omp_session,
     opencode_db, opencode_session,
 };
-use common::proxy::RecordingProxy;
 use common::{TEST_DEVICE, TestServer, free_port_url};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -2223,7 +2223,10 @@ fn touched_repos_per_harness() {
     let codex = codex_session(home.home(), &cwd, "codex-1", start, &[], None, None);
     codex_function_call(&codex, json!({"path": format!("{root}/code/a/src/x.rs")}));
     codex_function_call(&codex, json!({"path": "~/code/b/y.rs"}));
-    codex_function_call(&codex, json!({"command": ["bash", "-lc", "cd ../c && make"]}));
+    codex_function_call(
+        &codex,
+        json!({"command": ["bash", "-lc", "cd ../c && make"]}),
+    );
     codex_function_call(
         &codex,
         json!({"command": ["bash", "-lc", format!("cat \"{spaced}\"")]}),
@@ -2277,7 +2280,12 @@ fn touched_repos_per_harness() {
     opencode_session(&conn, "opencode-1", None, &cwd, start, &opencode_turns);
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
 
     let mut expected = vec![
@@ -2294,7 +2302,11 @@ fn touched_repos_per_harness() {
         (ck::model::Harness::Claude, "claude-1", None),
         (ck::model::Harness::Omp, "omp-1", None),
         (ck::model::Harness::Opencode, "opencode-1", None),
-        (ck::model::Harness::Codex, "codex-1", Some(identity("patch"))),
+        (
+            ck::model::Harness::Codex,
+            "codex-1",
+            Some(identity("patch")),
+        ),
     ] {
         let stored = server.store().touched_repos(harness, session).unwrap();
         assert_eq!(stored.first(), Some(&identity("a")), "{harness:?}");
@@ -2343,7 +2355,10 @@ fn touched_repos_respect_exclusions_and_privacy() {
         FixtureTurn::ToolCall("Read", json!({"file_path": secret_text})),
         FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/o/f")})),
         FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/scratch/s/f")})),
-        FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/link/f")})),
+        FixtureTurn::ToolCall(
+            "Read",
+            json!({"file_path": format!("{root}/code/a/link/f")}),
+        ),
         FixtureTurn::ToolCall(
             "Read",
             json!({"file_path": tmp.path().join("f").display().to_string()}),
@@ -2381,7 +2396,12 @@ fn touched_repos_respect_exclusions_and_privacy() {
     );
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
 
     let want = vec![identity("a"), identity("b")];
@@ -2390,14 +2410,26 @@ fn touched_repos_respect_exclusions_and_privacy() {
     for body in &bodies {
         assert_eq!(body["touched_repos"], json!(want), "{body}");
         let repos = body["touched_repos"].as_array().unwrap();
-        assert!(repos.iter().all(|repo| !repo.as_str().unwrap().starts_with('/')));
+        assert!(
+            repos
+                .iter()
+                .all(|repo| !repo.as_str().unwrap().starts_with('/'))
+        );
     }
-    let stored = server.store().touched_repos(ck::model::Harness::Claude, "claude-1").unwrap();
+    let stored = server
+        .store()
+        .touched_repos(ck::model::Harness::Claude, "claude-1")
+        .unwrap();
     assert_eq!(stored, want);
     let texts = all_turn_texts(&server);
-    assert!(texts.iter().any(|text| text.contains(&secret_text)), "{texts:?}");
     assert!(
-        texts.iter().all(|text| !text.contains("alpha") && !text.contains("beta")),
+        texts.iter().any(|text| text.contains(&secret_text)),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .all(|text| !text.contains("alpha") && !text.contains("beta")),
         "{texts:?}"
     );
     assert_eq!(
@@ -2413,7 +2445,10 @@ fn touched_list_is_bounded_and_ranked() {
     let start = ts("2026-12-01T10:00:00Z");
     let own = home.repo("code/r00", "git@github.com:acme/r00.git");
     for index in 1..25 {
-        home.repo(&format!("code/r{index:02}"), &format!("git@github.com:acme/r{index:02}.git"));
+        home.repo(
+            &format!("code/r{index:02}"),
+            &format!("git@github.com:acme/r{index:02}.git"),
+        );
     }
     let root = home.home().display().to_string();
     let cwd = own.to_str().unwrap().to_string();
@@ -2441,10 +2476,21 @@ fn touched_list_is_bounded_and_ranked() {
     claude_session(home.home(), &cwd, "claude-1", start, &turns);
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
 
-    let mut want = vec![identity("r00"), identity("r24"), identity("r23"), identity("r01"), identity("r22")];
+    let mut want = vec![
+        identity("r00"),
+        identity("r24"),
+        identity("r23"),
+        identity("r01"),
+        identity("r22"),
+    ];
     for index in 2..17 {
         want.push(identity(&format!("r{index:02}")));
     }
@@ -2463,7 +2509,10 @@ fn ranking_counts_the_whole_source_before_the_first_upload() {
     let start = ts("2026-12-01T10:00:00Z");
     let own = home.repo("code/r00", "git@github.com:acme/r00.git");
     for index in 1..22 {
-        home.repo(&format!("code/r{index:02}"), &format!("git@github.com:acme/r{index:02}.git"));
+        home.repo(
+            &format!("code/r{index:02}"),
+            &format!("git@github.com:acme/r{index:02}.git"),
+        );
     }
     let root = home.home().display().to_string();
     let cwd = own.to_str().unwrap().to_string();
@@ -2484,7 +2533,12 @@ fn ranking_counts_the_whole_source_before_the_first_upload() {
     claude_session(home.home(), &cwd, "claude-1", start, &turns);
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let wanted = proxy.bodies("/api/v1/sessions").first().cloned().unwrap();
     let list = wanted["touched_repos"].as_array().unwrap();
@@ -2494,7 +2548,10 @@ fn ranking_counts_the_whole_source_before_the_first_upload() {
     let home = CollectHome::new();
     home.repo("code/r00", "git@github.com:acme/r00.git");
     for index in 1..22 {
-        home.repo(&format!("code/r{index:02}"), &format!("git@github.com:acme/r{index:02}.git"));
+        home.repo(
+            &format!("code/r{index:02}"),
+            &format!("git@github.com:acme/r{index:02}.git"),
+        );
     }
     let root = home.home().display().to_string();
     let cwd = home.home().join("code/r00").to_str().unwrap().to_string();
@@ -2516,11 +2573,21 @@ fn ranking_counts_the_whole_source_before_the_first_upload() {
 
     let proxy = RecordingProxy::start(server.url());
     proxy.fail_sessions(true);
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_ne!(output.status.code(), Some(0), "{}", stderr_of(&output));
 
     proxy.fail_sessions(false);
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let retried = proxy.bodies("/api/v1/sessions").last().cloned().unwrap();
     assert_eq!(retried["touched_repos"], wanted["touched_repos"]);
@@ -2565,7 +2632,15 @@ fn backfill_sessions(home: &CollectHome, cwd: &str, start: Timestamp) {
                 {"type":"tool_use","id":"t9","name":"Read",
                  "input":{"file_path":format!("{root}/code/p/f")}}]}}),
     );
-    let codex = codex_session(home.home(), cwd, "codex-1", start, &[FixtureTurn::User("start")], None, None);
+    let codex = codex_session(
+        home.home(),
+        cwd,
+        "codex-1",
+        start,
+        &[FixtureTurn::User("start")],
+        None,
+        None,
+    );
     append_raw(
         &codex,
         json!({
@@ -2629,7 +2704,12 @@ fn backfill_delivers_touched_repos_without_resending_turns() {
     forget_touched(&home, &server);
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let bodies = proxy.bodies("/api/v1/sessions");
     assert_eq!(bodies.len(), 5, "{bodies:?}");
@@ -2663,13 +2743,20 @@ fn backfill_delivers_touched_repos_without_resending_turns() {
     let state = ck::collect::state::CollectState::open(&path).unwrap();
     for (harness, session) in &ids {
         assert!(
-            state.touched(*harness, session).is_some_and(|touched| touched.delivered),
+            state
+                .touched(*harness, session)
+                .is_some_and(|touched| touched.delivered),
             "{session}"
         );
     }
     drop(state);
 
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert_eq!(proxy.bodies("/api/v1/sessions").len(), 5);
 }
@@ -2689,7 +2776,12 @@ fn backfill_retries_after_a_server_error() {
     forget_touched(&home, &server);
     let proxy = RecordingProxy::start(server.url());
     proxy.fail_sessions(true);
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_ne!(output.status.code(), Some(0));
     for (harness, session) in [
         (ck::model::Harness::Claude, "claude-1"),
@@ -2709,7 +2801,12 @@ fn backfill_retries_after_a_server_error() {
     }
     proxy.fail_sessions(false);
     let before = proxy.bodies("/api/v1/sessions").len();
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert_eq!(proxy.bodies("/api/v1/sessions").len(), before + 5);
 }
@@ -2733,9 +2830,7 @@ fn backfill_skips_deleted_and_excluded_sessions() {
         start,
         &[FixtureTurn::User("w2")],
     );
-    let omp = home
-        .home()
-        .join(".omp/agent/sessions");
+    let omp = home.home().join(".omp/agent/sessions");
     let output = home.ck(&server, &["collect", "--history"], None);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     forget_touched(&home, &server);
@@ -2748,7 +2843,12 @@ fn backfill_skips_deleted_and_excluded_sessions() {
     home.write_config("[collect]\nexclude = [\"github.com/acme/w2\"]\n");
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let bodies = proxy.bodies("/api/v1/sessions");
     assert!(bodies.iter().all(|body| body["session"] != "omp-1"));
@@ -2784,12 +2884,20 @@ fn backfill_of_a_session_the_server_lost_reuploads_it() {
         [],
     )
     .unwrap();
-    conn.execute("DELETE FROM sessions WHERE native_id IN ('claude-1', 'notes-1')", [])
-        .unwrap();
+    conn.execute(
+        "DELETE FROM sessions WHERE native_id IN ('claude-1', 'notes-1')",
+        [],
+    )
+    .unwrap();
     drop(conn);
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert_eq!(
         session_row(&server, ck::model::Harness::Claude, "claude-1").turn_count,
@@ -2837,14 +2945,8 @@ fn backfill_then_append_ranks_like_one_run() {
         "s2",
         ts("2026-12-02T10:00:00Z"),
         &[
-            FixtureTurn::ToolCall(
-                "Read",
-                json!({"file_path": format!("{root}/code/B/f")}),
-            ),
-            FixtureTurn::ToolCall(
-                "Read",
-                json!({"file_path": format!("{root}/code/a/f2")}),
-            ),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/B/f")})),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/f2")})),
         ],
     );
     let _ = b_repo;
@@ -2856,16 +2958,18 @@ fn backfill_then_append_ranks_like_one_run() {
         &[
             FixtureTurn::User("start"),
             FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/f1")})),
-            FixtureTurn::ToolCall(
-                "Read",
-                json!({"file_path": format!("{root}/code/B/f")}),
-            ),
+            FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/B/f")})),
             FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/f2")})),
         ],
     );
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     for body in proxy.bodies("/api/v1/sessions") {
         if body["session"] == "s2" {
@@ -2882,7 +2986,6 @@ fn backfill_then_append_ranks_like_one_run() {
         .unwrap();
     assert_eq!(s1, s2);
     assert!(s1.iter().any(|repo| repo == &identity("b")), "{s1:?}");
-
 }
 
 #[test]
@@ -2906,12 +3009,22 @@ fn path_exclusion_added_after_a_failed_upload_is_never_sent() {
     );
     let proxy = RecordingProxy::start(server.url());
     proxy.fail_sessions(true);
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_ne!(output.status.code(), Some(0));
     home.write_config("[collect]\nexclude = [\"~/code/b\"]\n");
     let failed = proxy.bodies("/api/v1/sessions").len();
     proxy.fail_sessions(false);
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let bodies = proxy.bodies("/api/v1/sessions");
     assert!(bodies.len() > failed);
@@ -2961,11 +3074,21 @@ fn exclusion_added_after_delivery_stops_future_lists() {
     );
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let bodies = proxy.bodies("/api/v1/sessions");
     assert!(!bodies.is_empty());
-    assert!(bodies.iter().all(|body| body["touched_repos"] == json!([identity("a")])), "{bodies:?}");
+    assert!(
+        bodies
+            .iter()
+            .all(|body| body["touched_repos"] == json!([identity("a")])),
+        "{bodies:?}"
+    );
     assert_eq!(
         server
             .store()
@@ -2974,7 +3097,12 @@ fn exclusion_added_after_delivery_stops_future_lists() {
         vec![identity("a"), identity("b")]
     );
     let sent = proxy.bodies("/api/v1/sessions").len();
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert_eq!(proxy.bodies("/api/v1/sessions").len(), sent);
 }
@@ -2991,10 +3119,7 @@ fn call_appended_during_upload_is_counted_next_run() {
     let cwd = a.to_str().unwrap().to_string();
     let mut turns = vec![
         FixtureTurn::User("start"),
-        FixtureTurn::ToolCall(
-            "Read",
-            json!({"file_path": format!("{root}/code/c/f")}),
-        ),
+        FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/c/f")})),
     ];
     turns.extend((0..1999).map(|_| FixtureTurn::User("filler")));
     let path = claude_session(home.home(), &cwd, "claude-1", start, &turns);
@@ -3016,26 +3141,49 @@ fn call_appended_during_upload_is_counted_next_run() {
             );
         }),
     );
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
 
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let bodies = proxy.bodies("/api/v1/sessions");
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     assert_eq!(bodies[0]["turns"], json!([]));
     let list = bodies[0]["touched_repos"].as_array().unwrap();
-    assert!(list.iter().any(|repo| repo == &json!(identity("b"))), "{list:?}");
+    assert!(
+        list.iter().any(|repo| repo == &json!(identity("b"))),
+        "{list:?}"
+    );
 
     let first_list = list.clone();
     std::fs::remove_dir_all(home.home().join(".local/state/ck")).unwrap();
     let proxy = RecordingProxy::start(server.url());
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let fresh = proxy.bodies("/api/v1/sessions").first().cloned().unwrap();
     assert_eq!(fresh["touched_repos"], json!(first_list));
-    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert_eq!(proxy.bodies("/api/v1/sessions").len(), 1);
 }

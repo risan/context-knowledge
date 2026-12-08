@@ -4,12 +4,12 @@ use serde::Deserialize;
 
 use super::jsonl::JsonlReader;
 use super::state::CollectState;
+use super::touched;
 use super::{
     ContentValue, Discovery, Found, IN_MEMORY_LINE, READ_CHUNK_TURNS, SessionHeader, SourceRecord,
     SourceRef, ToolCall, TurnsRead, content_text, major_version, make_turn, parse_timestamp,
     tool_text,
 };
-use super::touched;
 use crate::api::UnknownFormatSession;
 use crate::model::{Author, Harness};
 
@@ -1067,7 +1067,11 @@ mod tests {
                     json!([{"type":"tool_result","tool_use_id":"t1","content":"{\"file_path\": \"/abs/x\"}"}]),
                 ),
                 user("u2", "2026-12-01T10:00:02Z", json!("see /abs/x")),
-                assistant("a1", "2026-12-01T10:00:03Z", json!([{"type":"text","text":"look at /abs/x"}])),
+                assistant(
+                    "a1",
+                    "2026-12-01T10:00:03Z",
+                    json!([{"type":"text","text":"look at /abs/x"}]),
+                ),
             ],
         );
 

@@ -205,10 +205,8 @@ impl CollectHome {
 pub fn forget_touched(home: &CollectHome, server: &TestServer) {
     let path = home.home().join(".local/state/ck/collect.db");
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "DROP TABLE touched_repos; DROP TABLE touched; PRAGMA user_version = 1;",
-    )
-    .unwrap();
+    conn.execute_batch("DROP TABLE touched_repos; DROP TABLE touched; PRAGMA user_version = 1;")
+        .unwrap();
     drop(conn);
     let conn = Connection::open(server.db_path()).unwrap();
     conn.execute("DELETE FROM session_repos", []).unwrap();
