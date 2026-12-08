@@ -1,3 +1,4 @@
+pub mod e5;
 pub mod index;
 pub mod install;
 pub mod static_model;
