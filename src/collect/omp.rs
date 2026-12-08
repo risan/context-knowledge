@@ -8,9 +8,10 @@ use super::jsonl::JsonlReader;
 use super::state::CollectState;
 use super::{
     ContentValue, Discovery, Found, IN_MEMORY_LINE, READ_CHUNK_TURNS, SessionHeader, SourceRecord,
-    SourceRef, TurnsRead, content_text, major_version, make_turn, parse_timestamp,
+    SourceRef, ToolCall, TurnsRead, content_text, major_version, make_turn, parse_timestamp,
     timestamp_from_millis, tool_text,
 };
+use super::touched;
 use crate::api::UnknownFormatSession;
 use crate::model::{Author, Harness};
 
@@ -420,6 +421,7 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
             .and_then(timestamp_from_millis)
             .or_else(|| parsed.timestamp.as_deref().and_then(parse_timestamp));
         let mut turns = Vec::new();
+        let mut calls = Vec::new();
         let reads_content = matches!(role, "user" | "assistant" | "toolResult");
         if reads_content && message.content.is_none() {
             read.malformed += 1;
@@ -463,6 +465,15 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
                                 {
                                     turns.push(turn);
                                 }
+                                if let Some(arguments) = block.arguments.as_ref() {
+                                    let candidates = touched::input_candidates(arguments);
+                                    if !candidates.is_empty() {
+                                        calls.push(ToolCall {
+                                            turn: turns.len() - 1,
+                                            candidates,
+                                        });
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -488,6 +499,7 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
             end: line_end,
             message: message_key,
             turns,
+            calls,
         });
         if chunk_turns >= READ_CHUNK_TURNS {
             read.more = true;
@@ -854,5 +866,65 @@ mod tests {
         assert_eq!(discovery.unknown.len(), 1);
         assert_eq!(discovery.unknown[0].session, "o1");
         assert_eq!(discovery.unknown[0].version.as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn tool_call_arguments_give_call_candidates() {
+        let temp = temp();
+        let path = temp.path().join("-work-widgets/2026_x/o1.jsonl");
+        write_lines(
+            &path,
+            &[
+                session("o1", "/work/widgets"),
+                message("m1", "user", json!([{"type":"text","text":"hi"}])),
+                message(
+                    "m2",
+                    "assistant",
+                    json!([
+                        {"type":"text","text":"hello"},
+                        {"type":"toolCall","id":"t1","name":"Read","arguments":{"file_path":"/abs/a/x.rs"}},
+                        {"type":"toolCall","id":"t2","name":"Bash","arguments":{"command":"cd ../c && make"}}
+                    ]),
+                ),
+            ],
+        );
+
+        let read = read(&path, 0, false);
+
+        assert_eq!(
+            read.records[1].calls,
+            vec![
+                ToolCall {
+                    turn: 1,
+                    candidates: vec!["/abs/a/x.rs".to_string()],
+                },
+                ToolCall {
+                    turn: 2,
+                    candidates: vec!["../c".to_string()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_results_and_text_give_no_calls() {
+        let temp = temp();
+        let path = temp.path().join("-work-widgets/2026_x/o1.jsonl");
+        write_lines(
+            &path,
+            &[
+                session("o1", "/work/widgets"),
+                message("m1", "user", json!([{"type":"text","text":"see /abs/x"}])),
+                message(
+                    "m2",
+                    "toolResult",
+                    json!([{"type":"text","text":"{\"file_path\": \"/abs/x\"}"}]),
+                ),
+            ],
+        );
+
+        let read = read(&path, 0, false);
+
+        assert!(read.records.iter().all(|record| record.calls.is_empty()));
     }
 }

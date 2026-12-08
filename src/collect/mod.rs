@@ -90,6 +90,15 @@ pub struct SourceRecord {
     pub end: i64,
     pub message: String,
     pub turns: Vec<Turn>,
+    /// Tool calls whose input named path candidates, with the turn index of the
+    /// call's own tool turn.
+    pub calls: Vec<ToolCall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub turn: usize,
+    pub candidates: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

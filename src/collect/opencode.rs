@@ -5,9 +5,10 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 
 use super::{
-    ContentValue, Discovery, Found, SessionHeader, SourceRecord, SourceRef, TurnsRead,
+    ContentValue, Discovery, Found, SessionHeader, SourceRecord, SourceRef, ToolCall, TurnsRead,
     content_text, major_version, make_turn, timestamp_from_millis, tool_text,
 };
+use super::touched;
 use crate::api::UnknownFormatSession;
 use crate::model::{Author, Harness};
 
@@ -275,12 +276,13 @@ fn read_in_transaction(
             Vec::new()
         };
         let at = timestamp_from_millis(created);
-        let turns = message_turns(&kind, &data, &parts, child, at);
+        let (turns, calls) = message_turns(&kind, &data, &parts, child, at);
         read.end = seq;
         read.records.push(SourceRecord {
             end: seq,
             message: message_id,
             turns,
+            calls,
         });
     }
 
@@ -356,8 +358,9 @@ fn message_turns(
     parts: &[Part],
     child: bool,
     at: Option<jiff::Timestamp>,
-) -> Vec<crate::model::Turn> {
+) -> (Vec<crate::model::Turn>, Vec<ToolCall>) {
     let mut turns = Vec::new();
+    let mut calls = Vec::new();
     match kind {
         "user" => {
             if let Some(text) = &data.text {
@@ -384,6 +387,7 @@ fn message_turns(
                         }
                         Some("tool") => push_tool_turns(
                             &mut turns,
+                            &mut calls,
                             block.name.as_deref(),
                             block.state.as_ref(),
                             at,
@@ -404,6 +408,7 @@ fn message_turns(
                         }
                         "tool" => push_tool_turns(
                             &mut turns,
+                            &mut calls,
                             part.data.name.as_deref(),
                             part.data.state.as_ref(),
                             part.at,
@@ -416,11 +421,12 @@ fn message_turns(
         _ => {}
     }
 
-    turns
+    (turns, calls)
 }
 
 fn push_tool_turns(
     turns: &mut Vec<crate::model::Turn>,
+    calls: &mut Vec<ToolCall>,
     name: Option<&str>,
     state: Option<&PartState>,
     at: Option<jiff::Timestamp>,
@@ -429,6 +435,15 @@ fn push_tool_turns(
         && let Some(turn) = make_turn(Author::Tool, at, text)
     {
         turns.push(turn);
+    }
+    if let Some(input) = state.and_then(|state| state.input.as_ref()) {
+        let candidates = touched::input_candidates(input);
+        if !candidates.is_empty() {
+            calls.push(ToolCall {
+                turn: turns.len() - 1,
+                candidates,
+            });
+        }
     }
     if let Some(text) = state
         .and_then(|state| state.content.as_ref())
@@ -1023,5 +1038,100 @@ CREATE TABLE session_part (
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    #[test]
+    fn tool_part_input_gives_call_candidates() {
+        let (_temp, db, conn) = fixture();
+        add_session(&conn, "s1", None, "2.4.5", "2026-12-01T10:00:00Z");
+        add_message(
+            &conn,
+            "m1",
+            "s1",
+            "assistant",
+            0,
+            "2026-12-01T10:00:01Z",
+            json!({
+                "content":[
+                    {"type":"text","text":"hello"},
+                    {"type":"tool","name":"Read","state":{"input":{"file_path":"/abs/a/x.rs"}}}
+                ],
+                "time":{"created":millis("2026-12-01T10:00:01Z"),"completed":millis("2026-12-01T10:00:02Z")}
+            }),
+        );
+        add_message(
+            &conn,
+            "m2",
+            "s1",
+            "assistant",
+            1,
+            "2026-12-01T10:00:03Z",
+            json!({"time":{"created":millis("2026-12-01T10:00:03Z"),"completed":millis("2026-12-01T10:00:04Z")}}),
+        );
+        add_part(
+            &conn,
+            "m2",
+            "s1",
+            0,
+            "tool",
+            json!({"type":"tool","name":"Bash","state":{"input":{"command":"cd ../c && make"}}}),
+        );
+
+        let read = read_turns(&source(&db, "s1"), -1, false).unwrap();
+
+        assert_eq!(
+            read.records[0].calls,
+            vec![ToolCall {
+                turn: 1,
+                candidates: vec!["/abs/a/x.rs".to_string()],
+            }]
+        );
+        assert_eq!(
+            read.records[1].calls,
+            vec![ToolCall {
+                turn: 0,
+                candidates: vec!["../c".to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn tool_output_and_text_give_no_calls() {
+        let (_temp, db, conn) = fixture();
+        add_session(&conn, "s1", None, "2.4.5", "2026-12-01T10:00:00Z");
+        add_message(
+            &conn,
+            "m1",
+            "s1",
+            "user",
+            0,
+            "2026-12-01T10:00:01Z",
+            json!({"text":"see /abs/x"}),
+        );
+        add_message(
+            &conn,
+            "m2",
+            "s1",
+            "assistant",
+            1,
+            "2026-12-01T10:00:02Z",
+            json!({"time":{"created":millis("2026-12-01T10:00:02Z"),"completed":millis("2026-12-01T10:00:03Z")}}),
+        );
+        add_part(
+            &conn,
+            "m2",
+            "s1",
+            0,
+            "tool",
+            json!({
+                "type":"tool",
+                "name":"Read",
+                "state":{"content":[{"type":"text","text":"{\"file_path\": \"/abs/x\"}"}]}
+            }),
+        );
+
+        let read = read_turns(&source(&db, "s1"), -1, false).unwrap();
+
+        assert!(read.records.iter().all(|record| record.calls.is_empty()));
     }
 }
