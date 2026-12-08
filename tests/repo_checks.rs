@@ -219,26 +219,6 @@ fn repo_checks_confirm_only_the_default_branch() {
             == 3
     });
 
-    write_client_config(
-        &root,
-        &format!("[checks]\nrepos = [\"{}\"]\n", clone.display()),
-    );
-    let output = server.ck(&root, &["worker"]);
-    assert!(
-        output.status.success(),
-        "the repo-only worker failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
-    let pending_gather: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM jobs WHERE job_type = 'repo_check' AND step = 'gather' AND state <> 'done'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(pending_gather, 0, "a gather was not run");
-
     fake.on_with(VERIFY_MARKER, |user: &Value| {
         let title = user["claim"]["title"].as_str().unwrap_or("");
         let line = user["evidence"]["files"][0]["lines"][0][1]
@@ -261,6 +241,27 @@ fn repo_checks_confirm_only_the_default_branch() {
             .to_string()
         }
     });
+
+    write_client_config(
+        &root,
+        &format!("[checks]\nrepos = [\"{}\"]\n", clone.display()),
+    );
+    let output = server.ck(&root, &["worker"]);
+    assert!(
+        output.status.success(),
+        "the repo-only worker failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
+    let pending_gather: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE job_type = 'repo_check' AND step = 'gather' AND state <> 'done'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_gather, 0, "a gather was not run");
+
     wait_for(40, "the three verifies", || {
         let conn = rusqlite::Connection::open(server.db_path()).unwrap();
         conn.query_row(
