@@ -1026,6 +1026,110 @@ fn body_whitespace_survives_in_record_conflict_and_diff_views() {
     );
 }
 
+fn form_with_action<'a>(page: &'a str, action: &str) -> &'a str {
+    let at = page
+        .find(&format!("action=\"{action}\""))
+        .unwrap_or_else(|| panic!("no form with action {action}: {page}"));
+    let start = page[..at].rfind("<form").unwrap();
+    let end = page[at..].find("</form>").unwrap() + at;
+    let form = &page[start..end];
+    assert_eq!(form.matches("<form").count(), 1, "{form}");
+
+    form
+}
+
+#[test]
+fn each_action_form_owns_its_hidden_fields() {
+    let server = TestServer::start();
+    let (id, job) = seed_state(&server);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let head = server.store().get_record(&id).unwrap().unwrap();
+    let head_fingerprint = ck::correct::state_fingerprint(&head.state);
+
+    let page = web.get(&format!("/records/{id}"));
+    assert_eq!(page.status, 200);
+    let csrf = input_value(&page.body, "csrf");
+    let correction = form_with_action(&page.body, &format!("/records/{id}/corrections"));
+    assert_eq!(input_value(correction, "csrf"), csrf);
+    assert_eq!(input_value(correction, "base_version"), "2");
+    assert_eq!(
+        input_value(correction, "base_fingerprint"),
+        head_fingerprint
+    );
+    assert!(
+        correction.contains("name=\"line\" value=\"1\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains("name=\"line\" value=\"2\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains("name=\"title\" value=\"1\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains("<textarea name=\"note\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains(">Mark inaccurate</button>"),
+        "{correction}"
+    );
+
+    let confirm = form_with_action(&page.body, &format!("/records/{id}/confirm"));
+    assert_eq!(input_value(confirm, "csrf"), csrf);
+    assert_eq!(input_value(confirm, "base_version"), "2");
+    assert_eq!(input_value(confirm, "base_fingerprint"), head_fingerprint);
+    assert!(confirm.contains("<textarea name=\"note\""), "{confirm}");
+    assert!(!confirm.contains("name=\"line\""), "{confirm}");
+
+    let retry = form_with_action(&page.body, &format!("/records/{id}/jobs/{job}/retry"));
+    assert_eq!(input_value(retry, "csrf"), csrf);
+    assert!(!retry.contains("name=\"base_version\""), "{retry}");
+
+    let picker = form_with_action(&page.body, &format!("/records/{id}/diff"));
+    assert!(picker.contains("method=\"get\""), "{picker}");
+    assert!(picker.contains("<select name=\"from\">"), "{picker}");
+    assert!(picker.contains("<select name=\"to\">"), "{picker}");
+    assert!(!picker.contains("csrf"), "{picker}");
+
+    let old = web.get(&format!("/records/{id}?version=1"));
+    let restore = form_with_action(&old.body, &format!("/records/{id}/restore"));
+    assert_eq!(input_value(restore, "csrf"), csrf);
+    assert_eq!(input_value(restore, "base_version"), "2");
+    assert_eq!(input_value(restore, "base_fingerprint"), head_fingerprint);
+    assert_eq!(input_value(restore, "version"), "1");
+    let old_fingerprint = input_value(restore, "version_fingerprint");
+    assert!(!old_fingerprint.is_empty() && old_fingerprint != head_fingerprint);
+
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+    let edit = form_with_action(&edit_page.body, &format!("/records/{id}/edit"));
+    assert_eq!(input_value(edit, "csrf"), csrf);
+    assert_eq!(input_value(edit, "base_version"), "2");
+    assert_eq!(input_value(edit, "base_fingerprint"), head_fingerprint);
+    for name in ["kind", "title", "scope", "valid_from", "valid_until"] {
+        assert!(edit.contains(&format!("name=\"{name}\"")), "{name}: {edit}");
+    }
+    assert!(edit.contains("<textarea name=\"body\""), "{edit}");
+
+    let report = web.get(&format!("/consolidation/{run}"));
+    let change = form_with_action(
+        &report.body,
+        &format!("/consolidation/{run}/changes/1/revert"),
+    );
+    assert_eq!(input_value(change, "csrf"), csrf);
+    let whole = form_with_action(&report.body, &format!("/consolidation/{run}/revert"));
+    assert_eq!(input_value(whole, "csrf"), csrf);
+    assert!(
+        report.body.find(whole).unwrap() < report.body.find(change).unwrap(),
+        "the whole-run revert sits in the Changes head, before the table"
+    );
+}
+
 #[test]
 fn other_pages_use_panels() {
     let server = TestServer::start();
