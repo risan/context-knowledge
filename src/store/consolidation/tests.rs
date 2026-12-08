@@ -17,6 +17,7 @@ use crate::model::{
 use crate::store::records::load_record;
 use crate::store::search::SearchParams;
 use crate::store::{Store, StoreError, run_migrations, schema};
+use crate::worker::JobHost;
 
 const T0: &str = "2026-09-01T00:00:00Z";
 
@@ -4277,4 +4278,103 @@ fn a_bound_run_lists_the_passages_its_next_claim_searches() {
     };
 
     assert!(claimed.is_ok(), "{claimed:?}");
+}
+
+#[test]
+fn a_run_failed_by_a_submit_store_error_resumes_at_its_schedule_slot() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER inject_submit_error BEFORE UPDATE OF state ON jobs
+             WHEN OLD.state = 'running' AND NEW.state = 'pending'
+             BEGIN SELECT RAISE(ABORT, 'injected store error'); END",
+        )
+        .unwrap();
+    let host = crate::server::jobs::ServerHost {
+        store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+        settings: std::sync::Arc::new(settings()),
+    };
+    let request = crate::api::ClaimRequest {
+        providers: offers(),
+        repos: Vec::new(),
+    };
+    let step = host.claim(&request).unwrap().expect("the review step");
+    assert_eq!(step.step, "review");
+    let prompt = step.prompt.clone();
+    let result = host.submit(
+        run,
+        &crate::api::StepResult {
+            lease: step.lease,
+            output: "{}".to_string(),
+        },
+    );
+    assert!(
+        matches!(&result, Err(crate::worker::HostError::Failed(message)) if message.contains("injected store error")),
+        "{result:?}"
+    );
+    {
+        let store = host.store.lock().unwrap();
+        let (state, error) = run_state(&store, run);
+        assert_eq!(state, "failed");
+        assert!(
+            error.unwrap_or_default().contains("injected store error"),
+            "the run keeps the submit error"
+        );
+        let retry_at: Option<String> = store
+            .conn
+            .query_row("SELECT retry_at FROM jobs WHERE id = ?1", [run], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(retry_at, None, "a run has no backoff retry");
+    }
+    {
+        let mut store = host.store.lock().unwrap();
+        store
+            .job_tick(&settings(), now + Duration::from_secs(24 * 60 * 60))
+            .unwrap();
+        assert_eq!(run_state(&store, run).0, "failed");
+        store
+            .conn
+            .execute_batch("DROP TRIGGER IF EXISTS inject_submit_error")
+            .unwrap();
+        let (again, outcome) = store
+            .start_consolidation(super::Trigger::Schedule, 90, now)
+            .unwrap();
+        assert_eq!(again, run);
+        assert_eq!(outcome, super::StartOutcome::Retried);
+    }
+    let step = host
+        .claim(&request)
+        .unwrap()
+        .expect("the kept review batch");
+    assert_eq!(step.step, "review");
+    assert_eq!(step.prompt, prompt, "the failed submit kept its batch");
+    let mut current = Some(step);
+    while let Some(step) = current {
+        host.submit(
+            run,
+            &crate::api::StepResult {
+                lease: step.lease,
+                output: "{}".to_string(),
+            },
+        )
+        .unwrap();
+        current = host.claim(&request).unwrap();
+    }
+    assert_eq!(run_state(&host.store.lock().unwrap(), run).0, "done");
 }

@@ -106,6 +106,62 @@ pub(crate) fn run_prepared<T>(
     Err(preparing(last_job, 0, 0))
 }
 
+/// A lease answer, a missing job or a passage miss is not the job's failure;
+/// anything else escaping preparation and submit is (brief R6).
+fn fails_the_job(error: &StoreError) -> bool {
+    !matches!(
+        error,
+        StoreError::LeaseLost(_)
+            | StoreError::NotFound(_)
+            | StoreError::Preparing(_)
+            | StoreError::NotPrepared { .. }
+    )
+}
+
+/// Records a store error escaping the whole preparation-and-submit operation
+/// against the job's lease. `run_prepared`'s transaction has already rolled back,
+/// so the failure is written in a fresh one by `fail_step`.
+pub(crate) fn fail_on_store_error(
+    store: &std::sync::Mutex<Store>,
+    job: i64,
+    lease: &str,
+    settings: &crate::config::JobSettings,
+    result: Result<StepOutcome, StoreError>,
+) -> Result<StepOutcome, StoreError> {
+    let error = match result {
+        Ok(outcome) => return Ok(outcome),
+        Err(error) if !fails_the_job(&error) => return Err(error),
+        Err(error) => error,
+    };
+    let failure = {
+        let mut store = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        store.fail_step(job, lease, &error.to_string(), settings, model::now())
+    };
+    match failure {
+        Ok(_) => Err(StoreError::Data(error.to_string())),
+        Err(StoreError::LeaseLost(message)) => {
+            eprintln!("ck serve: job {job}: the submit failed with a lost lease ({error})");
+
+            Err(StoreError::LeaseLost(message))
+        }
+        Err(StoreError::NotFound(message)) => {
+            eprintln!("ck serve: job {job}: the submit failed and the job is gone ({error})");
+
+            Err(StoreError::NotFound(message))
+        }
+        Err(failure) => {
+            eprintln!(
+                "ck serve: job {job}: the submit failed ({error}) and recording the failure failed too ({failure})"
+            );
+
+            Err(StoreError::Data(error.to_string()))
+        }
+    }
+}
+
 pub async fn claim(
     State(state): State<AppState>,
     Extension(device): Extension<Device>,
@@ -193,12 +249,18 @@ pub async fn submit(
     let output = result.output.clone();
     let deadline = std::time::Instant::now() + state.prepare_budget;
     let outcome = tokio::task::spawn_blocking(move || {
-        run_prepared(
+        fail_on_store_error(
             &prepare_state.store,
-            Some(deadline),
-            Some(id),
-            |store, job| store.submit_passages(job, &lease, &output),
-            |store| store.submit_step(id, &lease, &output, &settings, model::now()),
+            id,
+            &lease,
+            &settings,
+            run_prepared(
+                &prepare_state.store,
+                Some(deadline),
+                Some(id),
+                |store, job| store.submit_passages(job, &lease, &output),
+                |store| store.submit_step(id, &lease, &output, &settings, model::now()),
+            ),
         )
     })
     .await
@@ -273,12 +335,18 @@ impl JobHost for ServerHost {
     fn submit(&self, job: i64, result: &StepResult) -> Result<crate::api::StepOutcome, HostError> {
         let lease = result.lease.clone();
         let output = result.output.clone();
-        run_prepared(
+        fail_on_store_error(
             &self.store,
-            None,
-            Some(job),
-            |store, job| store.submit_passages(job, &lease, &output),
-            |store| store.submit_step(job, &lease, &output, &self.settings, model::now()),
+            job,
+            &lease,
+            &self.settings,
+            run_prepared(
+                &self.store,
+                None,
+                Some(job),
+                |store, job| store.submit_passages(job, &lease, &output),
+                |store| store.submit_step(job, &lease, &output, &self.settings, model::now()),
+            ),
         )
         .map_err(host_error)
     }
@@ -499,6 +567,94 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap()
+    }
+
+    fn inject_submit_error(path: &std::path::Path, states: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER inject_submit_error BEFORE UPDATE OF state ON jobs
+             WHEN NEW.state IN ({states})
+             BEGIN SELECT RAISE(ABORT, 'injected store error'); END"
+        ))
+        .unwrap();
+    }
+
+    fn clear_submit_error(path: &std::path::Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch("DROP TRIGGER IF EXISTS inject_submit_error")
+            .unwrap();
+    }
+
+    fn failure_row(
+        path: &std::path::Path,
+        id: i64,
+    ) -> (String, i64, Option<String>, Option<String>, Option<String>) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(
+            "SELECT state, failures, last_error, retry_at, lease FROM jobs WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    fn domain_snapshot(
+        path: &std::path::Path,
+        job: i64,
+    ) -> (i64, i64, i64, i64, i64, i64, String, String) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let extracted: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(extracted_turns), 0) FROM sessions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let (step, progress) = conn
+            .query_row(
+                "SELECT step, progress FROM jobs WHERE id = ?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+
+        (
+            count("records"),
+            count("record_versions"),
+            count("links"),
+            count("session_summaries"),
+            count("embed_queue"),
+            extracted,
+            step,
+            progress,
+        )
+    }
+
+    fn failure_events(path: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT count FROM job_failure_events WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
 
     #[test]
@@ -976,6 +1132,12 @@ mod tests {
         let after = job_row(&path, job);
         assert_eq!(after.1, before.1);
         assert_eq!(after.2, before.2);
+        let (state_text, failures, last_error, retry_at, leased) = failure_row(&path, job);
+        assert_eq!(state_text, "running");
+        assert_eq!(failures, 0);
+        assert_eq!(last_error, None);
+        assert_eq!(retry_at, None);
+        assert_eq!(leased, before.1);
 
         let handler_state = state.clone();
         let outcome = submit(
@@ -986,9 +1148,502 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.0.state, crate::api::JobState::Done);
+        assert_eq!(failure_row(&path, job).1, 0);
         assert!(
             texts.recv_timeout(Duration::from_millis(100)).is_err(),
             "a prepared passage is not embedded again"
         );
+    }
+
+    fn failing_errors() -> Vec<StoreError> {
+        vec![
+            StoreError::VersionConflict {
+                id: "abcdefghjk".to_string(),
+                current_version: 2,
+            },
+            StoreError::Invalid("bad output".to_string()),
+            StoreError::Busy("database is locked".to_string()),
+        ]
+    }
+
+    #[test]
+    fn submit_store_errors_fail_the_job_except_lease_lookup_and_preparation() {
+        assert!(!fails_the_job(&StoreError::LeaseLost("gone".to_string())));
+        assert!(!fails_the_job(&StoreError::NotFound("no job".to_string())));
+        assert!(!fails_the_job(&StoreError::Preparing("wait".to_string())));
+        assert!(!fails_the_job(&StoreError::NotPrepared {
+            job: Some(1),
+            text: "passage".to_string(),
+        }));
+        assert!(!fails_the_job(&StoreError::NotPrepared {
+            job: None,
+            text: "passage".to_string(),
+        }));
+        assert!(fails_the_job(&StoreError::Sqlite(
+            rusqlite::Error::QueryReturnedNoRows
+        )));
+        assert!(fails_the_job(&StoreError::Data("bad".to_string())));
+        assert!(fails_the_job(&StoreError::Busy("busy".to_string())));
+        assert!(fails_the_job(&StoreError::Invalid("bad".to_string())));
+        assert!(fails_the_job(&StoreError::VersionConflict {
+            id: "abcdefghjk".to_string(),
+            current_version: 2,
+        }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_submit_store_error_rolls_back_and_fails_on_the_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+            crate::server::PREPARE_BUDGET,
+        );
+        let before = domain_snapshot(&path, job);
+        let before_events = failure_events(&path);
+        inject_submit_error(&path, "'done'");
+        let started = model::now();
+        let error = submit(
+            State(state.clone()),
+            Path(job),
+            Json(StepResult {
+                lease: lease.clone(),
+                output: extract_output(1),
+            }),
+        )
+        .await
+        .unwrap_err();
+        let finished = model::now();
+        assert_eq!(error.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.body.error, "store_error");
+        assert!(
+            error.body.message.contains("injected store error"),
+            "{}",
+            error.body.message
+        );
+        assert_eq!(
+            domain_snapshot(&path, job),
+            before,
+            "the submit rolled back"
+        );
+        let (state_text, failures, last_error, retry_at, leased) = failure_row(&path, job);
+        assert_eq!(state_text, "failed");
+        assert_eq!(failures, 1);
+        assert!(
+            last_error
+                .unwrap_or_default()
+                .contains("injected store error"),
+            "the original error is recorded"
+        );
+        assert_eq!(leased, None);
+        let retry_at: jiff::Timestamp = retry_at.expect("a retry is planned").parse().unwrap();
+        assert!(retry_at >= started + jiff::SignedDuration::from_secs(60));
+        assert!(retry_at <= finished + jiff::SignedDuration::from_secs(60));
+        assert_eq!(failure_events(&path), before_events + 1);
+
+        clear_submit_error(&path);
+        let requeued = state
+            .store
+            .lock()
+            .unwrap()
+            .job_tick(&settings, retry_at)
+            .unwrap()
+            .requeued;
+        assert_eq!(requeued, 1);
+        let step = state
+            .store
+            .lock()
+            .unwrap()
+            .claim_step(
+                "setup",
+                &[ProviderOffer {
+                    name: "fake".to_string(),
+                    max_input_chars: 100_000,
+                }],
+                &settings,
+                retry_at,
+            )
+            .unwrap()
+            .expect("the retried job is claimable");
+        assert_eq!(step.job, job);
+        let outcome = submit(
+            State(state),
+            Path(job),
+            Json(StepResult {
+                lease: step.lease,
+                output: extract_output(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.0.state, crate::api::JobState::Done);
+        let after = domain_snapshot(&path, job);
+        assert_eq!(after.0, before.0 + 1, "one record, once");
+        assert_eq!(after.3, before.3 + 1, "one session summary, once");
+        assert_eq!(after.5, 1, "the session's turns are extracted once");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn builtin_submit_store_error_rolls_back_and_fails_on_the_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+            crate::server::PREPARE_BUDGET,
+        );
+        let host = ServerHost {
+            store: Arc::clone(&state.store),
+            settings: Arc::new(settings.clone()),
+        };
+        let before = domain_snapshot(&path, job);
+        let before_events = failure_events(&path);
+        inject_submit_error(&path, "'done'");
+        let result = host.submit(
+            job,
+            &StepResult {
+                lease: lease.clone(),
+                output: extract_output(1),
+            },
+        );
+        let HostError::Failed(message) = result.unwrap_err() else {
+            panic!("a store error is a failure, not a lost lease");
+        };
+        assert!(message.contains("injected store error"), "{message}");
+        assert_eq!(
+            domain_snapshot(&path, job),
+            before,
+            "the submit rolled back"
+        );
+        let (state_text, failures, last_error, retry_at, leased) = failure_row(&path, job);
+        assert_eq!(state_text, "failed");
+        assert_eq!(failures, 1);
+        assert!(
+            last_error
+                .unwrap_or_default()
+                .contains("injected store error")
+        );
+        assert_eq!(leased, None);
+        let retry_at: jiff::Timestamp = retry_at.expect("a retry is planned").parse().unwrap();
+        assert_eq!(failure_events(&path), before_events + 1);
+
+        clear_submit_error(&path);
+        let requeued = state
+            .store
+            .lock()
+            .unwrap()
+            .job_tick(&settings, retry_at)
+            .unwrap()
+            .requeued;
+        assert_eq!(requeued, 1);
+        let request = ClaimRequest {
+            providers: vec![ProviderOffer {
+                name: "fake".to_string(),
+                max_input_chars: 100_000,
+            }],
+            repos: Vec::new(),
+        };
+        let step = host
+            .claim(&request)
+            .unwrap()
+            .expect("the retry is claimable");
+        assert_eq!(step.job, job);
+        let outcome = host
+            .submit(
+                job,
+                &StepResult {
+                    lease: step.lease,
+                    output: extract_output(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.state, crate::api::JobState::Done);
+        let after = domain_snapshot(&path, job);
+        assert_eq!(after.0, before.0 + 1, "one record, once");
+        assert_eq!(after.3, before.3 + 1, "one session summary, once");
+        assert_eq!(after.5, 1, "the session's turns are extracted once");
+    }
+
+    #[test]
+    fn submit_store_errors_back_off_then_wait_for_a_manual_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+            crate::server::PREPARE_BUDGET,
+        );
+        let host = ServerHost {
+            store: Arc::clone(&state.store),
+            settings: Arc::new(settings.clone()),
+        };
+        let request = ClaimRequest {
+            providers: vec![ProviderOffer {
+                name: "fake".to_string(),
+                max_input_chars: 100_000,
+            }],
+            repos: Vec::new(),
+        };
+        inject_submit_error(&path, "'done'");
+        let waits = [60, 240, 960, 3_840, 15_360];
+        let mut lease = lease;
+        for (index, wait) in waits.iter().enumerate() {
+            let before = model::now();
+            let result = host.submit(
+                job,
+                &StepResult {
+                    lease: lease.clone(),
+                    output: extract_output(1),
+                },
+            );
+            let after = model::now();
+            assert!(
+                matches!(&result, Err(HostError::Failed(message)) if message.contains("injected store error")),
+                "{result:?}"
+            );
+            let failures = index as i64 + 1;
+            let (state_text, recorded, _error, retry_at, leased) = failure_row(&path, job);
+            assert_eq!(state_text, "failed");
+            assert_eq!(recorded, failures);
+            assert_eq!(leased, None);
+            let retry_at: jiff::Timestamp = retry_at.expect("a retry is planned").parse().unwrap();
+            assert!(retry_at >= before + jiff::SignedDuration::from_secs(*wait));
+            assert!(retry_at <= after + jiff::SignedDuration::from_secs(*wait));
+            let requeued = state
+                .store
+                .lock()
+                .unwrap()
+                .job_tick(&settings, retry_at)
+                .unwrap()
+                .requeued;
+            assert_eq!(requeued, 1);
+            if index + 1 < waits.len() {
+                lease = host.claim(&request).unwrap().expect("the next try").lease;
+            }
+        }
+
+        let claimed = host.claim(&request).unwrap().expect("the sixth try");
+        let result = host.submit(
+            job,
+            &StepResult {
+                lease: claimed.lease,
+                output: extract_output(1),
+            },
+        );
+        assert!(matches!(result, Err(HostError::Failed(_))));
+        let (state_text, failures, error, retry_at, leased) = failure_row(&path, job);
+        assert_eq!(state_text, "failed");
+        assert_eq!(failures, 6);
+        assert!(retry_at.is_none(), "the sixth failure stops the retries");
+        assert_eq!(leased, None);
+        assert!(error.unwrap_or_default().contains("injected store error"));
+        let later = model::now() + jiff::SignedDuration::from_secs(365 * 24 * 60 * 60);
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .job_tick(&settings, later)
+                .unwrap()
+                .requeued,
+            0
+        );
+        let status = state
+            .store
+            .lock()
+            .unwrap()
+            .jobs_status(&settings, later)
+            .unwrap();
+        let text = crate::cli::output::jobs_text(&status);
+        assert!(
+            text.contains(&format!(
+                ": injected store error (attempts 6; ck jobs retry {job})"
+            )),
+            "{text}"
+        );
+
+        state.store.lock().unwrap().retry_job(job, later).unwrap();
+        clear_submit_error(&path);
+        let claimed = host.claim(&request).unwrap().expect("the manual retry");
+        let outcome = host
+            .submit(
+                job,
+                &StepResult {
+                    lease: claimed.lease,
+                    output: extract_output(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.state, crate::api::JobState::Done);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failing_submit_errors_answer_500_store_error() {
+        for error in failing_errors() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("ck.db");
+            let mut store = Store::open(&path).unwrap();
+            let (job, lease) = last_extract_lease(&mut store);
+            let settings = JobSettings {
+                settle_minutes: 0,
+                ..JobSettings::default()
+            };
+            let state = state_with(
+                store,
+                Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+                crate::server::PREPARE_BUDGET,
+            );
+            let expected = error.to_string();
+            let result = fail_on_store_error(&state.store, job, &lease, &settings, Err(error));
+            let recorded = match result {
+                Err(StoreError::Data(message)) => message,
+                other => panic!("expected the failure answer, got {other:?}"),
+            };
+            assert_eq!(recorded, expected);
+            let api_error = crate::server::ApiError::from(StoreError::Data(recorded));
+            assert_eq!(
+                api_error.status,
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert_eq!(api_error.body.error, "store_error");
+            let (state_text, failures, _error, _retry_at, _lease) = failure_row(&path, job);
+            assert_eq!(state_text, "failed");
+            assert_eq!(failures, 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_lease_or_missing_job_records_no_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, _lease) = last_extract_lease(&mut store);
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+            crate::server::PREPARE_BUDGET,
+        );
+        inject_submit_error(&path, "'done'");
+        let before_events = failure_events(&path);
+        let error = submit(
+            State(state.clone()),
+            Path(job),
+            Json(StepResult {
+                lease: "wrong lease".to_string(),
+                output: extract_output(1),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error.body.error, "lease_lost");
+        let error = submit(
+            State(state),
+            Path(999),
+            Json(StepResult {
+                lease: "wrong lease".to_string(),
+                output: extract_output(1),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(error.body.error, "not_found");
+        let (state_text, failures, last_error, retry_at, leased) = failure_row(&path, job);
+        assert_eq!(state_text, "running");
+        assert_eq!(failures, 0);
+        assert_eq!(last_error, None);
+        assert_eq!(retry_at, None);
+        assert!(leased.is_some());
+        assert_eq!(failure_events(&path), before_events);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_failure_write_leaves_the_job_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+            crate::server::PREPARE_BUDGET,
+        );
+        let before = domain_snapshot(&path, job);
+        inject_submit_error(&path, "'done', 'failed'");
+        let error = submit(
+            State(state),
+            Path(job),
+            Json(StepResult {
+                lease: lease.clone(),
+                output: extract_output(1),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(error.body.message.contains("injected store error"));
+        let (state_text, failures, _error, retry_at, leased) = failure_row(&path, job);
+        assert_eq!(state_text, "running");
+        assert_eq!(failures, 0);
+        assert_eq!(retry_at, None);
+        assert_eq!(leased, Some(lease));
+        assert_eq!(domain_snapshot(&path, job), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forced_passage_miss_in_submit_is_recovered_without_a_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+            crate::server::PREPARE_BUDGET,
+        );
+        let output = extract_output(1);
+        let result = fail_on_store_error(
+            &state.store,
+            job,
+            &lease,
+            &settings,
+            run_prepared(
+                &state.store,
+                None,
+                Some(job),
+                |_, _| Ok(Vec::new()),
+                |store| store.submit_step(job, &lease, &output, &settings, model::now()),
+            ),
+        );
+        let outcome = result.unwrap();
+        assert_eq!(outcome.state, crate::api::JobState::Done);
+        let (state_text, failures, last_error, _retry_at, _leased) = failure_row(&path, job);
+        assert_eq!(state_text, "done");
+        assert_eq!(failures, 0);
+        assert_eq!(last_error, None);
     }
 }
