@@ -124,6 +124,7 @@ pub fn textarea(name: &str, value: &str, rows: u32) -> Markup {
 }
 
 pub struct ListState<'a> {
+    pub keyword_only: Option<&'a str>,
     pub q: Option<&'a str>,
     pub scope: Option<&'a str>,
     pub kind: Option<&'a str>,
@@ -223,6 +224,9 @@ pub fn list_page(_session: &WebSession, state: &ListState<'_>) -> Markup {
                 }
             }
             button type="submit" { "Filter" }
+        }
+        @if let Some(text) = state.keyword_only {
+            p class="notice" { (text) }
         }
         @if let Some(hits) = state.hits {
             @if hits.is_empty() {

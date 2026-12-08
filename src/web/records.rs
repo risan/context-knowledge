@@ -84,7 +84,26 @@ pub async fn list(
         let facets = run_store(&state, |store| store.browse_facets())
             .await
             .map_err(WebError::from)?;
+        let keyword_only = if response.fallback {
+            let reason = response.fallback_reason.clone().unwrap_or_default();
+            if state.semantic.state() == crate::embedding::EngineState::Indexing {
+                let pending = run_store(&state, |store| store.embedding_pending())
+                    .await
+                    .map_err(WebError::from)?;
+                let status = state.semantic.status(pending);
+
+                Some(format!(
+                    "Results are keyword-only: {reason} ({} indexed, {} pending).",
+                    status.indexed, status.pending
+                ))
+            } else {
+                Some(format!("Results are keyword-only: {reason}."))
+            }
+        } else {
+            None
+        };
         let list = view::ListState {
+            keyword_only: keyword_only.as_deref(),
             q: Some(&q),
             scope: scope.as_deref(),
             kind: kind.as_deref(),
@@ -143,6 +162,7 @@ pub async fn list(
     rows.truncate(50);
 
     let list = view::ListState {
+        keyword_only: None,
         q: None,
         scope: scope.as_deref(),
         kind: kind.as_deref(),
@@ -334,4 +354,137 @@ pub async fn edit_form(
             view::edit_body(&session, &id, &values, head.version, &fingerprint, None),
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::embedding::{EngineState, Semantic, test_hash::TestHash};
+    use crate::model::{Action, Change, RecordContent, RecordState};
+    use crate::store::vectors::EmbedRun;
+
+    fn session() -> Extension<WebSession> {
+        Extension(WebSession {
+            token_hash: String::new(),
+            csrf: String::new(),
+        })
+    }
+
+    fn seeded_state() -> (AppState, Arc<Semantic>) {
+        let mut store = crate::store::Store::open_in_memory().unwrap();
+        for index in 0..3 {
+            store
+                .create_record(
+                    RecordState::new_from_client(
+                        RecordContent {
+                            kind: "fact".to_string(),
+                            title: format!("Deploy note {index}"),
+                            body: "deploy on monday".to_string(),
+                            aliases: Vec::new(),
+                            scope: "global".to_string(),
+                            valid_from: None,
+                            valid_until: None,
+                        },
+                        "seed",
+                        crate::model::now(),
+                    ),
+                    &Change {
+                        action: Action::Add,
+                        device: Some("seed".to_string()),
+                        restored_from: None,
+                    },
+                )
+                .unwrap();
+        }
+        let semantic = Semantic::with_embedder(Arc::new(TestHash::new(&[])));
+        store.set_semantic(Arc::clone(&semantic));
+        (crate::server::test_state(store), semantic)
+    }
+
+    async fn page(state: &AppState, q: &str) -> String {
+        let response = list(
+            State(state.clone()),
+            session(),
+            Query(ListQuery {
+                q: Some(q.to_string()),
+                ..ListQuery::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn indexing_notice_shows_the_status_counts() {
+        let (state, semantic) = seeded_state();
+        let run = state
+            .store
+            .lock()
+            .unwrap()
+            .embed_pending(&semantic, 1)
+            .unwrap();
+        assert!(matches!(run, EmbedRun::Applied { read: 1, .. }));
+        semantic.set_state(EngineState::Indexing);
+
+        let body = page(&state, "deploy").await;
+
+        assert_eq!(body.matches("class=\"notice\"").count(), 1, "{body}");
+        let status = crate::server::routes::status(
+            State(state),
+            Extension(Device {
+                name: "test".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let embedding = status.embedding.expect("the status has an embedding");
+        assert_eq!(embedding.state, crate::api::EmbeddingState::Indexing);
+        assert_eq!((embedding.indexed, embedding.pending), (1, 2));
+        let expected = format!(
+            "Results are keyword-only: the embedding index is being built ({} indexed, {} pending).",
+            embedding.indexed, embedding.pending
+        );
+        assert!(body.contains(&expected), "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_without_known_words_gets_a_notice_without_counts() {
+        let (state, semantic) = seeded_state();
+        semantic.set_state(EngineState::Ready);
+
+        let body = page(&state, "!!!").await;
+
+        assert_eq!(body.matches("class=\"notice\"").count(), 1, "{body}");
+        assert!(
+            body.contains(
+                "Results are keyword-only: the query has no words the embedding model knows."
+            ),
+            "{body}"
+        );
+        assert!(!body.contains(" indexed, "), "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ready_model_shows_no_notice() {
+        let (state, semantic) = seeded_state();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .embed_pending(&semantic, 10)
+            .unwrap();
+        semantic.set_state(EngineState::Ready);
+
+        let body = page(&state, "deploy").await;
+
+        assert!(!body.contains("class=\"notice\""), "{body}");
+    }
 }
