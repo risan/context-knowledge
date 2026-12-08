@@ -530,18 +530,8 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
         }
     }
 
-    let exact_alias_pass = [QuestionType::ExactId, QuestionType::Alias]
-        .iter()
-        .all(|kind| {
-            let score = &per_type[kind];
-            score.keyword_at1 == score.questions && score.hybrid_at1 == score.questions
-        });
-    let overall_pass = gate_met(all.hybrid_at5, all.questions);
-    let paraphrased = &per_type[&QuestionType::Paraphrased];
-    let paraphrased_pass = gate_met(paraphrased.hybrid_at5, paraphrased.questions);
-    let no_worse_pass = per_type
-        .values()
-        .all(|score| score.hybrid_at5 >= score.keyword_at5);
+    let (exact_alias_pass, overall_pass, paraphrased_pass, no_worse_pass) =
+        gate_results(&per_type, &all);
 
     Ok(EvalReport {
         fixture_version: fixture.version,
@@ -557,6 +547,34 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
         no_worse_pass,
         misses,
     })
+}
+
+/// G1 to G4 from the scores: exact IDs and aliases at rank 1 in both modes,
+/// hybrid hit@5 overall and on paraphrased questions, and hybrid no worse than
+/// keyword-only at hit@5 on every type.
+fn gate_results(
+    per_type: &BTreeMap<QuestionType, TypeScore>,
+    all: &TypeScore,
+) -> (bool, bool, bool, bool) {
+    let exact_alias_pass = [QuestionType::ExactId, QuestionType::Alias]
+        .iter()
+        .all(|kind| {
+            let score = &per_type[kind];
+            score.keyword_at1 == score.questions && score.hybrid_at1 == score.questions
+        });
+    let overall_pass = gate_met(all.hybrid_at5, all.questions);
+    let paraphrased = &per_type[&QuestionType::Paraphrased];
+    let paraphrased_pass = gate_met(paraphrased.hybrid_at5, paraphrased.questions);
+    let no_worse_pass = per_type
+        .values()
+        .all(|score| score.hybrid_at5 >= score.keyword_at5);
+
+    (
+        exact_alias_pass,
+        overall_pass,
+        paraphrased_pass,
+        no_worse_pass,
+    )
 }
 
 fn check_ready(semantic: &Semantic) -> Result<(), String> {
@@ -802,6 +820,47 @@ mod tests {
         let mut report = sample_report();
         report.no_worse_pass = false;
         assert!(!report.passed());
+    }
+
+    #[test]
+    fn gates_are_computed_from_the_scores() {
+        let passing = |questions: usize| TypeScore {
+            questions,
+            keyword_at1: questions,
+            keyword_at5: questions,
+            hybrid_at1: questions,
+            hybrid_at5: questions,
+        };
+        let base: BTreeMap<QuestionType, TypeScore> = QuestionType::ALL
+            .iter()
+            .map(|kind| (*kind, passing(10)))
+            .collect();
+        let all = passing(80);
+        assert_eq!(gate_results(&base, &all), (true, true, true, true));
+
+        let mut per_type = base.clone();
+        per_type.get_mut(&QuestionType::ExactId).unwrap().hybrid_at1 = 9;
+        assert_eq!(gate_results(&per_type, &all), (false, true, true, true));
+
+        let mut per_type = base.clone();
+        per_type.get_mut(&QuestionType::Alias).unwrap().keyword_at1 = 9;
+        assert_eq!(gate_results(&per_type, &all), (false, true, true, true));
+
+        let mut low = passing(100);
+        low.hybrid_at5 = 84;
+        assert_eq!(gate_results(&base, &low), (true, false, true, true));
+        low.hybrid_at5 = 85;
+        assert_eq!(gate_results(&base, &low), (true, true, true, true));
+
+        let mut per_type = base.clone();
+        let paraphrased = per_type.get_mut(&QuestionType::Paraphrased).unwrap();
+        paraphrased.keyword_at5 = 5;
+        paraphrased.hybrid_at5 = 8;
+        assert_eq!(gate_results(&per_type, &all), (true, true, false, true));
+
+        let mut per_type = base.clone();
+        per_type.get_mut(&QuestionType::Direct).unwrap().hybrid_at5 = 9;
+        assert_eq!(gate_results(&per_type, &all), (true, true, true, false));
     }
 
     fn sample_report() -> EvalReport {
