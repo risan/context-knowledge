@@ -823,6 +823,10 @@ Fixes made at check:
 - D16: a per-change revert cancels a record's open checks only when that record was reverted; a refused revert leaves them open (a whole-run revert still cancels all the run's open checks).
 - C4 replay: a claimed batch replayed after a lost lease is checked against the claiming provider's `max_input_chars`; one that does not fit is dropped and its cursor rewound, so the work is packed again for that provider.
 - D13 test seam: `query_candidate_lists` returns each search's bounded list, so the test asserts the per-search `QUERY_CANDIDATES * 2` bound; `query_candidates` interleaves them as before.
+- C4 settle: a neighbour's stored status is read before its state is loaded, so sides that are not current never enter the run's memory.
+- C4 review packing: records are packed first and summaries are added in the room they leave, so a record that fits an empty batch is never skipped for the summaries.
+- D6/D13 recompute: when a stale answer rewinds `next_answer`, the earlier answers and gaps of every query from there on are dropped, so each query keeps one decision.
+- D7/D16: a change's `to_fingerprint` is taken from the version actually stored (after `write_version_tx` normalizes times and text), for consolidation and repo-check changes alike.
 
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
