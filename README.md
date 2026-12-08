@@ -47,6 +47,48 @@ Ctrl-C or SIGTERM.
 Traffic and tokens cross the network as plain HTTP, so bind the server to a
 Tailscale address (or a trusted LAN). There is no TLS yet.
 
+## Web view
+
+`ck serve` also answers a small server-rendered web view on the same address.
+Open `http://<listen address>/` in a browser and log in with the owner's
+password (`ck owner set-password` on the server host, if it is not set yet).
+The view lets the owner browse and search records (the same ranking as
+`ck search`), read a record's sources and links in both directions, compare any
+two versions, edit, confirm and restore, and mark lines as inaccurate.
+
+A session lasts 12 hours; "Log out" ends it. `ck owner set-password` ends every
+open session. The server speaks plain HTTP, so use a Tailscale address as the
+README above already asks. Every page carries `Cache-Control: no-store` and the
+session cookie is `HttpOnly` and `SameSite=Strict`. The pages use no JavaScript
+and no separate frontend build; a small inline stylesheet is all the CSS.
+
+To use it over Tailscale, open the Tailscale address `ck serve` printed.
+
+### Line corrections
+
+On a record page, tick one or more body lines (and optionally the title), add a
+note saying what is wrong, and submit "Mark inaccurate". A correction job is
+queued and a worker (`ck serve`'s built-in worker or `ck worker`) rewrites only
+the marked parts from the note and the record's sources. The corrected version
+is `unverified`, unless the note itself states the new content (for example
+"the port is 8080, not 8000"), in which case it is `confirmed` with an owner
+source. The previous version stays one restore away, and the record page shows
+the job and a link to the difference.
+
+An agent queues the same correction for a whole record; the result is always
+`unverified` and records the agent's device as a client source:
+
+```sh
+ck flag <id> --note "the port is 8080, not 8000"
+```
+
+Corrections can be routed to one provider like extraction:
+
+```toml
+[jobs]
+correction = "deepseek"
+```
+
 ## Embeddings and hybrid search
 
 `ck search` combines keyword results with a small local multilingual embedding
