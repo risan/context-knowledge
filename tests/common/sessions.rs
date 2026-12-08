@@ -141,17 +141,15 @@ impl CollectHome {
     }
 
     fn git(&self, cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .env("HOME", self.home())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("cannot run git");
+        // A cleared environment keeps the owner's Git config (signing, hooks) out.
+        let mut command = super::base_command(self.home(), "git");
+        command.args(args).current_dir(cwd);
+        let finished = super::run_with_timeout(&mut command, 20);
+        assert!(!finished.timed_out, "git {args:?} timed out");
         assert!(
-            output.status.success(),
+            finished.output.status.success(),
             "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&finished.output.stderr)
         );
     }
 
