@@ -74,6 +74,7 @@ pub fn prepare(
     let filler = Filler::new(
         records - fixture.records.len(),
         &fixture,
+        &fixture_histories,
         &questions,
         Timestamp::now(),
     );
@@ -230,15 +231,28 @@ impl Filler {
     fn new(
         count: usize,
         fixture: &eval::Fixture,
+        fixture_histories: &[RecordHistory],
         questions: &eval::QuestionSet,
         now: Timestamp,
     ) -> Filler {
+        let mut texts: Vec<&str> = Vec::new();
+        for history in fixture_histories {
+            for version in &history.versions {
+                let content = &version.state.content;
+                texts.push(&content.title);
+                texts.push(&content.body);
+                texts.extend(content.aliases.iter().map(String::as_str));
+            }
+        }
+        texts.extend(
+            questions
+                .questions
+                .iter()
+                .map(|question| question.text.as_str()),
+        );
         let mut words = BTreeSet::new();
-        for question in &questions.questions {
-            for word in question
-                .text
-                .split(|character: char| !character.is_alphanumeric())
-            {
+        for text in texts {
+            for word in text.split(|character: char| !character.is_alphanumeric()) {
                 if !word.is_empty() {
                     words.insert(word.to_lowercase());
                 }
@@ -314,10 +328,20 @@ impl Filler {
             body.push_str(". ");
         }
 
-        body.truncate(target.min(body.len()));
+        // Fixture words can be non-ASCII, so the cut must land on a char boundary.
+        let mut cut = target.min(body.len());
+        while !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+
+        body.truncate(cut);
         while !body.ends_with(|character: char| character.is_whitespace() || character == '.') {
             body.pop();
         }
+
+        // The store trims trailing whitespace, so measure the body without it.
+        let kept = body.trim_end().len();
+        body.truncate(kept);
         while body.len() < 200 {
             body.push_str(" filler");
         }
@@ -1133,12 +1157,47 @@ mod tests {
     }
 
     #[test]
+    fn filler_vocabulary_has_every_fixture_and_question_word() {
+        let (fixture, histories) = eval::fixture_histories().unwrap();
+        let questions = eval::questions().unwrap();
+        let filler = Filler::new(10, &fixture, &histories, &questions, Timestamp::now());
+        let vocab: BTreeSet<&str> = filler.vocab.iter().map(String::as_str).collect();
+        let title = &histories[0].versions[0].state.content.title;
+        let mut checked = 0;
+        for word in title.split(|character: char| !character.is_alphanumeric()) {
+            if word.is_empty() {
+                continue;
+            }
+
+            assert!(
+                vocab.contains(word.to_lowercase().as_str()),
+                "{word} is missing"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+        for question in &questions.questions {
+            for word in question
+                .text
+                .split(|character: char| !character.is_alphanumeric())
+            {
+                if !word.is_empty() {
+                    assert!(
+                        vocab.contains(word.to_lowercase().as_str()),
+                        "{word} is missing"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn filler_is_deterministic_and_bounded() {
-        let (fixture, _) = eval::fixture_histories().unwrap();
+        let (fixture, histories) = eval::fixture_histories().unwrap();
         let questions = eval::questions().unwrap();
         let now = Timestamp::now();
-        let mut first = Filler::new(2_000, &fixture, &questions, now);
-        let mut second = Filler::new(2_000, &fixture, &questions, now);
+        let mut first = Filler::new(2_000, &fixture, &histories, &questions, now);
+        let mut second = Filler::new(2_000, &fixture, &histories, &questions, now);
         let mut global = 0;
         let mut unverified = 0;
         let mut total = 0;
