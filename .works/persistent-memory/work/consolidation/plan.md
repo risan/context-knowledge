@@ -791,6 +791,31 @@ Functions:
 - Revert from the CLI and API needs the owner password (as `ck restore`); the web view uses the owner's login.
 - Round 4's three Major fixes were made after the last review round: one git helper that removes inherited `GIT_*` variables, `clean_message` stripping URL userinfo first, and the per-sweep cursors. Re-review them in a gate round or at check.
 
+## Changes after build
+Deviations the builder declared (build-report.md), accepted at check:
+- `Batch` has `prompt` and `start_record`, and `ConsolidationProgress` has `conflicts`: a claimed batch is replayed after a lost lease without consuming its records twice, and recompute-limit conflicts survive until the report.
+- `config::load_check_repos_with_home(path, home)` backs `load_check_repos`, so `~/` expansion is tested without changing the process environment.
+- `consolidation_report` reads its summary with one `WHERE job_id` query; S6's integration test queues its run through `Store::start_consolidation` (the CLI comes in S7).
+- The scheduler uses a running flag plus a `spawn_blocking` export task; `schedule_started`/`schedule_finished` take `Option<&Every>`.
+- `ck consolidate revert` prints each refused change, then `ck: some changes could not be reverted`, and exits 2.
+
+Fixes made at check:
+- C5 verify: a contradicted check that ends in `conflict` keeps the record's `valid_until`; an `outdated` one cuts it to the earlier of the old window and the commit time.
+- C7 `prepare_schedules`: a row with `next_at` NULL (created while `off`, or export without `dir`) gets `now + every` once the schedule is on.
+- C3 packing: each review and answer item is placed in the prompt once, with its handles.
+- C4/D13: expand and answer cursors move past the submitted batch only; apply lists every query without an answer as a gap (step 9).
+- C4 review: a record left out of a batch only because the batch filled goes back in front of the cursor; only a record too large for an empty batch is skipped.
+- D8 settle: a group holds current working states only; an archived or outdated side neither joins nor wins.
+- C3 `parse_review`: a check proposal may name a cut record (D15 sends the whole claim); the cut rule stays for trivial, merges and contradictions.
+- D13: the query text and each phrasing are searched separately and their candidates taken in turn, at most 5.
+- C4 sweeps: unused and superseded select their share of records (examined, changed or not); superseded needs a superseder that is still current in the run's working state.
+- R4: trivial changes log the review proposal and prior status as evidence; settle changes log each side's trust and evidence time.
+- C4 step 9: an answer may alias a `conflict` record (it is current); a target that is no longer current becomes a gap with a note.
+- C5 gather: a blob over `SCAN_BYTES` is read by size first and gives kind `binary` with no lines or matches; no git call starts after the gather's deadline.
+- S6 `gather_runs_no_configured_helpers` now uses a crafted `gpgsig` commit as `origin/HEAD`, as planned.
+- C9: the run page offers a change's revert form by the store's own guards (`Store::consolidation_revert_blocks`: a later unreverted change, a missing record, or a head fingerprint other than `to_fingerprint`), and shows the revert notice.
+- D6: at a review submit, proposals naming a record whose `claim_key` changed since packing are dropped and their items queued for review again, within `MAX_RECOMPUTES`; past it they are reported as conflicts.
+
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
 - Private text through grep matches (C5 `gather`, D14). Each file is read whole (at most 1 MiB) and cleaned from line 1 (`clean_lines`). Excerpts and match texts come from cleaned lines; a match in a file that cannot be scanned is dropped. New tests: `clean_lines_scans_the_whole_file`, `matches_come_from_cleaned_lines` (S2), and `gather_keeps_private_blocks_out` (S6, fixture `notes.md`).
