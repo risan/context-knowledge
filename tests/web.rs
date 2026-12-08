@@ -880,6 +880,130 @@ fn list_shows_how_many_rows_and_which_page() {
 }
 
 #[test]
+fn record_page_groups_details_actions_and_marks_lines_in_the_body() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "alpha\nbeta", "global");
+    edit_body(&server, &id, "alpha\nBETA", None);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get(&format!("/records/{id}"));
+    assert_eq!(page.status, 200);
+    assert_eq!(
+        page.body.matches("<td class=\"pre\">alpha</td>").count(),
+        1,
+        "{}",
+        page.body
+    );
+    let form_start = page
+        .body
+        .find(&format!("action=\"/records/{id}/corrections\""))
+        .expect("a correction form");
+    let form_end = page.body[form_start..].find("</form>").unwrap() + form_start;
+    let form = &page.body[form_start..form_end];
+    assert!(form.contains("<td class=\"pre\">alpha</td>"), "{form}");
+    assert!(form.contains("name=\"line\" value=\"2\""), "{form}");
+
+    assert!(page.body.contains("<dl class=\"kv\">"), "{}", page.body);
+    for dt in [
+        "<dt>Version</dt>",
+        "<dt>Status</dt>",
+        "<dt>Kind</dt>",
+        "<dt>Scope</dt>",
+        "<dt>Last change</dt>",
+    ] {
+        assert!(page.body.contains(dt), "missing {dt}: {}", page.body);
+    }
+
+    let aside = page.body.find("<aside>").expect("an aside");
+    let edit_at = page
+        .body
+        .find(&format!("href=\"/records/{id}/edit\""))
+        .expect("an edit link");
+    let confirm_at = page
+        .body
+        .find(&format!("action=\"/records/{id}/confirm\""))
+        .expect("a confirm form");
+    assert!(edit_at > aside, "the edit link is not after the aside");
+    assert!(confirm_at > aside, "the confirm form is not after the aside");
+
+    let old = web.get(&format!("/records/{id}?version=1"));
+    assert_eq!(old.status, 200);
+    assert_eq!(
+        old.body.matches("<td class=\"pre\">alpha</td>").count(),
+        1,
+        "{}",
+        old.body
+    );
+    assert!(!old.body.contains("name=\"line\""), "{}", old.body);
+    assert!(!old.body.contains(&format!("/confirm\"")), "{}", old.body);
+    assert!(!old.body.contains(&format!("/corrections\"")), "{}", old.body);
+    assert!(old.body.contains(&format!("/restore\"")), "{}", old.body);
+}
+
+#[test]
+fn body_whitespace_survives_in_record_conflict_and_diff_views() {
+    let server = TestServer::start();
+    let body = "Steps:\n    indented  twice\n\n\tTabbed";
+    let cells = [
+        "<td class=\"pre\">    indented  twice</td>",
+        "<td class=\"pre\"></td>",
+        "<td class=\"pre\">\tTabbed</td>",
+    ];
+    let id = create(&server, "fact", "Whitespace", body, "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get(&format!("/records/{id}"));
+    for cell in cells {
+        assert!(page.body.contains(cell), "missing {cell:?}: {}", page.body);
+    }
+
+    let first = create(&server, "fact", "Whitespace first", "first", "global");
+    let second = create(&server, "fact", "Whitespace second", body, "global");
+    let mut store = server.store();
+    let head = store.get_record(&second).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.status = Status::Conflict;
+    store
+        .write_version(
+            &second,
+            head.version,
+            state,
+            &edit_change(Action::Edit),
+        )
+        .unwrap();
+    let head = store.get_record(&first).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.status = Status::Conflict;
+    state.links.push(Link {
+        link_type: ck::model::CONFLICTS_WITH.to_string(),
+        target: second.clone(),
+    });
+    store
+        .write_version(&first, head.version, state, &edit_change(Action::Edit))
+        .unwrap();
+
+    let conflict = web.get(&format!("/records/{first}"));
+    let conflict_panel = &conflict.body[conflict.body.find("id=\"conflict\"").unwrap()..];
+    for cell in cells {
+        assert!(
+            conflict_panel.contains(cell),
+            "missing {cell:?} in the conflict panel: {}",
+            conflict.body
+        );
+    }
+
+    let diff_id = create(&server, "fact", "Whitespace diff", body, "global");
+    edit_body(&server, &diff_id, &format!("{body}\nappended line"), None);
+    let diff = web.get(&format!("/records/{diff_id}/diff?from=1&to=2"));
+    for cell in cells {
+        assert!(diff.body.contains(cell), "missing {cell:?}: {}", diff.body);
+    }
+    assert!(diff.body.contains("<ins>appended line</ins>"), "{}", diff.body);
+}
+
+#[test]
 fn pages_never_contain_secrets_or_scripts() {
     let server = TestServer::start();
     let mut web = Web::new(server.url());

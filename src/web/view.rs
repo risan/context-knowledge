@@ -498,7 +498,7 @@ fn related_rows(items: &[RelatedItem], direction: Direction) -> Markup {
         @for item in items.iter().filter(|item| item.direction == direction) {
             li {
                 "(" (item.link_type) ") "
-                a href=(format!("/records/{}", item.id)) { (item.id) }
+                a href=(format!("/records/{}", item.id)) { code { (item.id) } }
                 " " (item.title) " " (status_span(item.status))
             }
         }
@@ -558,23 +558,29 @@ pub fn correction_form(head: &StoredRecord, csrf: &str) -> Markup {
             input type="hidden" name="csrf" value=(csrf);
             input type="hidden" name="base_version" value=(head.version);
             input type="hidden" name="base_fingerprint" value=(fingerprint);
-            label {
-                input type="checkbox" name="title" value="1";
-                " the title"
-            }
-            table class="lines" {
-                tbody {
-                    @for (index, line) in lines.iter().enumerate() {
-                        tr {
-                            td class="check" { input type="checkbox" name="line" value=(index + 1); }
-                            td class="num" { (index + 1) }
-                            td class="pre" { (line) }
+            @if lines.is_empty() {
+                p { "(empty body)" }
+            } @else {
+                table class="lines" {
+                    tbody {
+                        @for (index, line) in lines.iter().enumerate() {
+                            tr {
+                                td class="check" { input type="checkbox" name="line" value=(index + 1); }
+                                td class="num" { (index + 1) }
+                                td class="pre" { (line) }
+                            }
                         }
                     }
                 }
             }
-            label { "What is wrong with the marked parts?" (textarea("note", "", 3)) }
-            button type="submit" { "Mark inaccurate" }
+            div class="marks" {
+                label {
+                    input type="checkbox" name="title" value="1";
+                    " the title"
+                }
+                label { "What is wrong with the marked parts?" (textarea("note", "", 2)) }
+                button type="submit" { "Mark inaccurate" }
+            }
         }
     }
 }
@@ -601,143 +607,181 @@ pub fn record_body(session: &WebSession, page: &RecordPage<'_>) -> Markup {
     html! {
         (crumbs(Section::Records, html! { code { (id) } }))
         h1 { (view.title) }
-        p {
-            "ID " code { (id) } " — showing v" (view.version) " of v" (view.current_version)
-        }
-        p {
-            (status_span(view.status)) " " (view.kind) " · " (view.scope)
-            @if let Some(window) = crate::cli::output::window_text(view.valid_from, view.valid_until) {
-                " · valid " (window)
-            }
-        }
-        @if !view.aliases.is_empty() {
-            p { "aliases: " (view.aliases.join(", ")) }
-        }
-        p {
-            "Last change: " (view.updated_by.action) " by "
-            (view.updated_by.device.clone().unwrap_or_else(|| "server".to_string()))
-            " at " (view.updated_at)
-            @if let Some(version) = view.updated_by.restored_from {
-                " (restore from v" (version) ")"
-            }
-        }
-        @if showing_old {
-            div class="warning" {
-                "You are viewing version " (view.version) " of " (view.current_version) "."
-            }
-            @if let Some(old) = page.old && old.version == view.version {
-                form method="post" action=(format!("/records/{id}/restore")) {
-                    input type="hidden" name="csrf" value=(session.csrf);
-                    input type="hidden" name="base_version" value=(page.head.version);
-                    input type="hidden" name="base_fingerprint" value=(state_fingerprint(&page.head.state));
-                    input type="hidden" name="version" value=(old.version);
-                    input type="hidden" name="version_fingerprint" value=(state_fingerprint(&old.state));
-                    button type="submit" { "Restore this version (as a new confirmed version)" }
+        div class="detail" {
+            div {
+                @if showing_old {
+                    div class="warning" {
+                        "You are viewing version " (view.version) " of " (view.current_version) "."
+                    }
+                    @if let Some(old) = page.old && old.version == view.version {
+                        form method="post" action=(format!("/records/{id}/restore")) class="row" {
+                            input type="hidden" name="csrf" value=(session.csrf);
+                            input type="hidden" name="base_version" value=(page.head.version);
+                            input type="hidden" name="base_fingerprint" value=(state_fingerprint(&page.head.state));
+                            input type="hidden" name="version" value=(old.version);
+                            input type="hidden" name="version_fingerprint" value=(state_fingerprint(&old.state));
+                            button type="submit" class="primary" { "Restore this version (as a new confirmed version)" }
+                        }
+                    }
+                    p { a href=(format!("/records/{id}")) { "Go to the current version" } }
                 }
-            }
-            p { a href=(format!("/records/{id}")) { "Go to the current version" } }
-        }
-        h2 { "Body" }
-        (lines_table(&view.body))
-        @if !showing_old {
-            h2 { "Mark lines inaccurate" }
-            (correction_form(page.head, &session.csrf))
-            p { a href=(format!("/records/{id}/edit")) { "Edit this record" } }
-            form method="post" action=(format!("/records/{id}/confirm")) {
-                input type="hidden" name="csrf" value=(session.csrf);
-                input type="hidden" name="base_version" value=(page.head.version);
-                input type="hidden" name="base_fingerprint" value=(state_fingerprint(&page.head.state));
-                label { "Confirm with a note (optional)" (textarea("note", "", 2)) }
-                button type="submit" { "Confirm" }
-            }
-        }
-        section id="sources" {
-            h2 { "Sources" }
-            @if view.sources.is_empty() {
-                p { "No sources." }
-            } @else {
-                ul {
-                    @for source in &view.sources {
-                        li { (source_body(source)) }
+                section class="panel" {
+                    div class="head" {
+                        h2 { "Body" }
+                        @if !showing_old {
+                            span class="muted" { "Tick lines, then Mark inaccurate below" }
+                        }
+                    }
+                    @if showing_old {
+                        (lines_table(&view.body))
+                    } @else {
+                        (correction_form(page.head, &session.csrf))
+                    }
+                }
+                @if !view.conflict_with.is_empty() {
+                    section id="conflict" class="panel" {
+                        h2 { "Conflict" }
+                        @for side in &view.conflict_with {
+                            article {
+                                h3 {
+                                    a href=(format!("/records/{}", side.id)) { code { (side.id) } }
+                                    " v" (side.version) " " (status_span(side.status))
+                                }
+                                p { (side.title) " · " code { (side.scope) } }
+                                (lines_table(&side.body))
+                                h4 { "Sources" }
+                                ul {
+                                    @for source in &side.sources {
+                                        li { (source_body(source)) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                section id="corrections" class="panel" {
+                    h2 { "Corrections" }
+                    @if page.jobs.is_empty() {
+                        p { "No corrections." }
+                    } @else {
+                        @for job in page.jobs {
+                            article class="job" {
+                                p {
+                                    "#" (job.id) " " (job.state.as_str()) " " (job.created_at)
+                                    " by " (origin_text(&job.progress.origin))
+                                }
+                                p { "Marked: " (marks_text(&job.progress.marks)) }
+                                p { "Note: " (job.progress.note) }
+                                (job_outcome(id, job, &session.csrf))
+                            }
+                        }
+                    }
+                }
+                section id="history" class="panel" {
+                    h2 { "History" }
+                    table {
+                        thead {
+                            tr {
+                                th { "Version" } th { "Time" } th { "Action" } th { "By" } th { "Status" } th { "Title" }
+                            }
+                        }
+                        tbody { (version_rows(id, page.versions)) }
+                    }
+                    form method="get" action=(format!("/records/{id}/diff")) class="row picker" {
+                        label {
+                            "From "
+                            select name="from" {
+                                @for version in page.versions {
+                                    option value=(version.version) selected[version.version == default_from] { "v" (version.version) }
+                                }
+                            }
+                        }
+                        label {
+                            " to "
+                            select name="to" {
+                                @for version in page.versions {
+                                    option value=(version.version) selected[version.version == view.current_version] { "v" (version.version) }
+                                }
+                            }
+                        }
+                        button type="submit" { "Compare" }
                     }
                 }
             }
-        }
-        section id="links-out" {
-            h2 { "Links out" }
-            ul { (related_rows(page.related, Direction::Out)) }
-        }
-        section id="links-in" {
-            h2 { "Links in" }
-            ul { (related_rows(page.related, Direction::In)) }
-        }
-        @if !view.conflict_with.is_empty() {
-            section id="conflict" {
-                h2 { "Conflict" }
-                @for side in &view.conflict_with {
-                    article {
-                        h3 {
-                            a href=(format!("/records/{}", side.id)) { (side.id) }
-                            " v" (side.version) " " (status_span(side.status))
+            aside {
+                section class="panel" {
+                    h2 { "Details" }
+                    dl class="kv" {
+                        dt { "ID" }
+                        dd { code { (id) } }
+                        dt { "Version" }
+                        dd { "v" (view.version) " of v" (view.current_version) }
+                        dt { "Status" }
+                        dd { (status_span(view.status)) }
+                        dt { "Kind" }
+                        dd { (view.kind) }
+                        dt { "Scope" }
+                        dd { code { (view.scope) } }
+                        @if let Some(window) = crate::cli::output::window_text(view.valid_from, view.valid_until) {
+                            dt { "Valid" }
+                            dd { (window) }
                         }
-                        p { (side.title) " · " (side.scope) }
-                        (lines_table(&side.body))
-                        h4 { "Sources" }
+                        @if !view.aliases.is_empty() {
+                            dt { "Aliases" }
+                            dd { (view.aliases.join(", ")) }
+                        }
+                        dt { "Last change" }
+                        dd {
+                            (view.updated_by.action) " by "
+                            (view.updated_by.device.clone().unwrap_or_else(|| "server".to_string()))
+                            " at " (view.updated_at)
+                            @if let Some(version) = view.updated_by.restored_from {
+                                " (restore from v" (version) ")"
+                            }
+                        }
+                    }
+                }
+                @if !showing_old {
+                    section class="panel" {
+                        h2 { "Actions" }
+                        p { a class="btn" href=(format!("/records/{id}/edit")) { "Edit" } }
+                        form method="post" action=(format!("/records/{id}/confirm")) {
+                            input type="hidden" name="csrf" value=(session.csrf);
+                            input type="hidden" name="base_version" value=(page.head.version);
+                            input type="hidden" name="base_fingerprint" value=(state_fingerprint(&page.head.state));
+                            label { "Confirm with a note (optional)" (textarea("note", "", 2)) }
+                            button type="submit" class="primary" { "Confirm" }
+                        }
+                    }
+                }
+                section id="sources" class="panel" {
+                    h2 { "Sources" }
+                    @if view.sources.is_empty() {
+                        p { "No sources." }
+                    } @else {
                         ul {
-                            @for source in &side.sources {
+                            @for source in &view.sources {
                                 li { (source_body(source)) }
                             }
                         }
                     }
                 }
-            }
-        }
-        section id="corrections" {
-            h2 { "Corrections" }
-            @if page.jobs.is_empty() {
-                p { "No corrections." }
-            } @else {
-                @for job in page.jobs {
-                    article {
-                        p {
-                            "#" (job.id) " " (job.state.as_str()) " " (job.created_at)
-                            " by " (origin_text(&job.progress.origin))
-                        }
-                        p { "Marked: " (marks_text(&job.progress.marks)) }
-                        p { "Note: " (job.progress.note) }
-                        (job_outcome(id, job, &session.csrf))
+                section id="links-out" class="panel" {
+                    h2 { "Links out" }
+                    @if page.related.iter().any(|item| item.direction == Direction::Out) {
+                        ul { (related_rows(page.related, Direction::Out)) }
+                    } @else {
+                        p class="muted" { "None." }
                     }
                 }
-            }
-        }
-        section id="history" {
-            h2 { "History" }
-            table {
-                thead {
-                    tr {
-                        th { "Version" } th { "Time" } th { "Action" } th { "By" } th { "Status" } th { "Title" }
+                section id="links-in" class="panel" {
+                    h2 { "Links in" }
+                    @if page.related.iter().any(|item| item.direction == Direction::In) {
+                        ul { (related_rows(page.related, Direction::In)) }
+                    } @else {
+                        p class="muted" { "None." }
                     }
                 }
-                tbody { (version_rows(id, page.versions)) }
-            }
-            form method="get" action=(format!("/records/{id}/diff")) {
-                label {
-                    "From "
-                    select name="from" {
-                        @for version in page.versions {
-                            option value=(version.version) selected[version.version == default_from] { "v" (version.version) }
-                        }
-                    }
-                }
-                label {
-                    " to "
-                    select name="to" {
-                        @for version in page.versions {
-                            option value=(version.version) selected[version.version == view.current_version] { "v" (version.version) }
-                        }
-                    }
-                }
-                button type="submit" { "Compare" }
             }
         }
     }

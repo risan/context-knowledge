@@ -74,3 +74,20 @@ Files:
 Existing tests changed: none.
 
 Deviations: none.
+
+## S5 — Record detail layout [R4]
+
+Files:
+- `src/web/view.rs`: `record_body` rebuilt as a two-column `.detail` (main column
+  first, `aside` second), `correction_form` now holds the Body panel (check /
+  line-number / text columns, then title checkbox, note and Mark inaccurate),
+  `related_rows` wraps linked ids in `code`, and empty links directions show
+  `p class="muted"` "None.".
+- `tests/web.rs`: `record_page_groups_details_actions_and_marks_lines_in_the_body`
+  and `body_whitespace_survives_in_record_conflict_and_diff_views` (new).
+
+Existing tests changed: none. The existing restore, confirm, stale-action,
+escaping, link-direction, history and correction-form tests still pass
+unchanged.
+
+Deviations: none.
