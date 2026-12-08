@@ -954,8 +954,11 @@ pub fn resend_while_preparing<T>(
 ) -> Result<T, ClientError> {
     loop {
         match call() {
-            Err(ClientError::Preparing(_)) if !stop.load(Ordering::SeqCst) => {
+            Err(ClientError::Preparing(message)) if !stop.load(Ordering::SeqCst) => {
                 sleep_slices(stop, 200);
+                if stop.load(Ordering::SeqCst) {
+                    return Err(ClientError::Preparing(message));
+                }
             }
             other => return other,
         }
@@ -1429,6 +1432,28 @@ mod tests {
             Err(ClientError::Preparing("still embedding".to_string()))
         });
         assert!(matches!(stopped, Err(ClientError::Preparing(_))));
+    }
+
+    #[test]
+    fn a_stop_during_the_wait_sends_nothing_more() {
+        let stop = AtomicBool::new(false);
+        let mut calls = 0;
+        let result: Result<(), ClientError> = std::thread::scope(|scope| {
+            let stopper = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                stop.store(true, Ordering::SeqCst);
+            });
+            let result = resend_while_preparing(&stop, || {
+                calls += 1;
+                Err(ClientError::Preparing("still embedding".to_string()))
+            });
+            stopper.join().unwrap();
+
+            result
+        });
+
+        assert!(matches!(result, Err(ClientError::Preparing(_))));
+        assert_eq!(calls, 1);
     }
 
     #[test]
