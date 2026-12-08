@@ -12,7 +12,8 @@ Builder: deepseek (implementer)
 - S4 — 9004182 — Revert
 - S5 — e9f96e1 — Repo check jobs on the server
 - S6 — 5d735cc — Worker-side gather and the claim API
-- S7 — pending — API, CLI report and revert, status
+- S7 — 49bdd70 — API, CLI report and revert, status
+- S8 — pending — Scheduler and scheduled export
 
 ## Deviations
 

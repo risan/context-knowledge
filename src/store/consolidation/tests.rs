@@ -2582,3 +2582,58 @@ fn a_record_reverted_recently_is_left_alone() {
         Status::Archived
     );
 }
+
+#[test]
+fn missed_slot_is_due_once_after_prepare() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = at("2026-12-08T10:00:00Z");
+    let past = (now - Duration::from_secs(3_600)).to_string();
+    let later = (now + Duration::from_secs(48 * 3_600)).to_string();
+    store
+        .conn
+        .execute(
+            "INSERT INTO schedules (name, next_at) VALUES ('consolidation', ?1), ('export', ?2)",
+            params![past, later],
+        )
+        .unwrap();
+    let settings = crate::config::ScheduleSettings {
+        export_dir: Some(std::path::PathBuf::from("/srv/export")),
+        ..Default::default()
+    };
+
+    store.prepare_schedules(&settings, now).unwrap();
+
+    let consolidation: String = store
+        .conn
+        .query_row(
+            "SELECT next_at FROM schedules WHERE name = 'consolidation'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(consolidation, past);
+    let export: String = store
+        .conn
+        .query_row(
+            "SELECT next_at FROM schedules WHERE name = 'export'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(export, (now + Duration::from_secs(24 * 3_600)).to_string());
+
+    assert_eq!(
+        store.due_schedules(now).unwrap(),
+        vec!["consolidation".to_string()]
+    );
+    store
+        .schedule_ran(
+            "consolidation",
+            now,
+            settings.consolidation.as_ref(),
+            Some(1),
+            "queued run 1",
+        )
+        .unwrap();
+    assert!(store.due_schedules(now).unwrap().is_empty());
+}

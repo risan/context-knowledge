@@ -1985,6 +1985,63 @@ mod provider_tests {
     }
 
     #[test]
+    fn every_parses_units_and_off() {
+        assert_eq!(parse_every("2s").unwrap().unwrap().secs, 2);
+        assert_eq!(parse_every("15m").unwrap().unwrap().secs, 900);
+        assert_eq!(parse_every("24h").unwrap().unwrap().secs, 86_400);
+        assert_eq!(parse_every("7d").unwrap().unwrap().secs, 7 * 86_400);
+        assert!(parse_every("off").unwrap().is_none());
+        for bad in ["0h", "1y", "366d", "", "h", "1.5h"] {
+            assert!(parse_every(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn consolidation_and_export_tables_parse_with_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "").unwrap();
+        assert_eq!(
+            config
+                .schedules
+                .consolidation
+                .as_ref()
+                .map(|every| every.text.as_str()),
+            Some("24h")
+        );
+        assert_eq!(config.schedules.unused_days, 90);
+        assert_eq!(
+            config
+                .schedules
+                .export
+                .as_ref()
+                .map(|every| every.text.as_str()),
+            Some("24h")
+        );
+        assert!(config.schedules.export_dir.is_none());
+        assert!(config.schedules.export_push);
+
+        let config = server(
+            temp.path(),
+            "[consolidation]\nevery = \"2h\"\nunused_days = 30\n\
+             [export]\nevery = \"off\"\ndir = \"/srv/export\"\npush = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.schedules.consolidation.unwrap().secs, 7_200);
+        assert_eq!(config.schedules.unused_days, 30);
+        assert!(config.schedules.export.is_none());
+        assert_eq!(
+            config.schedules.export_dir.as_deref(),
+            Some(std::path::Path::new("/srv/export"))
+        );
+        assert!(!config.schedules.export_push);
+
+        let error = server(temp.path(), "[consolidation]\ntypo = 1\n").unwrap_err();
+        assert!(error.contains("consolidation"), "{error}");
+        let error = server(temp.path(), "[export]\ntypo = 1\n").unwrap_err();
+        assert!(error.contains("export"), "{error}");
+    }
+
+    #[test]
     fn check_repos_are_read_from_the_client_config() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");

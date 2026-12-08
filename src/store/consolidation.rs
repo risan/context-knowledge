@@ -273,9 +273,10 @@ impl Store {
             .query_row(
                 "SELECT report FROM consolidation_runs WHERE job_id = ?1",
                 [last_run.run],
-                |row| row.get(0),
+                |row| row.get::<_, Option<String>>(0),
             )
-            .optional()?;
+            .optional()?
+            .flatten();
         let mut gaps = report
             .as_deref()
             .and_then(|text| serde_json::from_str::<StoredReport>(text).ok())

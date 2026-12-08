@@ -4,6 +4,7 @@ pub mod jobs;
 pub mod memory;
 pub mod owner;
 pub mod routes;
+pub mod schedule;
 pub mod usage;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -337,6 +338,8 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
             }
         }
     });
+    let _scheduler =
+        schedule::spawn_scheduler(state.clone(), config.db.clone(), shutdown_rx.clone());
     for listener in listeners {
         let app = app.clone();
         let mut shutdown = shutdown_rx.clone();
