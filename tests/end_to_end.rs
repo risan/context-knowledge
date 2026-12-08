@@ -10,7 +10,7 @@ use ck::consolidate::prompt::REVIEW_MARKER;
 use ck::correct::CORRECT_MARKER;
 use ck::model::Harness;
 use common::consolidation::{item_handles, review_answer};
-use common::embedding::test_hash_config;
+use common::embedding::{test_hash_config, wait_embedded};
 use common::provider::{FakeProvider, extract_json, finding_json};
 use common::sessions::{
     CollectHome, FixtureTurn, claude_session, codex_session, omp_session, opencode_db,
@@ -468,4 +468,45 @@ fn session_to_restored_export() {
             SCRATCH_TITLE.to_string(),
         ])
     );
+
+    // D3: each paraphrased query reaches its own fact by the semantic path.
+    wait_embedded(&server);
+    let pairs = [
+        (CLAUDE_QUERY, CLAUDE_TITLE),
+        (CODEX_QUERY, CODEX_TITLE),
+        (OMP_QUERY, OMP_TITLE),
+        (OPENCODE_QUERY, OPENCODE_TITLE),
+    ];
+    for (query, title) in pairs {
+        let id = record_by_title(&server, title);
+        let output = server.ck(&repo, &["search", "--json", query]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{query}: {}",
+            stderr_of(&output)
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).expect("a JSON search body");
+        assert_eq!(body["fallback"], false, "{query}: {body}");
+        assert_eq!(body["results"][0]["id"], id, "{query}: {body}");
+        assert_eq!(body["results"][0]["match"], "semantic", "{query}: {body}");
+        let record = server
+            .store()
+            .get_record(&id)
+            .unwrap()
+            .expect("the expected record");
+        let stored = format!(
+            "{}\n{}\n{}",
+            record.state.content.title,
+            record.state.content.body,
+            record.state.content.aliases.join("\n")
+        )
+        .to_lowercase();
+        for word in query.split_whitespace() {
+            assert!(
+                !stored.contains(word),
+                "query word {word:?} is stored for {title:?}"
+            );
+        }
+    }
 }
