@@ -1279,21 +1279,34 @@ fn review_pack(
     Ok(Some(pack))
 }
 
-/// The passage texts the next claims of a run search with: each record still to
-/// review, and each query still to answer with its phrasings. A run not bound yet
-/// lists nothing; the misses of its first claim name their texts one by one.
-pub(crate) fn run_passages(conn: &Connection, row: &JobRow) -> Result<Vec<String>, StoreError> {
-    let progress = progress_of(row)?;
+/// The passage texts the next claim of a run searches with: the records its next
+/// review batch scans, or once they are all reviewed, each query still to answer
+/// with its phrasings. An unbound run is bound on a copy, read-only, with the
+/// same `now` its claim uses, so its first request prepares its first batch.
+pub(crate) fn run_passages(
+    conn: &Connection,
+    row: &JobRow,
+    now: Timestamp,
+) -> Result<Vec<String>, StoreError> {
+    let mut progress = progress_of(row)?;
+    if !progress.bound {
+        bind(conn, &mut progress, now, MAX_INPUT_JOBS, MAX_RUN_RECORDS)?;
+    }
     let mut texts = Vec::new();
-    for id in progress.records.iter().skip(progress.next_record) {
-        if let Some(record) = load_record(conn, id, None)? {
-            let content = &record.state.content;
-            texts.push(crate::embedding::record_text(
-                &content.title,
-                &content.aliases.join("\n"),
-                &content.body,
-            ));
+    if progress.next_record < progress.records.len() {
+        let end = (progress.next_record + MAX_BATCH_ITEMS).min(progress.records.len());
+        for id in &progress.records[progress.next_record..end] {
+            if let Some(record) = load_record(conn, id, None)? {
+                let content = &record.state.content;
+                texts.push(crate::embedding::record_text(
+                    &content.title,
+                    &content.aliases.join("\n"),
+                    &content.body,
+                ));
+            }
         }
+
+        return Ok(texts);
     }
     for query in progress.queries.iter().skip(progress.next_answer) {
         for text in std::iter::once(&query.text).chain(query.phrasings.iter()) {

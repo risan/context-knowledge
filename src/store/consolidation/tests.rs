@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
+use axum::extract::{Extension, State};
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::api::{ClaimedStep, ProviderOffer};
+use crate::api::{ClaimRequest, ClaimedStep, ProviderOffer};
 use crate::config::JobSettings;
 use crate::consolidate::{
     BODY_CUT, Base, ConsolidationProgress, ItemInput, MAX_RECOMPUTES, Op, Proposal, StoredReport,
@@ -4201,7 +4204,7 @@ fn a_run_with_embeddings_ready_completes_through_the_prepared_path() {
             &store,
             None,
             None,
-            |store, job| store.job_passages(job),
+            |store, job| store.job_passages(job, now),
             |store| store.claim_step("worker", &offers, &settings, now),
         )
         .unwrap();
@@ -4268,7 +4271,7 @@ fn a_bound_run_lists_the_passages_its_next_claim_searches() {
             .submit_step(step.job, &step.lease, &output, &settings, now)
             .unwrap();
     }
-    let texts = store.job_passages(run).unwrap();
+    let texts = store.job_passages(run, now).unwrap();
     assert!(texts.contains(&crate::embedding::record_text("shipping frequency", "", "")));
 
     semantic.prepare(run, &texts, None);
@@ -4278,6 +4281,256 @@ fn a_bound_run_lists_the_passages_its_next_claim_searches() {
     };
 
     assert!(claimed.is_ok(), "{claimed:?}");
+}
+
+fn run_with_records(store: &mut Store, count: usize, now: Timestamp) -> (i64, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut texts = Vec::new();
+    for index in 0..count {
+        let title = format!("Review record {index:02}");
+        let body = format!("review body {index} about topic {index}");
+        let record = make_record(
+            store,
+            &title,
+            &body,
+            "global",
+            Status::Unverified,
+            Vec::new(),
+            now,
+            None,
+        );
+        texts.push(crate::embedding::record_text(&title, "", &body));
+        ids.push(record.id);
+    }
+    seed_input(store, "run seed", &ids);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+
+    (run, texts)
+}
+
+fn claim_json() -> Json<ClaimRequest> {
+    Json(ClaimRequest {
+        providers: offers(),
+        repos: Vec::new(),
+    })
+}
+
+async fn claim_worker(
+    state: &crate::server::AppState,
+) -> Result<Json<crate::api::ClaimResponse>, crate::server::ApiError> {
+    crate::server::jobs::claim(
+        State(state.clone()),
+        Extension(crate::server::Device {
+            name: "worker".to_string(),
+        }),
+        claim_json(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_run_claims_its_first_review_batch_in_one_request() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let (run, _texts) = run_with_records(&mut store, 12, now);
+    let semantic = crate::embedding::Semantic::with_embedder(Arc::new(
+        crate::embedding::test_hash::TestHash::new(&[]),
+    ));
+    store.set_semantic(Arc::clone(&semantic));
+    let state = crate::server::test_state(store);
+
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the first claim is not delayed");
+    assert_eq!(step.job, run);
+    assert_eq!(step.step, "review");
+    for index in 0..12 {
+        assert!(
+            step.prompt.contains(&format!("Review record {index:02}")),
+            "the prompt is missing record {index}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_review_batches_are_prepared_by_their_own_claims() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let (run, texts) = run_with_records(&mut store, 30, now);
+    let (gated, received, permits) = crate::embedding::GatedEmbedder::new();
+    for _ in 0..64 {
+        permits.send(()).unwrap();
+    }
+    let semantic = crate::embedding::Semantic::with_embedder(Arc::new(gated));
+    store.set_semantic(Arc::clone(&semantic));
+    let state = crate::server::test_state(store);
+
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the first review batch is ready");
+    assert_eq!(step.step, "review");
+    let mut first = Vec::new();
+    while let Ok(text) = received.try_recv() {
+        first.push(text);
+    }
+    let mut expected = texts[..20].to_vec();
+    first.sort();
+    expected.sort();
+    assert_eq!(first, expected, "the first claim prepares its own batch");
+
+    let outcome = crate::server::jobs::submit(
+        State(state.clone()),
+        axum::extract::Path(step.job),
+        Json(crate::api::StepResult {
+            lease: step.lease,
+            output: "{}".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.0.job, run);
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the second review batch is ready");
+    assert_eq!(step.step, "review");
+    let mut second = Vec::new();
+    while let Ok(text) = received.try_recv() {
+        second.push(text);
+    }
+    let mut expected = texts[20..].to_vec();
+    second.sort();
+    expected.sort();
+    assert_eq!(second, expected, "the second claim prepares the rest");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_claim_over_budget_resumes_without_embedding_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ck.db");
+    let mut store = Store::open(&path).unwrap();
+    let now = t_run();
+    let (run, texts_expected) = run_with_records(&mut store, 12, now);
+    let (gated, received, permits) = crate::embedding::GatedEmbedder::new();
+    let semantic = crate::embedding::Semantic::with_embedder(Arc::new(gated));
+    store.set_semantic(Arc::clone(&semantic));
+    let mut state = crate::server::test_state(store);
+    state.prepare_budget = Duration::from_millis(200);
+
+    let before = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT state, lease, attempts, progress FROM jobs WHERE id = ?1",
+            [run],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let first = {
+        let state = state.clone();
+        tokio::spawn(async move { claim_worker(&state).await })
+    };
+    let first_text = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the claim starts embedding");
+
+    let write_state = state.clone();
+    let write = tokio::spawn(async move {
+        crate::server::run_store(&write_state, |store| {
+            store.create_record(
+                RecordState::new_from_client(
+                    RecordContent {
+                        kind: "fact".to_string(),
+                        title: "During preparation".to_string(),
+                        body: "a write".to_string(),
+                        aliases: Vec::new(),
+                        scope: "global".to_string(),
+                        valid_from: None,
+                        valid_until: None,
+                    },
+                    "dev",
+                    crate::model::now(),
+                ),
+                &Change {
+                    action: Action::Add,
+                    device: Some("dev".to_string()),
+                    restored_from: None,
+                },
+            )
+        })
+        .await
+    });
+    let raw = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || {
+            let conn = crate::store::open_file(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), write)
+        .await
+        .expect("the store lock was held during preparation")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), raw)
+        .await
+        .expect("the database was locked during preparation")
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(300));
+    permits.send(()).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the claim answered")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.body.error, "preparing");
+    assert!(
+        error.body.message.contains("1 of 12"),
+        "{}",
+        error.body.message
+    );
+    let after = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT state, lease, attempts, progress FROM jobs WHERE id = ?1",
+            [run],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(after.0, "pending");
+    assert_eq!(after.1, None);
+    assert_eq!(after.2, before.2);
+    assert_eq!(after.3, before.3);
+
+    for _ in 0..11 {
+        permits.send(()).unwrap();
+    }
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the resumed claim returns the step");
+    assert_eq!(step.step, "review");
+    let mut seen = vec![first_text];
+    while let Ok(text) = received.try_recv() {
+        seen.push(text);
+    }
+    let mut expected = texts_expected.clone();
+    seen.sort();
+    expected.sort();
+    assert_eq!(seen, expected, "each passage was embedded exactly once");
 }
 
 #[test]

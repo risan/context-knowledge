@@ -220,7 +220,7 @@ pub async fn claim(
             &prepare_state.store,
             Some(deadline),
             None,
-            |store, job| store.job_passages(job),
+            |store, job| store.job_passages(job, model::now()),
             |store| {
                 store.claim_step_with_repos(&worker, &providers, &repos, &settings, model::now())
             },
@@ -319,7 +319,7 @@ impl JobHost for ServerHost {
             &self.store,
             None,
             None,
-            |store, job| store.job_passages(job),
+            |store, job| store.job_passages(job, model::now()),
             |store| {
                 store.claim_step(
                     crate::store::jobs::BUILTIN_WORKER,
@@ -876,8 +876,8 @@ mod tests {
                 [&second_progress],
             )
             .unwrap();
-        let first = store.job_passages(1).unwrap();
-        let second = store.job_passages(2).unwrap();
+        let first = store.job_passages(1, model::now()).unwrap();
+        let second = store.job_passages(2, model::now()).unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 2);
         assert!(second.iter().all(|text| !first.contains(text)));
