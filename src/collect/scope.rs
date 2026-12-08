@@ -100,6 +100,39 @@ impl ScopeRules {
         }
     }
 
+    /// Whether one canonical identity is excluded, by exact entry or owner
+    /// pattern (exclude wins over every include).
+    pub fn excludes_identity(&self, identity: &str) -> bool {
+        self.exclude_repos
+            .iter()
+            .any(|repo| repo == identity)
+            || self
+                .exclude_owners
+                .iter()
+                .any(|prefix| crate::repo::matches_owner(identity, prefix))
+    }
+
+    /// A canonical string of every effective exclusion, so persisted counts can
+    /// be reset when the rules changed (D6).
+    pub fn exclusion_key(&self) -> String {
+        let mut lines = Vec::new();
+        for root in &self.exclude_paths {
+            lines.push(format!(
+                "path\t{}\t{}",
+                root.written.display(),
+                root.resolved.display()
+            ));
+        }
+        for repo in &self.exclude_repos {
+            lines.push(format!("repo\t{repo}"));
+        }
+        for owner in &self.exclude_owners {
+            lines.push(format!("owner\t{owner}"));
+        }
+        lines.sort();
+        lines.join("\n")
+    }
+
     // The collection run passes each decision input explicitly (C7); bundling
     // them would only rename the same arguments.
     #[allow(clippy::too_many_arguments)]
@@ -133,11 +166,7 @@ impl ScopeRules {
                 return Err(SkipReason::Excluded);
             }
             if let Some(identity) = identity_of(header)
-                && (self.exclude_repos.contains(&identity)
-                    || self
-                        .exclude_owners
-                        .iter()
-                        .any(|prefix| crate::repo::matches_owner(&identity, prefix)))
+                && self.excludes_identity(&identity)
             {
                 return Err(SkipReason::Excluded);
             }
@@ -253,6 +282,55 @@ fn detect(cwd: &str, include: &[PathForms]) -> Option<String> {
     }
 
     crate::repo::detect(&ancestor).identity
+}
+
+/// Maps a candidate path to a repository identity the way `Identities::detect`
+/// maps a cwd: exclusions first, then git's own discovery and today's remote
+/// rule. Caches live for one collection run.
+pub struct RepoFinder {
+    exclude_paths: Vec<PathForms>,
+    toplevels: HashMap<PathBuf, Option<PathBuf>>,
+    identities: HashMap<PathBuf, Option<String>>,
+}
+
+impl RepoFinder {
+    pub fn new(rules: &ScopeRules) -> RepoFinder {
+        RepoFinder {
+            exclude_paths: rules.exclude_paths.clone(),
+            toplevels: HashMap::new(),
+            identities: HashMap::new(),
+        }
+    }
+
+    pub fn identity(&mut self, path: &Path) -> Option<String> {
+        let forms = PathForms::of(path);
+        let lexical_forms = PathForms::of(&super::touched::lexical(path));
+        let excluded = self
+            .exclude_paths
+            .iter()
+            .any(|root| forms_under(&forms, root) || forms_under(&lexical_forms, root));
+        if excluded {
+            return None;
+        }
+
+        let ancestor = nearest_existing_ancestor(path)?;
+        let toplevel = match self.toplevels.get(&ancestor) {
+            Some(cached) => cached.clone(),
+            None => {
+                let toplevel = git_toplevel(&ancestor);
+                self.toplevels.insert(ancestor, toplevel.clone());
+
+                toplevel
+            }
+        }?;
+        if let Some(identity) = self.identities.get(&toplevel) {
+            return identity.clone();
+        }
+        let identity = crate::repo::detect(&toplevel).identity;
+        self.identities.insert(toplevel, identity.clone());
+
+        identity
+    }
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
@@ -1627,5 +1705,147 @@ mod tests {
             git_text(&repo, home, &["rev-parse", "--show-toplevel"]),
             repo.to_str().unwrap()
         );
+    }
+
+    fn keyed(
+        exclude_paths: &[&str],
+        exclude_repos: &[&str],
+        exclude_owners: &[&str],
+        include_owner: Option<&str>,
+    ) -> String {
+        ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: exclude_paths.iter().map(|path| forms(path)).collect(),
+            exclude_repos: exclude_repos.iter().map(|repo| repo.to_string()).collect(),
+            exclude_owners: exclude_owners
+                .iter()
+                .map(|owner| owner.to_string())
+                .collect(),
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: include_owner
+                .map(|owner| vec![owner.to_string()])
+                .unwrap_or_default(),
+        }
+        .exclusion_key()
+    }
+
+    #[test]
+    fn excludes_identity_matches_repos_and_owner_patterns() {
+        let rules = ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: vec!["github.com/acme/secret".to_string()],
+            exclude_owners: vec!["github.com/other".to_string()],
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
+        };
+
+        assert!(rules.excludes_identity("github.com/acme/secret"));
+        assert!(rules.excludes_identity("github.com/other/x"));
+        assert!(!rules.excludes_identity("github.com/acme/a"));
+        assert!(!rules.excludes_identity("github.com/otherx/y"));
+    }
+
+    #[test]
+    fn exclusion_key_changes_with_any_exclusion() {
+        let base = keyed(&["/work/a", "/work/b"], &["github.com/x/y"], &[], None);
+        assert_eq!(
+            base,
+            keyed(&["/work/a", "/work/b"], &["github.com/x/y"], &[], None)
+        );
+        assert_eq!(
+            base,
+            keyed(&["/work/b", "/work/a"], &["github.com/x/y"], &[], None)
+        );
+
+        assert_ne!(
+            base,
+            keyed(
+                &["/work/a", "/work/b", "/work/c"],
+                &["github.com/x/y"],
+                &[],
+                None
+            )
+        );
+        assert_ne!(
+            base,
+            keyed(
+                &["/work/a", "/work/b"],
+                &["github.com/x/y", "github.com/x/z"],
+                &[],
+                None
+            )
+        );
+        assert_ne!(
+            base,
+            keyed(
+                &["/work/a", "/work/b"],
+                &["github.com/x/y"],
+                &["github.com/x"],
+                None
+            )
+        );
+
+        assert_eq!(
+            base,
+            keyed(
+                &["/work/a", "/work/b"],
+                &["github.com/x/y"],
+                &[],
+                Some("github.com/acme")
+            )
+        );
+    }
+
+    #[test]
+    fn repo_finder_maps_paths_to_repo_identities() {
+        if !in_clean_environment("repo_finder_maps_paths_to_repo_identities") {
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let code = home.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        let a = repo(&code, "a", "git@github.com:acme/a.git");
+        let n = code.join("n");
+        std::fs::create_dir_all(&n).unwrap();
+        git(&n, home, &["init", "-q"]);
+        let scratch = home.join("scratch");
+        let s = repo(&scratch, "s", "git@github.com:acme/s.git");
+        let plain = home.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(s.join("nested")).unwrap();
+        std::os::unix::fs::symlink(&s, a.join("link")).unwrap();
+        std::os::unix::fs::symlink(s.join("nested"), a.join("deep")).unwrap();
+
+        let rules = ScopeRules {
+            job_dir: forms("/nonexistent-ck-job-dir"),
+            exclude_paths: vec![PathForms::of(&scratch)],
+            exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
+        };
+        let mut finder = RepoFinder::new(&rules);
+
+        assert_eq!(
+            finder.identity(&a.join("src/missing.rs")).as_deref(),
+            Some("github.com/acme/a")
+        );
+        assert_eq!(
+            finder.identity(&a).as_deref(),
+            Some("github.com/acme/a")
+        );
+        assert_eq!(finder.identity(&n.join("f")), None);
+        assert_eq!(finder.identity(&plain.join("f")), None);
+        assert_eq!(finder.identity(&s.join("f")), None);
+        assert_eq!(finder.identity(&a.join("link/f")), None);
+        assert_eq!(finder.identity(&a.join("deep/../f")), None);
+        assert_eq!(finder.identity(&a.join("../scratch/s/f")), None);
+        assert_eq!(finder.identity(Path::new("/nonexistent-ck/x")), None);
     }
 }
