@@ -16,3 +16,6 @@ Verify: 1 round, Claude Sonnet 5.5 + Codex sol (high, file-list mode; output /ho
 ## Open
 - Minor (owner decision) — the Indonesian HOLD question "di mana tombol rilis disimpan" is loosely worded (see above). If the owner wants it corrected (e.g. "di mana sakelar fitur dikelola"), it is a recorded factual correction with a remeasurement of v2; one more hit moves paraphrased hit@5 from 32/39 (0.82) to 33/39 (0.846), still under the 0.85 gate, so it cannot flip the gate on its own. Two other new questions are loose but match their record: German "überwacher" (non-standard word for the monitoring system, r000000081) and Spanish "se limpian los recursos estáticos" (purge, r000000077).
 - Owner item (AC6, not a defect) — the v2 paraphrased gate missed on the real model (hybrid hit@5 0.82 < 0.85; build-report.md S10), so `ck eval` (v2 default) exits 1 on the real model until search improves; `ck eval --questions v1` still passes. Reported, not tuned.
+
+## Changes after check
+- 4c08fdf — the orchestrator accepted the Codex Major: the Indonesian HOLD question is corrected to `di mana sakelar fitur untuk toko daring dikelola` as a recorded factual correction, remeasured on the real model (build-report.md, "Factual correction and remeasurement"). Paraphrased hit@5 is now 33/39 = 0.846, still under the 0.85 gate; reported to the owner.
