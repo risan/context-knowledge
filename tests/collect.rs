@@ -134,13 +134,7 @@ fn mixed_outcomes(home: &CollectHome, server: &TestServer) {
     let repo = home.repo("widgets", "git@github.com:acme/widgets.git");
     let cwd = repo.to_str().unwrap().to_string();
     let start = ts("2026-12-01T10:00:00Z");
-    claude_session(
-        home.home(),
-        &cwd,
-        "dup",
-        start,
-        &[FixtureTurn::User("dup")],
-    );
+    claude_session(home.home(), &cwd, "dup", start, &[FixtureTurn::User("dup")]);
 
     let output = home.ck(server, &["collect", "--history"], None);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
@@ -1877,10 +1871,7 @@ fn terminal_stderr_shows_progress_and_stdout_is_unchanged() {
     let server = TestServer::start();
     let home = CollectHome::new();
     one_session(&home);
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty(&env, "$CK collect --history >out </dev/null");
 
@@ -1904,10 +1895,7 @@ fn stderr_to_a_file_gets_no_progress() {
     let server = TestServer::start();
     let home = CollectHome::new();
     one_session(&home);
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty(&env, "$CK collect --history 2>err");
 
@@ -1931,10 +1919,7 @@ fn dry_run_shows_scanning_but_no_upload() {
     let server = TestServer::start();
     let home = CollectHome::new();
     one_session(&home);
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty(&env, "$CK collect --history --dry-run");
 
@@ -1975,10 +1960,7 @@ fn failed_upload_clears_the_line_before_the_error() {
 fn zero_candidates_show_no_upload_phase_and_still_report() {
     let server = TestServer::start();
     let home = CollectHome::new();
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty(&env, "$CK collect --history");
 
@@ -2008,10 +1990,7 @@ fn outside_root_worktree_shows_the_repository_walk() {
         None,
         None,
     );
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty(&env, "$CK collect --history");
 
@@ -2045,10 +2024,7 @@ fn owner_only_include_never_shows_the_repository_walk() {
         ts("2026-12-01T10:00:00Z"),
         &[FixtureTurn::User("outside")],
     );
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty(&env, "$CK collect --history");
 
@@ -2071,10 +2047,7 @@ fn upload_counts_cover_cleaned_unchanged_and_refused_sessions() {
     let server = TestServer::start();
     let home = CollectHome::new();
     mixed_outcomes(&home, &server);
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty(&env, "$CK collect --history >out </dev/null");
 
@@ -2117,10 +2090,7 @@ fn narrow_terminal_keeps_one_line() {
         None,
         None,
     );
-    let env = [
-        ("CK_SERVER", server.url()),
-        ("CK_TOKEN", server.token()),
-    ];
+    let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
     let run = home.ck_tty_cols(30, &env, "$CK collect --history >out </dev/null");
 
@@ -2143,8 +2113,7 @@ fn narrow_terminal_keeps_one_line() {
         run.output
     );
     assert!(
-        !run
-            .output
+        !run.output
             .contains("looking for repositories under include roots"),
         "{}",
         run.output

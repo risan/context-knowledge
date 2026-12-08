@@ -72,7 +72,6 @@ pub fn matches_owner(identity: &str, prefix: &str) -> bool {
     identity.starts_with(prefix) && identity.as_bytes().get(prefix.len()) == Some(&b'/')
 }
 
-
 pub fn is_repo_identity(value: &str) -> bool {
     canonical_identity(value).as_deref() == Some(value)
 }
@@ -311,10 +310,7 @@ mod tests {
             "github.com/acme"
         ));
         assert!(!matches_owner("github.com/acme", "github.com/acme"));
-        assert!(!matches_owner(
-            "gitlab.com/acme/widgets",
-            "github.com/acme"
-        ));
+        assert!(!matches_owner("gitlab.com/acme/widgets", "github.com/acme"));
         assert!(matches_owner(
             "git.example.com/Team.git/Repo",
             "git.example.com/Team.git"

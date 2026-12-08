@@ -1097,27 +1097,11 @@ mod tests {
                 .identity(header, &include_rules.include)
         };
         assert_eq!(
-            include_rules.decide(
-                &session,
-                &[],
-                &identity_of,
-                &no_walk(),
-                false,
-                true,
-                None
-            ),
+            include_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
             Ok(())
         );
         assert_eq!(
-            exclude_rules.decide(
-                &session,
-                &[],
-                &identity_of,
-                &no_walk(),
-                false,
-                true,
-                None
-            ),
+            exclude_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
             Err(SkipReason::Excluded)
         );
 
@@ -1132,27 +1116,11 @@ mod tests {
                 .identity(header, &include_rules.include)
         };
         assert_eq!(
-            include_rules.decide(
-                &session,
-                &[],
-                &identity_of,
-                &no_walk(),
-                false,
-                true,
-                None
-            ),
+            include_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
             Err(SkipReason::OutsideInclude)
         );
         assert_eq!(
-            exclude_rules.decide(
-                &session,
-                &[],
-                &identity_of,
-                &no_walk(),
-                false,
-                true,
-                None
-            ),
+            exclude_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
             Ok(())
         );
 
@@ -1215,27 +1183,11 @@ mod tests {
                 .identity(header, &include_rules.include)
         };
         assert_eq!(
-            include_rules.decide(
-                &session,
-                &[],
-                &identity_of,
-                &no_walk(),
-                false,
-                true,
-                None
-            ),
+            include_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
             Ok(())
         );
         assert_eq!(
-            exclude_rules.decide(
-                &session,
-                &[],
-                &identity_of,
-                &no_walk(),
-                false,
-                true,
-                None
-            ),
+            exclude_rules.decide(&session, &[], &identity_of, &no_walk(), false, true, None),
             Err(SkipReason::Excluded)
         );
     }
@@ -1251,14 +1203,8 @@ mod tests {
             (BTreeSet::new(), None)
         };
 
-        assert_eq!(
-            include_walk.repos(&[], &mut walker, &mut refused),
-            None
-        );
-        assert_eq!(
-            include_walk.repos(&[], &mut walker, &mut refused),
-            None
-        );
+        assert_eq!(include_walk.repos(&[], &mut walker, &mut refused), None);
+        assert_eq!(include_walk.repos(&[], &mut walker, &mut refused), None);
         assert_eq!(calls, 0);
         assert!(refused.is_empty());
     }
@@ -1282,7 +1228,9 @@ mod tests {
         };
 
         for _ in 0..3 {
-            let repos = include_walk.repos(&roots, &mut walker, &mut refused).unwrap();
+            let repos = include_walk
+                .repos(&roots, &mut walker, &mut refused)
+                .unwrap();
             assert!(repos.contains("github.com/acme/a"));
         }
 

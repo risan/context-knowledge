@@ -608,25 +608,25 @@ pub fn run(
                 options.history,
                 setup_at,
             );
-            if decision == Err(SkipReason::OutsideInclude) {
-                if let Some(repos) = include_walk.repos(
+            if decision == Err(SkipReason::OutsideInclude)
+                && let Some(repos) = include_walk.repos(
                     &config.include,
                     |roots| {
                         progress.phase(LOOKING_LINE);
                         repos_under(roots, MAX_WALK_DIRS)
                     },
                     &mut refused,
-                ) {
-                    decision = rules.decide(
-                        &found.header,
-                        &chain,
-                        &identity_of,
-                        repos,
-                        tracked,
-                        options.history,
-                        setup_at,
-                    );
-                }
+                )
+            {
+                decision = rules.decide(
+                    &found.header,
+                    &chain,
+                    &identity_of,
+                    repos,
+                    tracked,
+                    options.history,
+                    setup_at,
+                );
             }
             match decision {
                 Ok(()) => {}
