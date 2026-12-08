@@ -236,7 +236,7 @@ fn assert_security_headers(response: &common::web::WebResponse) {
     assert!(!CSP.contains("script-src"));
     assert_eq!(response.header("x-frame-options"), Some("DENY"));
     assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
-    assert_eq!(response.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(response.header("referrer-policy"), Some("same-origin"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
 }
 
