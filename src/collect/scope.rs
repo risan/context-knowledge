@@ -301,17 +301,16 @@ impl RepoFinder {
     }
 
     pub fn identity(&mut self, path: &Path) -> Option<String> {
-        let forms = PathForms::of(path);
-        let lexical_forms = PathForms::of(&super::touched::lexical(path));
-        let excluded = self
-            .exclude_paths
-            .iter()
-            .any(|root| forms_under(&forms, root) || forms_under(&lexical_forms, root));
-        if excluded {
+        if self.excluded(path) {
             return None;
         }
 
         let ancestor = nearest_existing_ancestor(path)?;
+        // The kernel may reach an existing directory the written and lexical
+        // forms hid (a symlink followed by a missing component and `..`).
+        if self.excluded(&ancestor) {
+            return None;
+        }
         let toplevel = match self.toplevels.get(&ancestor) {
             Some(cached) => cached.clone(),
             None => {
@@ -321,6 +320,9 @@ impl RepoFinder {
                 toplevel
             }
         }?;
+        if self.excluded(&toplevel) {
+            return None;
+        }
         if let Some(identity) = self.identities.get(&toplevel) {
             return identity.clone();
         }
@@ -328,6 +330,15 @@ impl RepoFinder {
         self.identities.insert(toplevel, identity.clone());
 
         identity
+    }
+
+    fn excluded(&self, path: &Path) -> bool {
+        let forms = PathForms::of(path);
+        let lexical_forms = PathForms::of(&super::touched::lexical(path));
+
+        self.exclude_paths
+            .iter()
+            .any(|root| forms_under(&forms, root) || forms_under(&lexical_forms, root))
     }
 }
 
@@ -1841,6 +1852,8 @@ mod tests {
         assert_eq!(finder.identity(&a.join("link/f")), None);
         assert_eq!(finder.identity(&a.join("deep/../f")), None);
         assert_eq!(finder.identity(&a.join("../scratch/s/f")), None);
+        assert_eq!(finder.identity(&a.join("link/missing/../f")), None);
+        assert_eq!(finder.identity(&a.join("deep/missing/../../f")), None);
         assert_eq!(finder.identity(Path::new("/nonexistent-ck/x")), None);
     }
 }
