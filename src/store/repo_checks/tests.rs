@@ -343,15 +343,39 @@ fn quote_absent_from_the_evidence_does_not_confirm() {
 }
 
 fn contradicted_case(when: &str) -> (Status, Option<Timestamp>) {
+    contradicted_case_with_window(when, None)
+}
+
+fn contradicted_case_with_window(
+    when: &str,
+    valid_until: Option<Timestamp>,
+) -> (Status, Option<Timestamp>) {
     let mut store = Store::open_in_memory().unwrap();
     let now = at("2026-12-01T00:00:00Z");
-    let record = make_check_record(
+    let mut record = make_check_record(
         &mut store,
         "Port",
         "The API listens on port 8080.",
         REPO,
         vec![session_source("port 8080", when)],
     );
+    if valid_until.is_some() {
+        let mut state = record.state.clone();
+        state.content.valid_until = valid_until;
+        store
+            .write_version(
+                &record.id,
+                record.version,
+                state,
+                &Change {
+                    action: Action::Edit,
+                    device: Some("laptop".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap();
+        record = load_record(&store.conn, &record.id, None).unwrap().unwrap();
+    }
     let run = run_row(&store, now);
     enqueue(&mut store, run, &record, now);
     let step = gather_and_verify(
@@ -381,6 +405,19 @@ fn contradicted_check_outdates_or_conflicts() {
     let (status, until) = contradicted_case("2026-12-09T00:00:00Z");
     assert_eq!(status, Status::Conflict);
     assert_eq!(until, None);
+}
+
+#[test]
+fn contradicted_check_keeps_or_only_cuts_the_window() {
+    let window = Some(at("2027-06-01T00:00:00Z"));
+    let (status, until) = contradicted_case_with_window("2026-12-09T00:00:00Z", window);
+    assert_eq!(status, Status::Conflict);
+    assert_eq!(until, window, "a conflict keeps its validity window");
+
+    let earlier = Some(at("2026-11-15T00:00:00Z"));
+    let (status, until) = contradicted_case_with_window("2026-11-01T00:00:00Z", earlier);
+    assert_eq!(status, Status::Outdated);
+    assert_eq!(until, earlier, "an outdated claim is never extended");
 }
 
 #[test]

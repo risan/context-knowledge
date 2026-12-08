@@ -374,7 +374,15 @@ pub(crate) fn submit_repo_check(
     } else {
         let (status, until) = contradicted_status(&head.state, evidence.committed_at);
         state.status = status;
-        state.content.valid_until = until;
+        // A conflict keeps its window; an outdated claim is cut, never extended.
+        if let Some(until) = until {
+            state.content.valid_until = Some(
+                state
+                    .content
+                    .valid_until
+                    .map_or(until, |existing| existing.min(until)),
+            );
+        }
     }
     let from_fingerprint = state_fingerprint(&head.state);
     let to_fingerprint = state_fingerprint(&state);
