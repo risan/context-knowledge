@@ -131,3 +131,19 @@ additions to `tests/web.rs`.
 Deviations: the S7 uncommitted tree also contains `cargo fmt` reflow and three
 `clippy::useless_format` fixes in the tests added by this build (no existing
 test was changed).
+
+## S8 — Screenshots and browser checklist (orchestrator)
+Snapshot seeded once with the S1 code (`b983d12` after rebase onto `06d2154`), served as two copies: before binary on 7979, branch binary on 7980; headless Chromium (Playwright 1.63) at 1440×900, one browser context per server; port 7878 never used. Every authenticated capture checked for its expected `h1` (no redirect to `/login`).
+
+Check-phase fix found here: in the list and search tables, auto layout gave almost all width to Scope and cut titles to a few letters ("Release ..."), the risk the plan named for D6. `td[title]` now has `width: 40%` next to `max-width: 0`; pinned in `stylesheet_keeps_whitespace_focus_and_narrow_layout`. Recaptured after the fix.
+
+Checklist (after captures):
+- Sticky table header: pass (`th` computed `position: sticky`; scrolled capture shows the header pinned).
+- Row hover: pass (hover capture shows the row tint).
+- Real ellipsis with `title` tooltip: pass (computed `text-overflow: ellipsis`, `scrollWidth > clientWidth` on the first three cut cells; titles readable after the width fix).
+- Tab focus visible: pass (focus capture shows the 2px blue outline on the toolbar controls).
+- Body, conflict and diff whitespace: pass (indented steps, the 4-space line, blank numbered lines 4 and 7, the 400- and 192-character lines wrap fully, no clipping).
+- Record page checkboxes in their own narrow column, body reads as numbered text: pass.
+- 1024×900: the record aside sits below the main column: pass.
+- R1 tolerances (computed): body and `td` 13px; `td` padding 4px 8px; top bar 40px; `main` 1440px (full width); ids and scopes in the monospace stack; badges radius 2px, panels 3px.
+- Console: one `console.error` per server, the error page's own 400 response (same before and after); no `pageerror`.

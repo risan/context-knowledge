@@ -57,7 +57,7 @@ th { position: sticky; top: 0; z-index: 1; background: #f6f7f9; color: #5f6670; 
 tbody tr:hover { background: #f4f6f8; }
 tbody tr:last-child td { border-bottom: 0; }
 table.list td { white-space: nowrap; }
-td[title] { max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+td[title] { max-width: 0; width: 40%; overflow: hidden; text-overflow: ellipsis; }
 td.pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 td.num, td.check { width: 1%; white-space: nowrap; }
 td.check { padding-right: 0; }
@@ -1155,6 +1155,8 @@ mod tests {
             "td.pre { white-space: pre-wrap; overflow-wrap: anywhere; }",
             ":focus-visible { outline: 2px solid #2563eb;",
             "@media (max-width: 1100px) { .detail { grid-template-columns: minmax(0, 1fr); } }",
+            // Without a width share, auto layout starves the cut Title/Snippet cells.
+            "td[title] { max-width: 0; width: 40%;",
         ] {
             assert!(STYLE.contains(needed), "STYLE is missing {needed:?}");
         }
