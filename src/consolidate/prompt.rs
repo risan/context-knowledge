@@ -153,27 +153,11 @@ pub fn pack_review(
     max_input_chars: usize,
 ) -> Option<ReviewPack> {
     let budget = system_budget(max_input_chars, REVIEW_SYSTEM);
-    let mut kept_summaries: Vec<String> = summaries
-        .iter()
-        .take(SUMMARIES_SHOWN)
-        .map(|summary| take_chars(summary, SUMMARY_CUT).0)
-        .collect();
     let mut items: Vec<Value> = Vec::new();
     let mut batches: Vec<BatchItem> = Vec::new();
     let mut handles: BTreeMap<String, Base> = BTreeMap::new();
     let mut next_handle = 1usize;
-
-    loop {
-        let message = json!({
-            "task": "review",
-            "items": items,
-            "summaries": kept_summaries,
-        });
-        if message_fits(&message, budget) || kept_summaries.is_empty() {
-            break;
-        }
-        kept_summaries.pop();
-    }
+    let no_summaries: Vec<String> = Vec::new();
 
     for entry in entries {
         if batches.len() >= MAX_BATCH_ITEMS {
@@ -210,7 +194,7 @@ pub fn pack_review(
             let message = json!({
                 "task": "review",
                 "items": candidate_items,
-                "summaries": kept_summaries,
+                "summaries": no_summaries,
             });
             if message_fits(&message, budget) {
                 items = candidate_items;
@@ -247,6 +231,22 @@ pub fn pack_review(
 
     if batches.is_empty() {
         return None;
+    }
+
+    // Summaries are context only: they take the room the records leave, so a
+    // record that fits alone is never pushed out by them.
+    let mut kept_summaries: Vec<String> = Vec::new();
+    for summary in summaries.iter().take(SUMMARIES_SHOWN) {
+        kept_summaries.push(take_chars(summary, SUMMARY_CUT).0);
+        let message = json!({
+            "task": "review",
+            "items": items,
+            "summaries": kept_summaries,
+        });
+        if !message_fits(&message, budget) {
+            kept_summaries.pop();
+            break;
+        }
     }
 
     let message = json!({
@@ -477,6 +477,23 @@ mod tests {
             "the message plus the system prompt is over budget"
         );
         assert!(!pack.handles.is_empty());
+    }
+
+    #[test]
+    fn summaries_never_push_out_a_record_that_fits_alone() {
+        let cadence = record("aaaaaaaaaa", "Deploy cadence", &"x".repeat(1_500));
+        let entries = vec![ReviewEntry {
+            record: &cadence,
+            candidates: Vec::new(),
+        }];
+        let budget = REVIEW_SYSTEM.chars().count() + 40 + 2_500;
+        let summaries = vec!["s".repeat(SUMMARY_CUT); SUMMARIES_SHOWN];
+
+        let pack = pack_review(&entries, &summaries, budget).expect("the record fits alone");
+
+        let message: Value = serde_json::from_str(&pack.prompt).unwrap();
+        assert_eq!(message["items"].as_array().unwrap().len(), 1);
+        assert!(pack.prompt.chars().count() + REVIEW_SYSTEM.chars().count() + 40 <= budget);
     }
 
     #[test]
