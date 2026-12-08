@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 pub struct ModelFile {
     pub name: &'static str,
     pub url_path: &'static str,
+    pub repo_path: &'static str,
     pub size: u64,
     pub sha256: &'static str,
 }
@@ -13,22 +14,22 @@ pub struct ModelFile {
 pub const HF_BASE: &str = "https://huggingface.co";
 
 #[cfg(test)]
-const REVISION: &str = "b68f4122911bcffcd6e1f695f2d99cd6788972d8";
-#[cfg(test)]
-const DIRECTORY: &str = "/sentence-transformers/static-similarity-mrl-multilingual-v1/resolve/b68f4122911bcffcd6e1f695f2d99cd6788972d8/0_StaticEmbedding";
+const REVISION: &str = "761b726dd34fb83930e26aab4e9ac3899aa1fa78";
 
-pub const STATIC_MULTILINGUAL_FILES: [ModelFile; 2] = [
+pub const E5_SMALL_FILES: [ModelFile; 2] = [
     ModelFile {
         name: "tokenizer.json",
-        url_path: "/sentence-transformers/static-similarity-mrl-multilingual-v1/resolve/b68f4122911bcffcd6e1f695f2d99cd6788972d8/0_StaticEmbedding/tokenizer.json",
-        size: 2_563_370,
-        sha256: "11aaf894a4ccf3d95e8830e27c0f8152791fbbff2b988e29a265580b86edd216",
+        url_path: "/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/tokenizer.json",
+        repo_path: "tokenizer.json",
+        size: 17_082_730,
+        sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
     },
     ModelFile {
-        name: "model.safetensors",
-        url_path: "/sentence-transformers/static-similarity-mrl-multilingual-v1/resolve/b68f4122911bcffcd6e1f695f2d99cd6788972d8/0_StaticEmbedding/model.safetensors",
-        size: 433_680_480,
-        sha256: "8245ab78ee71dded845a82d2270fcb9e785b29dad0e1619f69d5390c47d9ba00",
+        name: "model_quantized.onnx",
+        url_path: "/Xenova/multilingual-e5-small/resolve/761b726dd34fb83930e26aab4e9ac3899aa1fa78/onnx/model_quantized.onnx",
+        repo_path: "onnx/model_quantized.onnx",
+        size: 118_308_185,
+        sha256: "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
     },
 ];
 
@@ -53,7 +54,7 @@ pub fn install_from_dir(
             report(format!("{}: already installed", file.name));
             continue;
         }
-        let source_path = source.join(file.name);
+        let source_path = source.join(file.repo_path);
         let input = std::fs::File::open(&source_path)
             .map_err(|error| format!("cannot read {}: {error}", source_path.display()))?;
         place(input, dir, file, report)?;
@@ -290,6 +291,7 @@ mod tests {
         ModelFile {
             name,
             url_path,
+            repo_path: name,
             size: body.len() as u64,
             sha256: Box::leak(hex(&Sha256::digest(body.as_bytes())).into_boxed_str()),
         }
@@ -334,6 +336,7 @@ mod tests {
         let pinned = ModelFile {
             name: "a.bin",
             url_path: "/a",
+            repo_path: "a.bin",
             size: "other-body".len() as u64,
             sha256: "0000000000000000000000000000000000000000000000000000000000000000",
         };
@@ -417,21 +420,58 @@ mod tests {
 
     #[test]
     fn pinned_manifest_matches_the_scout() {
-        assert_eq!(STATIC_MULTILINGUAL_FILES[0].name, "tokenizer.json");
-        assert_eq!(STATIC_MULTILINGUAL_FILES[0].size, 2_563_370);
+        assert_eq!(E5_SMALL_FILES[0].name, "tokenizer.json");
+        assert_eq!(E5_SMALL_FILES[0].size, 17_082_730);
         assert_eq!(
-            STATIC_MULTILINGUAL_FILES[0].sha256,
-            "11aaf894a4ccf3d95e8830e27c0f8152791fbbff2b988e29a265580b86edd216"
+            E5_SMALL_FILES[0].sha256,
+            "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
         );
-        assert_eq!(STATIC_MULTILINGUAL_FILES[1].name, "model.safetensors");
-        assert_eq!(STATIC_MULTILINGUAL_FILES[1].size, 433_680_480);
+        assert_eq!(E5_SMALL_FILES[1].name, "model_quantized.onnx");
+        assert_eq!(E5_SMALL_FILES[1].size, 118_308_185);
         assert_eq!(
-            STATIC_MULTILINGUAL_FILES[1].sha256,
-            "8245ab78ee71dded845a82d2270fcb9e785b29dad0e1619f69d5390c47d9ba00"
+            E5_SMALL_FILES[1].sha256,
+            "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
         );
-        for file in &STATIC_MULTILINGUAL_FILES {
-            assert!(file.url_path.contains(REVISION), "{}", file.url_path);
-            assert!(file.url_path.starts_with(DIRECTORY), "{}", file.url_path);
+        for file in &E5_SMALL_FILES {
+            assert!(
+                file.url_path.starts_with(&format!(
+                    "/Xenova/multilingual-e5-small/resolve/{REVISION}/"
+                )),
+                "{}",
+                file.url_path
+            );
+            assert!(file.url_path.ends_with(file.repo_path), "{}", file.url_path);
         }
+    }
+
+    #[test]
+    fn install_from_dir_reads_the_repository_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(source.join("onnx")).unwrap();
+        std::fs::write(source.join("tokenizer.json"), "tok").unwrap();
+        std::fs::write(source.join("onnx/model_quantized.onnx"), "weights").unwrap();
+        let files = [
+            manifest("tokenizer.json", "/unused", "tok"),
+            ModelFile {
+                name: "model_quantized.onnx",
+                url_path: "/unused",
+                repo_path: "onnx/model_quantized.onnx",
+                size: "weights".len() as u64,
+                sha256: Box::leak(hex(&Sha256::digest(b"weights")).into_boxed_str()),
+            },
+        ];
+
+        install_from_dir(&source, &target, &files, &mut |_| {}).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("tokenizer.json")).unwrap(),
+            "tok"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("model_quantized.onnx")).unwrap(),
+            "weights"
+        );
     }
 }

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::{EmbeddingConfig, EmbeddingModel};
-use crate::embedding::install::{STATIC_MULTILINGUAL_FILES, installed};
-use crate::embedding::static_model::{STATIC_MULTILINGUAL, StaticModel};
+use crate::embedding::e5::E5_SMALL;
+use crate::embedding::install::{E5_SMALL_FILES, installed};
 use crate::embedding::test_hash::TestHash;
 use crate::embedding::{EngineState, Semantic};
 use crate::store::{Store, StoreError};
@@ -30,11 +30,11 @@ fn run(db: std::path::PathBuf, config: EmbeddingConfig, semantic: &Semantic, sto
             return;
         }
         EmbeddingModel::TestHash { concepts } => Arc::new(TestHash::new(concepts)),
-        EmbeddingModel::StaticMultilingual => {
-            if !installed(&config.dir, &STATIC_MULTILINGUAL_FILES) {
+        EmbeddingModel::E5Small => {
+            if !installed(&config.dir, &E5_SMALL_FILES) {
                 eprintln!(
                     "ck serve: embedding model {} is not installed in {}; run ck model install",
-                    STATIC_MULTILINGUAL.name,
+                    E5_SMALL.name,
                     config.dir.display()
                 );
                 semantic.set_state(EngineState::Missing);
@@ -42,7 +42,7 @@ fn run(db: std::path::PathBuf, config: EmbeddingConfig, semantic: &Semantic, sto
                 return;
             }
             semantic.set_state(EngineState::Loading);
-            match StaticModel::load(&config.dir, &STATIC_MULTILINGUAL) {
+            match crate::embedding::e5::load(&config.dir, &E5_SMALL) {
                 Ok(model) => Arc::new(model),
                 Err(error) => {
                     eprintln!("ck serve: embedding model failed: {error}");
@@ -330,14 +330,11 @@ mod tests {
     fn missing_files_set_missing() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("ck.db");
-        let semantic = Semantic::new(
-            "static-similarity-mrl-multilingual-v1",
-            EngineState::Loading,
-        );
+        let semantic = Semantic::new("multilingual-e5-small", EngineState::Loading);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = start(
             path,
-            embedding_config(EmbeddingModel::StaticMultilingual),
+            embedding_config(EmbeddingModel::E5Small),
             Arc::clone(&semantic),
             stop,
         );
@@ -352,22 +349,19 @@ mod tests {
         let dir = temp.path().join("model");
         std::fs::create_dir_all(&dir).unwrap();
         for (name, size) in [
-            ("tokenizer.json", 2_563_370_u64),
-            ("model.safetensors", 433_680_480_u64),
+            ("tokenizer.json", 17_082_730_u64),
+            ("model_quantized.onnx", 118_308_185_u64),
         ] {
             let file = std::fs::File::create(dir.join(name)).unwrap();
             file.set_len(size).unwrap();
         }
         let path = temp.path().join("ck.db");
-        let semantic = Semantic::new(
-            "static-similarity-mrl-multilingual-v1",
-            EngineState::Loading,
-        );
+        let semantic = Semantic::new("multilingual-e5-small", EngineState::Loading);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = start(
             path,
             EmbeddingConfig {
-                model: EmbeddingModel::StaticMultilingual,
+                model: EmbeddingModel::E5Small,
                 dir,
             },
             Arc::clone(&semantic),

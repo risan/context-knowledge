@@ -52,9 +52,18 @@ fn bench_smoke_run_measures_but_does_not_certify() {
     );
     let searches = ck::eval::questions().unwrap().questions.len().to_string();
     let mut run = ck_command(temp.path());
-    run.args(["bench", "run", "--searches", &searches, "--step-secs", "1"])
-        .env("CK_SERVER", &server.url)
-        .env("CK_TOKEN", &token);
+    run.args([
+        "bench",
+        "run",
+        "--searches",
+        &searches,
+        "--step-secs",
+        "1",
+        "--findings",
+        "2",
+    ])
+    .env("CK_SERVER", &server.url)
+    .env("CK_TOKEN", &token);
     let finished = run_with_timeout(&mut run, 180);
     assert!(!finished.timed_out, "bench run timed out");
     let output = stdout_of(&finished.output);
@@ -68,6 +77,7 @@ fn bench_smoke_run_measures_but_does_not_certify() {
     assert!(output.contains("p95 "), "{output}");
     assert!(output.contains("peak "), "{output}");
     assert!(output.contains("(0 worker errors)"), "{output}");
+    assert!(output.contains("submits with"), "{output}");
     assert!(output.contains("job running at the end: yes"), "{output}");
     assert!(output.contains("failed jobs: 0"), "{output}");
     let last = output.lines().last().unwrap();
@@ -81,6 +91,22 @@ fn bench_smoke_run_measures_but_does_not_certify() {
     assert!(!last.contains("fell back"), "{last}");
     assert!(!last.contains("failed during"), "{last}");
     assert!(!last.contains("pending or running"), "{last}");
+}
+
+#[test]
+fn findings_out_of_range_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut command = ck_command(temp.path());
+    command.args(["bench", "run", "--findings", "51"]);
+    let finished = run_with_timeout(&mut command, 30);
+
+    assert!(!finished.timed_out);
+    assert_eq!(finished.output.status.code(), Some(2));
+    assert!(
+        stderr_of(&finished.output).contains("0 to 50"),
+        "{}",
+        stderr_of(&finished.output)
+    );
 }
 
 #[test]

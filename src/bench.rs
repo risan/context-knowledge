@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::api::{ClaimRequest, ProviderOffer, StepOutcome, StepResult};
 use crate::client::{Client, ClientError};
 use crate::config::{EmbeddingConfig, EmbeddingModel};
-use crate::embedding::static_model::STATIC_MULTILINGUAL;
+use crate::embedding::e5::E5_SMALL;
 use crate::eval;
 use crate::model::{Action, Change, Harness, RecordContent, RecordState, Source, Turn};
 use crate::store::portable::RecordHistory;
@@ -22,6 +22,16 @@ pub const R8_RECORDS: i64 = 50_000;
 pub const R8_SEARCHES: usize = 200;
 const R8_PEAK_BYTES: u64 = 300 * 1024 * 1024;
 const R8_P95_MS: f64 = 100.0;
+pub const READY_WAIT: Duration = Duration::from_secs(3 * 3600);
+
+pub fn waiting_line(embedding: &crate::api::EmbeddingStatus) -> String {
+    format!(
+        "waiting for embeddings: {}; {} indexed, {} pending",
+        embedding.state.as_str(),
+        embedding.indexed,
+        embedding.pending
+    )
+}
 
 #[derive(Debug)]
 pub struct Prepared {
@@ -137,7 +147,7 @@ fn bench_config(db: &Path, listen: &str, embedding: &EmbeddingConfig) -> String 
                 text.push_str(&format!("concepts = [{}]\n", groups.join(", ")));
             }
         }
-        EmbeddingModel::StaticMultilingual => {
+        EmbeddingModel::E5Small => {
             text.push_str(&format!(
                 "dir = {:?}\n",
                 embedding.dir.display().to_string()
@@ -156,10 +166,10 @@ fn bench_turns(started_at: Timestamp, questions: &eval::QuestionSet) -> Vec<Turn
         .collect();
     let mut turns = Vec::with_capacity(400);
     for index in 0..400 {
-        let mut text = String::new();
-        while text.len() < 1_200 {
+        let mut text = "ck bench filler. ".to_string();
+        while text.len() < 1_200 + "ck bench filler. ".len() {
             for word in words.iter().cycle().skip(index * 7) {
-                if text.len() >= 1_200 + (index % 600) {
+                if text.len() >= 1_200 + (index % 600) + "ck bench filler. ".len() {
                     break;
                 }
                 text.push_str(word);
@@ -555,6 +565,9 @@ pub struct BenchReport {
     pub first_worker_error: Option<String>,
     pub job_active: bool,
     pub jobs_failed: i64,
+    pub findings: usize,
+    pub overlapping_submits: usize,
+    pub overlapping_findings: usize,
 }
 
 pub fn percentiles(mut values: Vec<f64>) -> (f64, f64, f64) {
@@ -579,9 +592,11 @@ pub fn run(
     client: &Client,
     searches: usize,
     step: Duration,
+    findings: usize,
     report: &mut dyn FnMut(String),
 ) -> Result<BenchReport, String> {
-    let deadline = Instant::now() + Duration::from_secs(600);
+    let deadline = Instant::now() + READY_WAIT;
+    let mut last_wait_report = Instant::now();
     let status = loop {
         let status = client.status().map_err(|error| format!("{error:?}"))?;
         let Some(embedding) = &status.embedding else {
@@ -601,7 +616,14 @@ pub fn run(
             _ => {}
         }
         if Instant::now() >= deadline {
-            return Err("embedding did not become ready within 600 s".to_string());
+            return Err(format!(
+                "embedding did not become ready within 3 h ({} indexed, {} pending); the server keeps indexing, so run ck bench run again",
+                embedding.indexed, embedding.pending
+            ));
+        }
+        if last_wait_report.elapsed() >= Duration::from_secs(60) {
+            report(waiting_line(embedding));
+            last_wait_report = Instant::now();
         }
         std::thread::sleep(Duration::from_secs(1));
     };
@@ -638,6 +660,13 @@ pub fn run(
     let worker_steps = Arc::new(AtomicUsize::new(0));
     let worker_errors = Arc::new(AtomicUsize::new(0));
     let first_worker_error = Arc::new(std::sync::Mutex::new(None));
+    let overlapping_submits = Arc::new(AtomicUsize::new(0));
+    let overlapping_findings = Arc::new(AtomicUsize::new(0));
+    let words: Vec<String> = questions
+        .questions
+        .iter()
+        .flat_map(|question| question.text.split_whitespace().map(str::to_string))
+        .collect();
     let worker = {
         let client = client.duplicate();
         let stop = Arc::clone(&stop);
@@ -646,8 +675,11 @@ pub fn run(
         let steps = Arc::clone(&worker_steps);
         let errors = Arc::clone(&worker_errors);
         let first_error = Arc::clone(&first_worker_error);
+        let overlapping_submits = Arc::clone(&overlapping_submits);
+        let overlapping_findings = Arc::clone(&overlapping_findings);
         std::thread::spawn(move || {
             let mut worker_tally = WorkerTally::default();
+            let mut claims = 0_usize;
             while !stop.load(Ordering::SeqCst) {
                 let request = ClaimRequest {
                     providers: vec![ProviderOffer {
@@ -667,18 +699,48 @@ pub fn run(
                             std::thread::sleep(Duration::from_millis(100));
                             slices -= 1;
                         }
-                        let output = if claimed_step.step == "extract" {
-                            "{\"summary\":\"ck bench extraction step\",\"findings\":[]}"
+                        claims += 1;
+                        let step_findings = if claimed_step.step == "extract" {
+                            findings
                         } else {
-                            "{\"decisions\":[]}"
+                            0
                         };
+                        let output = if claimed_step.step == "extract" {
+                            bench_extract_output(findings, claimed_step.job, claims, &words)
+                        } else {
+                            match bench_judge_output(&claimed_step.prompt) {
+                                Ok(output) => output,
+                                Err(error) => {
+                                    worker_tally.errors += 1;
+                                    worker_tally
+                                        .first_error
+                                        .get_or_insert_with(|| error.clone());
+                                    errors.store(worker_tally.errors, Ordering::SeqCst);
+                                    let mut slot = first_error
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    slot.get_or_insert_with(|| error);
+                                    sleep_slices(&stop, 200);
+                                    continue;
+                                }
+                            }
+                        };
+                        let was_measuring = measuring.load(Ordering::SeqCst);
                         let result = client.submit_step(
                             claimed_step.job,
                             &StepResult {
                                 lease: claimed_step.lease,
-                                output: output.to_string(),
+                                output,
                             },
                         );
+                        if was_measuring
+                            && measuring.load(Ordering::SeqCst)
+                            && step_findings > 0
+                            && result.is_ok()
+                        {
+                            overlapping_submits.fetch_add(1, Ordering::SeqCst);
+                            overlapping_findings.fetch_add(step_findings, Ordering::SeqCst);
+                        }
                         tally(&mut worker_tally, result, measuring.load(Ordering::SeqCst));
                         steps.store(worker_tally.steps, Ordering::SeqCst);
                         errors.store(worker_tally.errors, Ordering::SeqCst);
@@ -827,7 +889,61 @@ pub fn run(
         first_worker_error,
         job_active,
         jobs_failed,
+        findings,
+        overlapping_submits: overlapping_submits.load(Ordering::SeqCst),
+        overlapping_findings: overlapping_findings.load(Ordering::SeqCst),
     })
+}
+
+/// One extract answer with `findings` new findings of about 1 000 chars each.
+pub fn bench_extract_output(findings: usize, job: i64, claim: usize, words: &[String]) -> String {
+    let mut items = Vec::with_capacity(findings);
+    for index in 0..findings {
+        let mut body = String::new();
+        let offset = (claim * 37 + index * 53) % words.len().max(1);
+        while body.len() < 1_000 {
+            for word in words.iter().cycle().skip(offset) {
+                if body.len() >= 1_000 {
+                    break;
+                }
+                body.push_str(word);
+                body.push(' ');
+            }
+        }
+        items.push(serde_json::json!({
+            "kind": "fact",
+            "title": format!("ck bench finding {job}-{claim}-{index}"),
+            "body": body.trim_end(),
+            "aliases": [],
+            "valid_from": null,
+            "valid_until": null,
+            "links": [],
+            "quotes": [{"turn": 0, "text": "ck bench filler", "states_fact": true}],
+        }));
+    }
+
+    serde_json::json!({"summary": "ck bench extraction step", "findings": items}).to_string()
+}
+
+/// A judge answer naming every listed finding `new`.
+pub fn bench_judge_output(prompt: &str) -> Result<String, String> {
+    let prompt: serde_json::Value = serde_json::from_str(prompt)
+        .map_err(|error| format!("the judge prompt is not JSON: {error}"))?;
+    let findings = prompt["findings"]
+        .as_array()
+        .ok_or_else(|| "the judge prompt has no findings".to_string())?;
+    let decisions: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "finding": item["finding"],
+                "relation": "new",
+                "record": null,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({"decisions": decisions}).to_string())
 }
 
 fn sleep_slices(stop: &AtomicBool, millis: u64) {
@@ -856,9 +972,9 @@ pub fn r8_shortfalls(report: &BenchReport) -> Vec<String> {
     }
     let pinned = format!(
         "{}@{}/{}",
-        STATIC_MULTILINGUAL.name,
-        &STATIC_MULTILINGUAL.revision[..7],
-        STATIC_MULTILINGUAL.dims
+        E5_SMALL.name,
+        &E5_SMALL.revision[..7],
+        E5_SMALL.dims
     );
     if report.model != pinned {
         shortfalls.push(format!("model {} is not the pinned {pinned}", report.model));
@@ -896,6 +1012,14 @@ pub fn r8_shortfalls(report: &BenchReport) -> Vec<String> {
         shortfalls
             .push("no extraction job was pending or running when the searches ended".to_string());
     }
+    if report.findings == 0 {
+        shortfalls.push(
+            "the extraction worker submitted no findings (--findings 0 is a baseline)".to_string(),
+        );
+    }
+    if report.findings > 0 && report.overlapping_submits == 0 {
+        shortfalls.push("no findings were embedded during the searches".to_string());
+    }
 
     shortfalls
 }
@@ -924,8 +1048,16 @@ pub fn render(report: &BenchReport) -> String {
         "store: {} records; embedding {} ready\n",
         report.records, report.model
     ));
+    let overlap = if report.overlapping_submits > 0 {
+        format!(
+            ", {} submits with {} findings overlapping",
+            report.overlapping_submits, report.overlapping_findings
+        )
+    } else {
+        String::new()
+    };
     text.push_str(&format!(
-        "extraction: {} steps during the searches ({} worker errors); job running at the end: {}; failed jobs: {}\n",
+        "extraction: {} steps during the searches ({} worker errors){overlap}; job running at the end: {}; failed jobs: {}\n",
         report.steps,
         report.worker_errors,
         if report.job_active { "yes" } else { "no" },
@@ -1052,15 +1184,18 @@ mod tests {
             records: 50_000,
             model: format!(
                 "{}@{}/{}",
-                STATIC_MULTILINGUAL.name,
-                &STATIC_MULTILINGUAL.revision[..7],
-                STATIC_MULTILINGUAL.dims
+                E5_SMALL.name,
+                &E5_SMALL.revision[..7],
+                E5_SMALL.dims
             ),
             steps: 5,
             worker_errors: 0,
             first_worker_error: None,
             job_active: true,
             jobs_failed: 0,
+            findings: 10,
+            overlapping_submits: 1,
+            overlapping_findings: 10,
         }
     }
 
@@ -1105,6 +1240,123 @@ mod tests {
         let mut report = sample_report();
         report.job_active = false;
         assert_eq!(r8_shortfalls(&report).len(), 1);
+
+        let mut report = sample_report();
+        report.findings = 0;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+        assert!(r8_shortfalls(&report)[0].contains("--findings 0"));
+
+        let mut report = sample_report();
+        report.overlapping_submits = 0;
+        report.overlapping_findings = 0;
+        assert_eq!(r8_shortfalls(&report).len(), 1);
+        assert!(r8_shortfalls(&report)[0].contains("no findings were embedded"));
+
+        let mut report = sample_report();
+        report.findings = 10;
+        report.overlapping_submits = 1;
+        report.overlapping_findings = 10;
+        assert!(r8_shortfalls(&report).is_empty());
+    }
+
+    #[test]
+    fn waiting_line_shows_state_and_counts() {
+        let embedding = crate::api::EmbeddingStatus {
+            model: "multilingual-e5-small@761b726/384".to_string(),
+            state: crate::api::EmbeddingState::Indexing,
+            error: None,
+            dims: Some(384),
+            indexed: 1_200,
+            pending: 300,
+        };
+
+        assert_eq!(
+            waiting_line(&embedding),
+            "waiting for embeddings: indexing; 1200 indexed, 300 pending"
+        );
+    }
+
+    #[test]
+    fn bench_findings_survive_parsing() {
+        let questions = eval::questions().unwrap();
+        let turns = bench_turns(Timestamp::now(), &questions);
+        let part: Vec<crate::extract::PartTurn> = turns
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(index, turn)| crate::extract::PartTurn {
+                turn: index as i64,
+                author: turn.author,
+                at: turn.at,
+                text: turn.text.clone(),
+            })
+            .collect();
+        let words: Vec<String> = questions
+            .questions
+            .iter()
+            .flat_map(|question| question.text.split_whitespace().map(str::to_string))
+            .collect();
+        let first = super::bench_extract_output(10, 1, 1, &words);
+        let second = super::bench_extract_output(10, 1, 2, &words);
+
+        let parsed = crate::extract::output::parse_extract(&first, &part, "global").unwrap();
+        assert_eq!(parsed.findings.len(), 10);
+        assert_eq!(parsed.rejected, 0);
+        assert_eq!(parsed.invalid, 0);
+        assert_ne!(parsed.findings[0].content.body, {
+            let other = crate::extract::output::parse_extract(&second, &part, "global").unwrap();
+            other.findings[0].content.body.clone()
+        });
+    }
+
+    #[test]
+    fn bench_judge_output_answers_every_listed_finding() {
+        let items = crate::extract::prompt::judge_prompt(&[
+            crate::extract::prompt::JudgeItem {
+                finding: 0,
+                content: &content_for("one"),
+                candidates: Vec::new(),
+            },
+            crate::extract::prompt::JudgeItem {
+                finding: 1,
+                content: &content_for("two"),
+                candidates: Vec::new(),
+            },
+            crate::extract::prompt::JudgeItem {
+                finding: 2,
+                content: &content_for("three"),
+                candidates: Vec::new(),
+            },
+        ]);
+        let batch: Vec<crate::extract::Listed> = (0..3)
+            .map(|index| crate::extract::Listed {
+                finding: index,
+                set: Vec::new(),
+                earlier: Vec::new(),
+                handles: Vec::new(),
+            })
+            .collect();
+
+        let output = super::bench_judge_output(&items).unwrap();
+        let decisions = crate::extract::output::parse_judge(&output, &batch).unwrap();
+
+        assert_eq!(decisions.len(), 3);
+        for (index, decision) in decisions {
+            assert_eq!(decision, crate::extract::Decision::New);
+            assert!(index < 3);
+        }
+    }
+
+    fn content_for(title: &str) -> crate::model::RecordContent {
+        crate::model::RecordContent {
+            kind: "fact".to_string(),
+            title: title.to_string(),
+            body: "body".to_string(),
+            aliases: Vec::new(),
+            scope: "global".to_string(),
+            valid_from: None,
+            valid_until: None,
+        }
     }
 
     #[test]

@@ -17,9 +17,10 @@ fn model_install_from_a_wrong_dir_exits_2() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(source.join("onnx")).unwrap();
     for (name, size) in [
-        ("tokenizer.json", 2_563_370_u64),
-        ("model.safetensors", 433_680_480_u64),
+        ("tokenizer.json", 17_082_730_u64),
+        ("onnx/model_quantized.onnx", 118_308_185_u64),
     ] {
         let file = std::fs::File::create(source.join(name)).unwrap();
         file.set_len(size).unwrap();
@@ -39,12 +40,12 @@ fn model_install_from_a_wrong_dir_exits_2() {
         .join("data")
         .join("ck")
         .join("models")
-        .join("static-similarity-mrl-multilingual-v1");
+        .join("multilingual-e5-small");
     if model_dir.exists() {
         for entry in std::fs::read_dir(&model_dir).unwrap() {
             let name = entry.unwrap().file_name();
             assert!(
-                name == "tokenizer.json" || name == "model.safetensors",
+                name == "tokenizer.json" || name == "model_quantized.onnx",
                 "unexpected file {name:?}"
             );
             assert!(

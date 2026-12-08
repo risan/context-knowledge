@@ -1,11 +1,9 @@
 pub mod e5;
 pub mod index;
 pub mod install;
-pub mod static_model;
 pub mod sync;
 pub mod test_hash;
 pub mod unigram;
-pub mod wordpiece;
 
 pub use index::VectorIndex;
 
@@ -303,7 +301,7 @@ mod tests {
 
     #[test]
     fn query_reasons_per_state() {
-        let model = "static-similarity-mrl-multilingual-v1";
+        let model = "multilingual-e5-small";
         let cases = [
             (
                 EngineState::Disabled,

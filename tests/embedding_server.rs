@@ -91,8 +91,8 @@ fn corrupt_model_reports_failed_with_error() {
     let dir = temp.path().join("model");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, size) in [
-        ("tokenizer.json", 2_563_370_u64),
-        ("model.safetensors", 433_680_480_u64),
+        ("tokenizer.json", 17_082_730_u64),
+        ("model_quantized.onnx", 118_308_185_u64),
     ] {
         let file = std::fs::File::create(dir.join(name)).unwrap();
         file.set_len(size).unwrap();
@@ -110,7 +110,7 @@ fn corrupt_model_reports_failed_with_error() {
     let output = server.ck(server.root(), &["status"]);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains(" failed;"), "{text}");
-    assert!(text.contains("tokenizer.json is not JSON"), "{text}");
+    assert!(text.contains("Protobuf parsing failed"), "{text}");
 }
 
 #[test]

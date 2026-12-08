@@ -939,7 +939,7 @@ mod client_tests {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EmbeddingModel {
     None,
-    StaticMultilingual,
+    E5Small,
     TestHash { concepts: Vec<Vec<String>> },
 }
 
@@ -947,9 +947,7 @@ impl EmbeddingModel {
     pub fn name(&self) -> &'static str {
         match self {
             EmbeddingModel::None => "none",
-            EmbeddingModel::StaticMultilingual => {
-                crate::embedding::static_model::STATIC_MULTILINGUAL.name
-            }
+            EmbeddingModel::E5Small => crate::embedding::e5::E5_SMALL.name,
             EmbeddingModel::TestHash { .. } => "test-hash",
         }
     }
@@ -969,7 +967,7 @@ struct RawEmbedding {
     concepts: Option<Vec<Vec<String>>>,
 }
 
-const DEFAULT_EMBEDDING_MODEL: &str = "static-similarity-mrl-multilingual-v1";
+const DEFAULT_EMBEDDING_MODEL: &str = "multilingual-e5-small";
 
 pub fn default_model_dir(
     name: &str,
@@ -1010,7 +1008,7 @@ fn parse_embedding(
         "test-hash" => EmbeddingModel::TestHash {
             concepts: raw.concepts.clone().unwrap_or_default(),
         },
-        DEFAULT_EMBEDDING_MODEL => EmbeddingModel::StaticMultilingual,
+        DEFAULT_EMBEDDING_MODEL => EmbeddingModel::E5Small,
         other => {
             return Err(format!(
                 "invalid [embedding] in {}: unknown model {other:?}; use {DEFAULT_EMBEDDING_MODEL}, none or test-hash",
@@ -1814,20 +1812,17 @@ mod embedding_tests {
     }
 
     #[test]
-    fn embedding_defaults_to_the_static_model_in_the_data_dir() {
+    fn embedding_defaults_to_e5_in_the_data_dir() {
         let config = parse(None).unwrap();
 
-        assert_eq!(config.model, EmbeddingModel::StaticMultilingual);
+        assert_eq!(config.model, EmbeddingModel::E5Small);
         assert_eq!(
             config.dir,
-            PathBuf::from("/data/ck/models/static-similarity-mrl-multilingual-v1")
+            PathBuf::from("/data/ck/models/multilingual-e5-small")
         );
 
-        let config = parse(Some(
-            "[embedding]\nmodel = \"static-similarity-mrl-multilingual-v1\"\n",
-        ))
-        .unwrap();
-        assert_eq!(config.model, EmbeddingModel::StaticMultilingual);
+        let config = parse(Some("[embedding]\nmodel = \"multilingual-e5-small\"\n")).unwrap();
+        assert_eq!(config.model, EmbeddingModel::E5Small);
     }
 
     #[test]
@@ -1855,6 +1850,17 @@ mod embedding_tests {
     fn embedding_rejects_unknown_model_key_and_relative_dir() {
         let error = parse(Some("[embedding]\nmodel = \"mini\"\n")).unwrap_err();
         assert!(error.contains("unknown model \"mini\""), "{error}");
+
+        let error = parse(Some(
+            "[embedding]\nmodel = \"static-similarity-mrl-multilingual-v1\"\n",
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains(
+                "unknown model \"static-similarity-mrl-multilingual-v1\"; use multilingual-e5-small, none or test-hash"
+            ),
+            "{error}"
+        );
         assert!(error.contains("server.toml"), "{error}");
 
         let error = parse(Some("[embedding]\nmodel = \"none\"\ndir = \"relative\"\n")).unwrap_err();
@@ -1915,7 +1921,7 @@ mod embedding_tests {
             Some(temp.path().join("data").to_str().unwrap()),
         )
         .unwrap();
-        assert_eq!(default.model, EmbeddingModel::StaticMultilingual);
+        assert_eq!(default.model, EmbeddingModel::E5Small);
 
         let path = write_config(
             temp.path(),

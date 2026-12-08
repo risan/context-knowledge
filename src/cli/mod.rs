@@ -171,6 +171,8 @@ pub enum BenchCommand {
         searches: usize,
         #[arg(long, default_value_t = 2)]
         step_secs: u64,
+        #[arg(long, default_value_t = 10)]
+        findings: usize,
     },
 }
 
@@ -395,7 +397,8 @@ pub fn run() -> ExitCode {
             BenchCommand::Run {
                 searches,
                 step_secs,
-            } => eval_commands::bench_run(searches, step_secs),
+                findings,
+            } => eval_commands::bench_run(searches, step_secs, findings),
         },
     };
 
