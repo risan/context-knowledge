@@ -27,7 +27,8 @@ pub async fn runs(
         StatusCode::OK,
         view::layout(
             "Consolidation",
-            Some(&session),
+            &session,
+            view::Section::Consolidation,
             None,
             view::consolidation_list(&schedules, &runs),
         ),
@@ -69,7 +70,8 @@ pub async fn run(
         StatusCode::OK,
         view::layout(
             "Consolidation run",
-            Some(&session),
+            &session,
+            view::Section::Consolidation,
             query.notice.as_deref().and_then(Notice::parse),
             view::consolidation_report(&report, &blocked, &session.csrf),
         ),

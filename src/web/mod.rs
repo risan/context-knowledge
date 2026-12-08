@@ -138,7 +138,7 @@ impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         html_response(
             self.status,
-            view::layout("Error", None, None, view::error_body(&self.message)),
+            view::plain_layout("Error", view::error_body(&self.message)),
         )
     }
 }

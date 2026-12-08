@@ -121,7 +121,8 @@ pub async fn list(
             StatusCode::OK,
             view::layout(
                 "Records",
-                Some(&session),
+                &session,
+                view::Section::Records,
                 None,
                 view::list_page(&session, &list),
             ),
@@ -180,7 +181,8 @@ pub async fn list(
         StatusCode::OK,
         view::layout(
             "Records",
-            Some(&session),
+            &session,
+            view::Section::Records,
             None,
             view::list_page(&session, &list),
         ),
@@ -269,7 +271,8 @@ pub async fn record(
         StatusCode::OK,
         view::layout(
             &data.view.title,
-            Some(&session),
+            &session,
+            view::Section::Records,
             notice,
             view::record_body(&session, &page),
         ),
@@ -315,7 +318,8 @@ pub async fn diff(
         StatusCode::OK,
         view::layout(
             "Difference",
-            Some(&session),
+            &session,
+            view::Section::Records,
             None,
             view::diff_body(&id, &old, &new),
         ),
@@ -349,7 +353,8 @@ pub async fn edit_form(
         StatusCode::OK,
         view::layout(
             &title,
-            Some(&session),
+            &session,
+            view::Section::Records,
             None,
             view::edit_body(&session, &id, &values, head.version, &fingerprint, None),
         ),

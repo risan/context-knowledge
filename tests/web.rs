@@ -562,6 +562,148 @@ fn every_page_is_self_contained() {
 }
 
 #[test]
+fn content_pages_mark_their_section_in_the_top_bar() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+
+    let mut invalid = edit_pairs(&edit_page, Some("body"));
+    for (name, value) in &mut invalid {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+    let invalid_page = post_pairs(&web, &format!("/records/{id}/edit"), &invalid);
+    assert_eq!(invalid_page.status, 400);
+
+    let stale = edit_pairs(&edit_page, Some("stale body"));
+    edit_body(&server, &id, "changed", None);
+    let stale_page = post_pairs(&web, &format!("/records/{id}/edit"), &stale);
+    assert_eq!(stale_page.status, 409);
+
+    let records_nav = r#"<nav><a href="/records" aria-current="page">Records</a><a href="/consolidation">Consolidation</a></nav>"#;
+    for page in [
+        web.get("/records"),
+        web.get("/records?q=Title&all_repos=true"),
+        web.get(&format!("/records/{id}")),
+        web.get(&format!("/records/{id}?version=1")),
+        web.get(&format!("/records/{id}/diff?from=1&to=2")),
+        edit_page,
+        invalid_page,
+        stale_page,
+    ] {
+        assert!(page.body.contains(records_nav), "{}", page.body);
+        assert_eq!(page.body.matches("aria-current=").count(), 1, "{}", page.body);
+        assert!(page.body.contains(r#"action="/logout""#), "{}", page.body);
+    }
+
+    let consolidation_nav = r#"<nav><a href="/records">Records</a><a href="/consolidation" aria-current="page">Consolidation</a></nav>"#;
+    for page in [
+        web.get("/consolidation"),
+        web.get(&format!("/consolidation/{run}")),
+    ] {
+        assert!(page.body.contains(consolidation_nav), "{}", page.body);
+        assert_eq!(page.body.matches("aria-current=").count(), 1, "{}", page.body);
+        assert!(page.body.contains(r#"action="/logout""#), "{}", page.body);
+    }
+}
+
+#[test]
+fn detail_pages_link_back_to_their_list() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+
+    let mut invalid = edit_pairs(&edit_page, Some("body"));
+    for (name, value) in &mut invalid {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+    let invalid_page = post_pairs(&web, &format!("/records/{id}/edit"), &invalid);
+    assert_eq!(invalid_page.status, 400);
+    let stale = edit_pairs(&edit_page, Some("stale body"));
+    edit_body(&server, &id, "changed", None);
+    let stale_page = post_pairs(&web, &format!("/records/{id}/edit"), &stale);
+    assert_eq!(stale_page.status, 409);
+
+    let records_crumb = r#"<nav class="crumbs" aria-label="Breadcrumb"><a href="/records">Records</a> / "#;
+    let crumb_link = format!("/records/{id}");
+    assert!(
+        edit_page.body.contains(&format!(
+            "<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/records\">Records</a> / <a href=\"{crumb_link}\"><code>{id}</code></a> / edit</nav>"
+        )),
+        "{}",
+        edit_page.body
+    );
+    for page in [
+        web.get(&format!("/records/{id}")),
+        web.get(&format!("/records/{id}?version=1")),
+        web.get(&format!("/records/{id}/diff?from=1&to=2")),
+        edit_page,
+        invalid_page,
+        stale_page,
+    ] {
+        assert!(page.body.contains(records_crumb), "{}", page.body);
+    }
+    let diff = web.get(&format!("/records/{id}/diff?from=1&to=2"));
+    assert!(
+        diff.body.contains(&format!(
+            "<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/records\">Records</a> / <a href=\"{crumb_link}\"><code>{id}</code></a> / diff</nav>"
+        )),
+        "{}",
+        diff.body
+    );
+
+    let run_page = web.get(&format!("/consolidation/{run}"));
+    assert!(
+        run_page.body.contains(&format!(
+            "<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/consolidation\">Consolidation</a> / run {run}</nav>"
+        )),
+        "{}",
+        run_page.body
+    );
+
+    for page in [
+        web.get("/records"),
+        web.get("/records?q=Title&all_repos=true"),
+        web.get("/consolidation"),
+    ] {
+        assert!(!page.body.contains("class=\"crumbs\""), "{}", page.body);
+    }
+}
+
+#[test]
+fn login_and_error_pages_have_no_top_bar() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+
+    let login = web.get("/login");
+    assert_eq!(login.status, 200);
+    let failed = Web::new(server.url()).post("/login", &[("password", "wrong password")]);
+    assert_eq!(failed.status, 403);
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let error = web.get("/records?status=bogus");
+    assert_eq!(error.status, 400);
+
+    for page in [login, failed, error] {
+        assert!(!page.body.contains("<header"), "{}", page.body);
+        assert!(!page.body.contains("aria-current="), "{}", page.body);
+        assert!(!page.body.contains(r#"action="/logout""#), "{}", page.body);
+    }
+}
+
+#[test]
 fn pages_never_contain_secrets_or_scripts() {
     let server = TestServer::start();
     let mut web = Web::new(server.url());

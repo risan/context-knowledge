@@ -40,3 +40,24 @@ Files:
 `STYLE.len()`: **5,810 bytes**.
 
 Deviations: none.
+
+## S3 — Top bar, sections and breadcrumbs [AC3, R2]
+
+Files:
+- `src/web/view.rs`: `Section` enum, `top_bar`, `crumbs`, `document`,
+  `layout(title, session, section, notice, body)`, `plain_layout`; crumbs added
+  to `record_body`, `diff_body`, `edit_body`, `consolidation_report`; the two
+  "Back to the record" paragraphs removed.
+- Callers updated to the new layout: `src/web/records.rs`, `src/web/actions.rs`,
+  `src/web/consolidation.rs`, `src/web/auth.rs`, `src/web/mod.rs`.
+- `tests/web.rs`: `content_pages_mark_their_section_in_the_top_bar`,
+  `detail_pages_link_back_to_their_list`,
+  `login_and_error_pages_have_no_top_bar` (new).
+
+Deviations:
+- `login_and_error_pages_have_no_top_bar` checks `aria-current=` (the markup
+  attribute) rather than the bare text `aria-current`: the mandated stylesheet
+  contains the selector `[aria-current]` inline on every page, so the literal
+  string appears even on login/error. The intent — no marked section — is kept.
+- The diff/edit crumb assertion checks the full breadcrumb (Records / link to
+  the record / diff or edit) that the markup contract specifies.

@@ -104,9 +104,45 @@ fn status_span(status: Status) -> Markup {
     }
 }
 
-pub fn layout(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Records,
+    Consolidation,
+}
+
+fn top_bar(session: &WebSession, section: Section) -> Markup {
+    html! {
+        header class="top" {
+            span class="brand" { "Context Knowledge" }
+            nav {
+                a href="/records" aria-current=[(section == Section::Records).then_some("page")] { "Records" }
+                a href="/consolidation" aria-current=[(section == Section::Consolidation).then_some("page")] { "Consolidation" }
+            }
+            form method="post" action="/logout" {
+                input type="hidden" name="csrf" value=(session.csrf);
+                button type="submit" { "Log out" }
+            }
+        }
+    }
+}
+
+fn crumbs(section: Section, rest: Markup) -> Markup {
+    let (href, label) = match section {
+        Section::Records => ("/records", "Records"),
+        Section::Consolidation => ("/consolidation", "Consolidation"),
+    };
+
+    html! {
+        nav class="crumbs" aria-label="Breadcrumb" {
+            a href=(href) { (label) }
+            " / " (rest)
+        }
+    }
+}
+
+fn document(
     title: &str,
-    session: Option<&WebSession>,
+    header: Option<Markup>,
     notice: Option<Notice>,
     body: Markup,
 ) -> Markup {
@@ -120,17 +156,8 @@ pub fn layout(
                 style { (PreEscaped(STYLE)) }
             }
             body {
-                @if let Some(session) = session {
-                    header {
-                        nav {
-                            a href="/records" { "Records" }
-                            a href="/consolidation" { "Consolidation" }
-                            form method="post" action="/logout" {
-                                input type="hidden" name="csrf" value=(session.csrf);
-                                button type="submit" { "Log out" }
-                            }
-                        }
-                    }
+                @if let Some(header) = header {
+                    (header)
                 }
                 main {
                     @if let Some(notice) = notice {
@@ -141,6 +168,20 @@ pub fn layout(
             }
         }
     }
+}
+
+pub fn layout(
+    title: &str,
+    session: &WebSession,
+    section: Section,
+    notice: Option<Notice>,
+    body: Markup,
+) -> Markup {
+    document(title, Some(top_bar(session, section)), notice, body)
+}
+
+pub fn plain_layout(title: &str, body: Markup) -> Markup {
+    document(title, None, None, body)
 }
 
 pub fn login_form(message: Option<&str>) -> Markup {
@@ -533,6 +574,7 @@ pub fn record_body(session: &WebSession, page: &RecordPage<'_>) -> Markup {
     };
 
     html! {
+        (crumbs(Section::Records, html! { code { (id) } }))
         h1 { (view.title) }
         p {
             "ID " code { (id) } " — showing v" (view.version) " of v" (view.current_version)
@@ -738,7 +780,13 @@ pub fn diff_body(id: &str, old: &StoredRecord, new: &StoredRecord) -> Markup {
     let links = list_changes(&old.state.links, &new.state.links);
 
     html! {
-        p { a href=(format!("/records/{id}")) { "Back to the record" } }
+        (crumbs(
+            Section::Records,
+            html! {
+                a href=(format!("/records/{id}")) { code { (id) } }
+                " / diff"
+            },
+        ))
         h1 { "Difference v" (old.version) " → v" (new.version) }
         h2 { "Fields" }
         @if fields.is_empty() {
@@ -807,7 +855,13 @@ pub fn edit_body(
     message: Option<&str>,
 ) -> Markup {
     html! {
-        p { a href=(format!("/records/{id}")) { "Back to the record" } }
+        (crumbs(
+            Section::Records,
+            html! {
+                a href=(format!("/records/{id}")) { code { (id) } }
+                " / edit"
+            },
+        ))
         h1 { "Edit " (values.title) }
         @if let Some(message) = message {
             p class="error" { (message) }
@@ -876,6 +930,7 @@ pub fn consolidation_report(
             .any(|check| check.state != crate::api::JobState::Done);
 
     html! {
+        (crumbs(Section::Consolidation, html! { "run " (report.summary.run) }))
         h1 { "Consolidation run " (report.summary.run) }
         p {
             (report.summary.state.as_str()) " at " (report.summary.created_at) ": "
