@@ -21,6 +21,8 @@ pub struct PendingUsage {
     pub zero: Vec<ZeroResult>,
 }
 
+const PENDING_ZERO_RESULTS: usize = 1_000;
+
 pub struct UsageBuffer {
     pending: Mutex<PendingUsage>,
     flushing: tokio::sync::Mutex<()>,
@@ -93,8 +95,8 @@ impl UsageBuffer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         pending.zero.push(entry);
-        if pending.zero.len() > 1_000 {
-            let excess = pending.zero.len() - 1_000;
+        if pending.zero.len() > PENDING_ZERO_RESULTS {
+            let excess = pending.zero.len() - PENDING_ZERO_RESULTS;
             pending.zero.drain(..excess);
         }
     }
@@ -140,6 +142,10 @@ impl UsageBuffer {
         }
         let mut zeros = restored.zero;
         zeros.append(&mut pending.zero);
+        if zeros.len() > PENDING_ZERO_RESULTS {
+            let excess = zeros.len() - PENDING_ZERO_RESULTS;
+            zeros.drain(..excess);
+        }
         pending.zero = zeros;
     }
 
@@ -315,6 +321,20 @@ mod tests {
         assert_eq!(pending.zero.len(), 1_000);
         assert_eq!(pending.zero[0].query, "q50");
         assert_eq!(pending.zero[999].query, "q1049");
+
+        // A failed flush puts its entries back in front of the newer ones; the
+        // bound still holds and the newest entries stay.
+        let taken = pending;
+        for index in 0..10 {
+            buffer.zero_result(zero(&format!("new{index}")));
+        }
+        buffer.restore(taken);
+        let pending = buffer.take();
+
+        assert_eq!(pending.zero.len(), 1_000);
+        assert_eq!(pending.zero[0].query, "q60");
+        assert_eq!(pending.zero[989].query, "q1049");
+        assert_eq!(pending.zero[999].query, "new9");
     }
 
     #[test]
