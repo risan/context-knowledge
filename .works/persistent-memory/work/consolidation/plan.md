@@ -830,6 +830,10 @@ Fixes made at check:
 - C5 verify: a supported or contradicted verdict whose reason is missing or blank after trimming counts as unknown, so it changes nothing (R4).
 - C8/D21: `RunReportView` carries `sweeps_unfinished`; `ck consolidate report --json`, the CLI report and the web run page show it (CLI and web as one line only when non-empty); `ck status` is unchanged.
 
+After the rebase onto main (hybrid-search Amendment 1: passages prepared outside the store lock, a strict guard on every claim and submit, 503 `preparing`):
+- C4/D13 candidate search on the server: a run's passage misses name its job (`in_job`), and `job_passages` lists the run's search texts (each record from `next_record`, each query from `next_answer` with its phrasings), so a run's searches are prepared outside the lock instead of failing every claim with "a passage was not prepared".
+- C5 gather (worker): a `preparing` answer to a gather submit resends the same evidence, like a model step's submit, instead of dropping it until the lease expires.
+
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
 - Private text through grep matches (C5 `gather`, D14). Each file is read whole (at most 1 MiB) and cleaned from line 1 (`clean_lines`). Excerpts and match texts come from cleaned lines; a match in a file that cannot be scanned is dropped. New tests: `clean_lines_scans_the_whole_file`, `matches_come_from_cleaned_lines` (S2), and `gather_keeps_private_blocks_out` (S6, fixture `notes.md`).
