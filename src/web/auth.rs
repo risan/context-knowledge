@@ -188,7 +188,7 @@ pub async fn require_session(
 pub async fn login_page() -> Response {
     html_response(
         StatusCode::OK,
-        view::layout("Log in", None, None, view::login_form(None)),
+        view::plain_layout("Log in", view::login_form(None)),
     )
 }
 
@@ -197,7 +197,7 @@ pub async fn login(State(state): State<AppState>, headers: HeaderMap, body: Byte
         Ok(response) => response,
         Err((status, message)) => html_response(
             status,
-            view::layout("Log in", None, None, view::login_form(Some(&message))),
+            view::plain_layout("Log in", view::login_form(Some(&message))),
         ),
     }
 }

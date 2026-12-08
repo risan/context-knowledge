@@ -84,7 +84,8 @@ fn edit_refill(
         status,
         view::layout(
             "Edit",
-            Some(session),
+            session,
+            view::Section::Records,
             None,
             view::edit_body(
                 session,

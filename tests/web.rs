@@ -244,6 +244,26 @@ fn url_with(pairs: &[(&str, &str)]) -> String {
     format!("/records?{}", serde_urlencoded::to_string(pairs).unwrap())
 }
 
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("no {start:?} in {text}"))
+        + start.len();
+    let to = text[from..]
+        .find(end)
+        .unwrap_or_else(|| panic!("no {end:?} after {start:?} in {text}"))
+        + from;
+
+    &text[from..to]
+}
+
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 #[test]
 fn every_web_route_requires_a_session_and_changes_nothing() {
     let server = TestServer::start();
@@ -505,6 +525,669 @@ fn web_responses_carry_the_security_headers() {
     let redirect = web.get("/");
     assert_eq!(redirect.status, 303);
     assert_security_headers(&redirect);
+}
+
+#[test]
+fn every_page_is_self_contained() {
+    let server = TestServer::start();
+    let hostile = "<script>alert(1)</script>";
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, hostile, "one", 1, run);
+    let mut web = Web::new(server.url());
+    let login = web.get("/login");
+    assert_eq!(login.status, 200);
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let failed_login = Web::new(server.url()).post("/login", &[("password", "wrong password")]);
+    assert_eq!(failed_login.status, 403);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+    let mut pairs = edit_pairs(&edit_page, Some("typed body"));
+    for (name, value) in &mut pairs {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+    let redisplay = post_pairs(&web, &format!("/records/{id}/edit"), &pairs);
+    assert_eq!(redisplay.status, 400);
+
+    let pages = [
+        login,
+        failed_login,
+        web.get("/records"),
+        web.get("/records?q=deploy&all_repos=true"),
+        web.get(&format!("/records/{id}")),
+        web.get(&format!("/records/{id}?version=1")),
+        web.get(&format!("/records/{id}/diff?from=1&to=2")),
+        edit_page,
+        redisplay,
+        web.get("/consolidation"),
+        web.get(&format!("/consolidation/{run}")),
+        web.get("/records?status=bogus"),
+    ];
+    for page in &pages {
+        assert_security_headers(page);
+        let lowered = page.body.to_lowercase();
+        assert!(!lowered.contains("<script"), "{}", page.body);
+        for forbidden in [
+            "<link",
+            " src=",
+            " style=\"",
+            "href=\"http",
+            "@import",
+            "url(",
+        ] {
+            assert!(
+                !page.body.contains(forbidden),
+                "{forbidden:?}: {}",
+                page.body
+            );
+        }
+        assert_eq!(page.body.matches("<style>").count(), 1, "{}", page.body);
+    }
+}
+
+#[test]
+fn content_pages_mark_their_section_in_the_top_bar() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+
+    let mut invalid = edit_pairs(&edit_page, Some("body"));
+    for (name, value) in &mut invalid {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+    let invalid_page = post_pairs(&web, &format!("/records/{id}/edit"), &invalid);
+    assert_eq!(invalid_page.status, 400);
+
+    let stale = edit_pairs(&edit_page, Some("stale body"));
+    edit_body(&server, &id, "changed", None);
+    let stale_page = post_pairs(&web, &format!("/records/{id}/edit"), &stale);
+    assert_eq!(stale_page.status, 409);
+
+    let records_nav = r#"<nav><a href="/records" aria-current="page">Records</a><a href="/consolidation">Consolidation</a></nav>"#;
+    for page in [
+        web.get("/records"),
+        web.get("/records?q=Title&all_repos=true"),
+        web.get(&format!("/records/{id}")),
+        web.get(&format!("/records/{id}?version=1")),
+        web.get(&format!("/records/{id}/diff?from=1&to=2")),
+        edit_page,
+        invalid_page,
+        stale_page,
+    ] {
+        assert!(page.body.contains(records_nav), "{}", page.body);
+        assert_eq!(
+            page.body.matches("aria-current=").count(),
+            1,
+            "{}",
+            page.body
+        );
+        assert!(page.body.contains(r#"action="/logout""#), "{}", page.body);
+    }
+
+    let consolidation_nav = r#"<nav><a href="/records">Records</a><a href="/consolidation" aria-current="page">Consolidation</a></nav>"#;
+    for page in [
+        web.get("/consolidation"),
+        web.get(&format!("/consolidation/{run}")),
+    ] {
+        assert!(page.body.contains(consolidation_nav), "{}", page.body);
+        assert_eq!(
+            page.body.matches("aria-current=").count(),
+            1,
+            "{}",
+            page.body
+        );
+        assert!(page.body.contains(r#"action="/logout""#), "{}", page.body);
+    }
+}
+
+#[test]
+fn detail_pages_link_back_to_their_list() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+
+    let mut invalid = edit_pairs(&edit_page, Some("body"));
+    for (name, value) in &mut invalid {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+    let invalid_page = post_pairs(&web, &format!("/records/{id}/edit"), &invalid);
+    assert_eq!(invalid_page.status, 400);
+    let stale = edit_pairs(&edit_page, Some("stale body"));
+    edit_body(&server, &id, "changed", None);
+    let stale_page = post_pairs(&web, &format!("/records/{id}/edit"), &stale);
+    assert_eq!(stale_page.status, 409);
+
+    let records_crumb =
+        r#"<nav class="crumbs" aria-label="Breadcrumb"><a href="/records">Records</a> / "#;
+    let crumb_link = format!("/records/{id}");
+    assert!(
+        edit_page.body.contains(&format!(
+            "<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/records\">Records</a> / <a href=\"{crumb_link}\"><code>{id}</code></a> / edit</nav>"
+        )),
+        "{}",
+        edit_page.body
+    );
+    for page in [
+        web.get(&format!("/records/{id}")),
+        web.get(&format!("/records/{id}?version=1")),
+        web.get(&format!("/records/{id}/diff?from=1&to=2")),
+        edit_page,
+        invalid_page,
+        stale_page,
+    ] {
+        assert!(page.body.contains(records_crumb), "{}", page.body);
+    }
+    let diff = web.get(&format!("/records/{id}/diff?from=1&to=2"));
+    assert!(
+        diff.body.contains(&format!(
+            "<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/records\">Records</a> / <a href=\"{crumb_link}\"><code>{id}</code></a> / diff</nav>"
+        )),
+        "{}",
+        diff.body
+    );
+
+    let run_page = web.get(&format!("/consolidation/{run}"));
+    assert!(
+        run_page.body.contains(&format!(
+            "<nav class=\"crumbs\" aria-label=\"Breadcrumb\"><a href=\"/consolidation\">Consolidation</a> / run {run}</nav>"
+        )),
+        "{}",
+        run_page.body
+    );
+
+    for page in [
+        web.get("/records"),
+        web.get("/records?q=Title&all_repos=true"),
+        web.get("/consolidation"),
+    ] {
+        assert!(!page.body.contains("class=\"crumbs\""), "{}", page.body);
+    }
+}
+
+#[test]
+fn login_and_error_pages_have_no_top_bar() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+
+    let login = web.get("/login");
+    assert_eq!(login.status, 200);
+    let failed = Web::new(server.url()).post("/login", &[("password", "wrong password")]);
+    assert_eq!(failed.status, 403);
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let error = web.get("/records?status=bogus");
+    assert_eq!(error.status, 400);
+
+    for page in [login, failed, error] {
+        assert!(!page.body.contains("<header"), "{}", page.body);
+        assert!(!page.body.contains("aria-current="), "{}", page.body);
+        assert!(!page.body.contains(r#"action="/logout""#), "{}", page.body);
+    }
+}
+
+#[test]
+fn records_toolbar_holds_the_two_sibling_get_forms() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get("/records?scope=github.com/a/b");
+    assert_eq!(page.status, 200);
+    let toolbar = between(&page.body, "<div class=\"toolbar\">", "</div>");
+    assert_eq!(
+        toolbar
+            .matches("<form method=\"get\" action=\"/records\"")
+            .count(),
+        2,
+        "{toolbar}"
+    );
+
+    let first_start = toolbar.find("<form").unwrap();
+    let first_end = toolbar[first_start..].find("</form>").unwrap() + first_start;
+    let first = &toolbar[first_start..first_end];
+    assert_eq!(first.matches("<form").count(), 1, "{first}");
+    for needed in [
+        "name=\"q\"",
+        "name=\"all_repos\"",
+        "name=\"history\"",
+        "<input type=\"hidden\" name=\"scope\" value=\"github.com/a/b\">",
+        ">Search</button>",
+    ] {
+        assert!(first.contains(needed), "missing {needed:?} in {first}");
+    }
+    assert!(!first.contains("name=\"kind\""), "{first}");
+    assert!(!first.contains("name=\"status\""), "{first}");
+
+    let rest = &toolbar[first_end + "</form>".len()..];
+    let second_start = rest.find("<form").unwrap();
+    let second_end = rest[second_start..].find("</form>").unwrap() + second_start;
+    let second = &rest[second_start..second_end];
+    for needed in [
+        "<select name=\"scope\">",
+        "<select name=\"kind\">",
+        "<select name=\"status\">",
+        ">Filter</button>",
+    ] {
+        assert!(second.contains(needed), "missing {needed:?} in {second}");
+    }
+    assert!(!second.contains("name=\"q\""), "{second}");
+}
+
+#[test]
+fn list_rows_link_titles_and_keep_the_full_text_in_title() {
+    let server = TestServer::start();
+    let tail = "a".repeat(150);
+    let title = format!("Deploy \"blue\" <green> & co — {tail}");
+    let id = create(
+        &server,
+        "fact",
+        &title,
+        "deploy \"quoted\" <b> text\nsecond line",
+        "global",
+    );
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let escaped_title = escaped(&title);
+    let title_cell =
+        format!("<td title=\"{escaped_title}\"><a href=\"/records/{id}\">{escaped_title}</a></td>");
+
+    let browse = web.get("/records");
+    assert_eq!(browse.status, 200);
+    assert!(browse.body.contains(&title_cell), "{}", browse.body);
+    assert_eq!(
+        browse
+            .body
+            .matches(&format!("href=\"/records/{id}\""))
+            .count(),
+        2,
+        "{}",
+        browse.body
+    );
+    assert!(!browse.body.contains("<green>"), "{}", browse.body);
+
+    let (status, body) = server.api(
+        "GET",
+        "/api/v1/search?q=deploy&all_repos=true&limit=50&semantic=true",
+        Some(server.token()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let snippet = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["id"] == id)
+        .unwrap_or_else(|| panic!("no hit for {id} in {body}"))["snippet"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let escaped_snippet = escaped(&snippet);
+
+    let search = web.get("/records?q=deploy&all_repos=true");
+    assert_eq!(search.status, 200);
+    assert!(search.body.contains(&title_cell), "{}", search.body);
+    assert!(
+        search.body.contains(&format!(
+            "<td title=\"{escaped_snippet}\">{escaped_snippet}</td>"
+        )),
+        "{}",
+        search.body
+    );
+    assert!(!search.body.contains("<green>"), "{}", search.body);
+}
+
+#[test]
+fn list_shows_how_many_rows_and_which_page() {
+    let server = TestServer::start();
+    for title in ["Deploy A", "Deploy B", "Deploy C"] {
+        create(&server, "fact", title, "deploy notes", "global");
+    }
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let first = web.get("/records");
+    assert_eq!(first.status, 200);
+    assert!(
+        first
+            .body
+            .contains("<span class=\"count\">3 records · page 1</span>"),
+        "{}",
+        first.body
+    );
+
+    let second = web.get("/records?page=2");
+    assert_eq!(second.status, 200);
+    assert!(
+        second.body.contains("0 records · page 2"),
+        "{}",
+        second.body
+    );
+    assert!(second.body.contains(">Previous</a>"), "{}", second.body);
+
+    let (status, body) = server.api(
+        "GET",
+        "/api/v1/search?q=deploy&all_repos=true&limit=50&semantic=true",
+        Some(server.token()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let count = response["results"].as_array().unwrap().len();
+    let search = web.get("/records?q=deploy&all_repos=true");
+    assert!(
+        search
+            .body
+            .contains(&format!("<span class=\"count\">{count} results</span>")),
+        "{}",
+        search.body
+    );
+    assert!(!search.body.contains("class=\"pager\""), "{}", search.body);
+}
+
+#[test]
+fn record_page_groups_details_actions_and_marks_lines_in_the_body() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "alpha\nbeta", "global");
+    edit_body(&server, &id, "alpha\nBETA", None);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get(&format!("/records/{id}"));
+    assert_eq!(page.status, 200);
+    assert_eq!(
+        page.body.matches("<td class=\"pre\">alpha</td>").count(),
+        1,
+        "{}",
+        page.body
+    );
+    let form_start = page
+        .body
+        .find(&format!("action=\"/records/{id}/corrections\""))
+        .expect("a correction form");
+    let form_end = page.body[form_start..].find("</form>").unwrap() + form_start;
+    let form = &page.body[form_start..form_end];
+    assert!(form.contains("<td class=\"pre\">alpha</td>"), "{form}");
+    assert!(form.contains("name=\"line\" value=\"2\""), "{form}");
+
+    assert!(page.body.contains("<dl class=\"kv\">"), "{}", page.body);
+    for dt in [
+        "<dt>Version</dt>",
+        "<dt>Status</dt>",
+        "<dt>Kind</dt>",
+        "<dt>Scope</dt>",
+        "<dt>Last change</dt>",
+    ] {
+        assert!(page.body.contains(dt), "missing {dt}: {}", page.body);
+    }
+
+    let aside = page.body.find("<aside>").expect("an aside");
+    let edit_at = page
+        .body
+        .find(&format!("href=\"/records/{id}/edit\""))
+        .expect("an edit link");
+    let confirm_at = page
+        .body
+        .find(&format!("action=\"/records/{id}/confirm\""))
+        .expect("a confirm form");
+    assert!(edit_at > aside, "the edit link is not after the aside");
+    assert!(
+        confirm_at > aside,
+        "the confirm form is not after the aside"
+    );
+
+    let old = web.get(&format!("/records/{id}?version=1"));
+    assert_eq!(old.status, 200);
+    assert_eq!(
+        old.body.matches("<td class=\"pre\">alpha</td>").count(),
+        1,
+        "{}",
+        old.body
+    );
+    assert!(!old.body.contains("name=\"line\""), "{}", old.body);
+    assert!(!old.body.contains("/confirm\""), "{}", old.body);
+    assert!(!old.body.contains("/corrections\""), "{}", old.body);
+    assert!(old.body.contains("/restore\""), "{}", old.body);
+}
+
+#[test]
+fn body_whitespace_survives_in_record_conflict_and_diff_views() {
+    let server = TestServer::start();
+    let body = "Steps:\n    indented  twice\n\n\tTabbed";
+    let cells = [
+        "<td class=\"pre\">    indented  twice</td>",
+        "<td class=\"pre\"></td>",
+        "<td class=\"pre\">\tTabbed</td>",
+    ];
+    let id = create(&server, "fact", "Whitespace", body, "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get(&format!("/records/{id}"));
+    for cell in cells {
+        assert!(page.body.contains(cell), "missing {cell:?}: {}", page.body);
+    }
+
+    let first = create(&server, "fact", "Whitespace first", "first", "global");
+    let second = create(&server, "fact", "Whitespace second", body, "global");
+    let mut store = server.store();
+    let head = store.get_record(&second).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.status = Status::Conflict;
+    store
+        .write_version(&second, head.version, state, &edit_change(Action::Edit))
+        .unwrap();
+    let head = store.get_record(&first).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.status = Status::Conflict;
+    state.links.push(Link {
+        link_type: ck::model::CONFLICTS_WITH.to_string(),
+        target: second.clone(),
+    });
+    store
+        .write_version(&first, head.version, state, &edit_change(Action::Edit))
+        .unwrap();
+
+    let conflict = web.get(&format!("/records/{first}"));
+    let conflict_panel = &conflict.body[conflict.body.find("id=\"conflict\"").unwrap()..];
+    for cell in cells {
+        assert!(
+            conflict_panel.contains(cell),
+            "missing {cell:?} in the conflict panel: {}",
+            conflict.body
+        );
+    }
+
+    let diff_id = create(&server, "fact", "Whitespace diff", body, "global");
+    edit_body(&server, &diff_id, &format!("{body}\nappended line"), None);
+    let diff = web.get(&format!("/records/{diff_id}/diff?from=1&to=2"));
+    for cell in cells {
+        assert!(diff.body.contains(cell), "missing {cell:?}: {}", diff.body);
+    }
+    assert!(
+        diff.body.contains("<ins>appended line</ins>"),
+        "{}",
+        diff.body
+    );
+}
+
+fn form_with_action<'a>(page: &'a str, action: &str) -> &'a str {
+    let at = page
+        .find(&format!("action=\"{action}\""))
+        .unwrap_or_else(|| panic!("no form with action {action}: {page}"));
+    let start = page[..at].rfind("<form").unwrap();
+    let end = page[at..].find("</form>").unwrap() + at;
+    let form = &page[start..end];
+    assert_eq!(form.matches("<form").count(), 1, "{form}");
+
+    form
+}
+
+#[test]
+fn each_action_form_owns_its_hidden_fields() {
+    let server = TestServer::start();
+    let (id, job) = seed_state(&server);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let head = server.store().get_record(&id).unwrap().unwrap();
+    let head_fingerprint = ck::correct::state_fingerprint(&head.state);
+
+    let page = web.get(&format!("/records/{id}"));
+    assert_eq!(page.status, 200);
+    let csrf = input_value(&page.body, "csrf");
+    let correction = form_with_action(&page.body, &format!("/records/{id}/corrections"));
+    assert_eq!(input_value(correction, "csrf"), csrf);
+    assert_eq!(input_value(correction, "base_version"), "2");
+    assert_eq!(
+        input_value(correction, "base_fingerprint"),
+        head_fingerprint
+    );
+    assert!(
+        correction.contains("name=\"line\" value=\"1\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains("name=\"line\" value=\"2\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains("name=\"title\" value=\"1\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains("<textarea name=\"note\""),
+        "{correction}"
+    );
+    assert!(
+        correction.contains(">Mark inaccurate</button>"),
+        "{correction}"
+    );
+
+    let confirm = form_with_action(&page.body, &format!("/records/{id}/confirm"));
+    assert_eq!(input_value(confirm, "csrf"), csrf);
+    assert_eq!(input_value(confirm, "base_version"), "2");
+    assert_eq!(input_value(confirm, "base_fingerprint"), head_fingerprint);
+    assert!(confirm.contains("<textarea name=\"note\""), "{confirm}");
+    assert!(!confirm.contains("name=\"line\""), "{confirm}");
+
+    let retry = form_with_action(&page.body, &format!("/records/{id}/jobs/{job}/retry"));
+    assert_eq!(input_value(retry, "csrf"), csrf);
+    assert!(!retry.contains("name=\"base_version\""), "{retry}");
+
+    let picker = form_with_action(&page.body, &format!("/records/{id}/diff"));
+    assert!(picker.contains("method=\"get\""), "{picker}");
+    assert!(picker.contains("<select name=\"from\">"), "{picker}");
+    assert!(picker.contains("<select name=\"to\">"), "{picker}");
+    assert!(!picker.contains("csrf"), "{picker}");
+
+    let old = web.get(&format!("/records/{id}?version=1"));
+    let restore = form_with_action(&old.body, &format!("/records/{id}/restore"));
+    assert_eq!(input_value(restore, "csrf"), csrf);
+    assert_eq!(input_value(restore, "base_version"), "2");
+    assert_eq!(input_value(restore, "base_fingerprint"), head_fingerprint);
+    assert_eq!(input_value(restore, "version"), "1");
+    let old_fingerprint = input_value(restore, "version_fingerprint");
+    assert!(!old_fingerprint.is_empty() && old_fingerprint != head_fingerprint);
+
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+    let edit = form_with_action(&edit_page.body, &format!("/records/{id}/edit"));
+    assert_eq!(input_value(edit, "csrf"), csrf);
+    assert_eq!(input_value(edit, "base_version"), "2");
+    assert_eq!(input_value(edit, "base_fingerprint"), head_fingerprint);
+    for name in ["kind", "title", "scope", "valid_from", "valid_until"] {
+        assert!(edit.contains(&format!("name=\"{name}\"")), "{name}: {edit}");
+    }
+    assert!(edit.contains("<textarea name=\"body\""), "{edit}");
+
+    let report = web.get(&format!("/consolidation/{run}"));
+    let change = form_with_action(
+        &report.body,
+        &format!("/consolidation/{run}/changes/1/revert"),
+    );
+    assert_eq!(input_value(change, "csrf"), csrf);
+    let whole = form_with_action(&report.body, &format!("/consolidation/{run}/revert"));
+    assert_eq!(input_value(whole, "csrf"), csrf);
+    assert!(
+        report.body.find(whole).unwrap() < report.body.find(change).unwrap(),
+        "the whole-run revert sits in the Changes head, before the table"
+    );
+}
+
+#[test]
+fn other_pages_use_panels() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one\ntwo", "global");
+    edit_body(&server, &id, "one\nTWO", None);
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Run change", "one", 1, run);
+    let mut web = Web::new(server.url());
+
+    let login = web.get("/login");
+    assert!(
+        login.body.contains("<section class=\"panel login\">"),
+        "{}",
+        login.body
+    );
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let error = web.get("/records?status=bogus");
+    assert_eq!(error.status, 400);
+    assert!(
+        error.body.contains("<section class=\"panel\">"),
+        "{}",
+        error.body
+    );
+
+    let diff = web.get(&format!("/records/{id}/diff?from=1&to=2"));
+    assert!(
+        diff.body.contains("<section class=\"panel\">"),
+        "{}",
+        diff.body
+    );
+
+    let index = web.get("/consolidation");
+    assert!(
+        index.body.contains("<section class=\"panel\">"),
+        "{}",
+        index.body
+    );
+
+    let run_page = web.get(&format!("/consolidation/{run}"));
+    assert!(
+        run_page.body.contains("<section class=\"panel\">"),
+        "{}",
+        run_page.body
+    );
+
+    let edit = web.get(&format!("/records/{id}/edit"));
+    assert!(edit.body.contains("class=\"fields\""), "{}", edit.body);
+
+    let changes_at = run_page
+        .body
+        .find("<div class=\"head\"><h2>Changes</h2>")
+        .unwrap_or_else(|| panic!("no Changes head in {}", run_page.body));
+    let revert_at = run_page
+        .body
+        .find(&format!("action=\"/consolidation/{run}/revert\""))
+        .unwrap_or_else(|| panic!("no whole-run revert in {}", run_page.body));
+    assert!(changes_at < revert_at, "{}", run_page.body);
 }
 
 #[test]
