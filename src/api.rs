@@ -501,6 +501,8 @@ pub struct JobView {
     pub step: String,
     pub harness: Option<Harness>,
     pub session: Option<String>,
+    #[serde(default)]
+    pub record: Option<String>,
     pub from_turn: Option<i64>,
     pub to_turn: Option<i64>,
     pub attempts: i64,

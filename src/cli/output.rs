@@ -365,6 +365,9 @@ pub fn process_text(status: &ProcessStatus) -> String {
 }
 
 fn job_identity(job: &crate::api::JobView) -> String {
+    if let Some(record) = &job.record {
+        return format!("record {record}");
+    }
     let harness = job
         .harness
         .map(|harness| harness.as_str().to_string())
@@ -847,6 +850,7 @@ mod tests {
 
     fn job_view(id: i64, state: &str) -> crate::api::JobView {
         crate::api::JobView {
+            record: None,
             id,
             job_type: "extraction".to_string(),
             state: crate::api::JobState::parse(state).unwrap(),

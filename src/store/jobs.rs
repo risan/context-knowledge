@@ -34,7 +34,7 @@ pub const MAX_LISTED: usize = 20;
 
 const JOB_COLUMNS: &str = "id, job_type, state, session_seq, from_turn, to_turn, step, \
      progress, attempts, failures, last_error, retry_at, lease, worker, provider, \
-     created_at, updated_at, finished_at";
+     created_at, updated_at, finished_at, record_id";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickReport {
@@ -73,6 +73,7 @@ struct JobRow {
     created_at: String,
     updated_at: String,
     finished_at: Option<String>,
+    record_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +137,7 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
         finished_at: row.get(17)?,
+        record_id: row.get(18)?,
     })
 }
 
@@ -205,11 +207,11 @@ fn check_lease(row: &JobRow, lease: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn cut_error(error: &str) -> String {
+pub(crate) fn cut_error(error: &str) -> String {
     error.chars().take(2_000).collect()
 }
 
-fn backoff_seconds(failures: i64) -> i64 {
+pub(crate) fn backoff_seconds(failures: i64) -> i64 {
     60 * 4i64.pow(u32::try_from(failures.saturating_sub(1)).unwrap_or(0))
 }
 
@@ -974,6 +976,36 @@ fn claim_attempt(
     settings: &JobSettings,
     now: Timestamp,
 ) -> Result<ClaimAttempt, StoreError> {
+    // Corrections are interactive and few; taking one first keeps a large
+    // extraction backlog from delaying the owner for hours (D13).
+    let mut corrections_statement = conn.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' AND job_type = 'correction'
+         ORDER BY id LIMIT 200"
+    ))?;
+    let corrections: Vec<JobRow> = corrections_statement
+        .query_map([], job_row)?
+        .collect::<Result<_, _>>()?;
+    drop(corrections_statement);
+    for row in corrections {
+        let Some((provider, max_input_chars)) = provider_for(&row.job_type, settings, offers)
+        else {
+            continue;
+        };
+        let claimed = crate::store::corrections::claim_correction(
+            conn,
+            row.id,
+            &provider,
+            max_input_chars,
+            worker,
+            settings.step_timeout_secs,
+            now,
+        )?;
+        return Ok(match claimed {
+            Some(step) => ClaimAttempt::Claimed(Box::new(step)),
+            None => ClaimAttempt::Again,
+        });
+    }
+
     let mut statement = conn.prepare(&format!(
         "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' AND job_type = 'extraction'
          ORDER BY order_at, id LIMIT 200"
@@ -1194,6 +1226,7 @@ fn job_view(
         step: row.step.clone(),
         harness: session.as_ref().map(|session| session.harness),
         session: session.as_ref().map(|session| session.native_id.clone()),
+        record: row.record_id.clone(),
         from_turn: row.from_turn,
         to_turn: row.to_turn,
         attempts: row.attempts,
@@ -1228,7 +1261,8 @@ impl Store {
         let requeued = transaction.execute(
             "UPDATE jobs SET state = 'pending', retry_at = NULL,
              progress = json_set(progress, '$.rejudges', 0), updated_at = ?2
-             WHERE state = 'failed' AND retry_at IS NOT NULL AND retry_at <= ?1",
+             WHERE state = 'failed' AND retry_at IS NOT NULL AND retry_at <= ?1
+               AND job_type = 'extraction'",
             params![now_text, now_text],
         )? as i64;
 
@@ -1332,6 +1366,26 @@ impl Store {
         let mut row = load_job(&transaction, job)?
             .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
         check_lease(&row, lease)?;
+
+        if row.job_type == "correction" {
+            if output.len() > MAX_STEP_OUTPUT {
+                let outcome = set_failed(
+                    &transaction,
+                    &mut row,
+                    "model output is larger than 1 MiB",
+                    now,
+                )?;
+                transaction.commit()?;
+
+                return Ok(outcome);
+            }
+            let outcome =
+                crate::store::corrections::submit_correction(&transaction, job, output, now)?;
+            transaction.commit()?;
+
+            return Ok(outcome);
+        }
+
         let Some(session_seq) = row.session_seq else {
             return Err(job_error(format!("job {job} has no session")));
         };
@@ -1411,9 +1465,17 @@ impl Store {
                 row.state.as_str()
             )));
         }
+        // Only extraction progress carries `rejudges`; a correction resumes with
+        // a fresh recompute budget instead.
+        let progress_reset = match row.job_type.as_str() {
+            "correction" => "json_set(progress, '$.recomputes', 0)",
+            _ => "json_set(progress, '$.rejudges', 0)",
+        };
         transaction.execute(
-            "UPDATE jobs SET state = 'pending', failures = 0, retry_at = NULL,
-             progress = json_set(progress, '$.rejudges', 0), updated_at = ?2 WHERE id = ?1",
+            &format!(
+                "UPDATE jobs SET state = 'pending', failures = 0, retry_at = NULL,
+                 progress = {progress_reset}, updated_at = ?2 WHERE id = ?1"
+            ),
             params![job, now.to_string()],
         )?;
         let row = load_job(&transaction, job)?
