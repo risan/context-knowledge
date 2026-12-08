@@ -24,6 +24,7 @@ regex = "1.13.2"
 libc = "0.2.191"
 unicode-normalization = "0.1.26"
 unicode_categories = "0.1.1"
+unicode-segmentation = "1.13.3"
 
 [profile.dev.package.argon2]
 opt-level = 3

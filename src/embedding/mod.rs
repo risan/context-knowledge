@@ -3,6 +3,7 @@ pub mod install;
 pub mod static_model;
 pub mod sync;
 pub mod test_hash;
+pub mod unigram;
 pub mod wordpiece;
 
 pub use index::VectorIndex;
