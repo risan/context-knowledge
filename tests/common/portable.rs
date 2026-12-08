@@ -25,7 +25,8 @@ pub fn no_network(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let finished = run_with_timeout(&mut command, 60);
     assert!(!finished.timed_out, "ck {args:?} timed out without network");
     let stderr = String::from_utf8_lossy(&finished.output.stderr);
-    if finished.output.status.code() == Some(1) {
+    // `ck` itself exits 1 for "no results"; only unshare's own failure is a fault.
+    if finished.output.status.code() == Some(1) && stderr.starts_with("unshare:") {
         panic!(
             "network isolation is unavailable: unshare --user --map-root-user --net failed (allowing user namespaces may be needed): {stderr}"
         );

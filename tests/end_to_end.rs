@@ -10,9 +10,9 @@ use ck::collect::state::Position;
 use ck::config::JobSettings;
 use ck::consolidate::prompt::REVIEW_MARKER;
 use ck::correct::CORRECT_MARKER;
-use ck::model::Harness;
+use ck::model::{Author, Harness};
 use ck::portable::format;
-use common::consolidation::{item_handles, review_answer};
+use common::consolidation::review_answer;
 use common::embedding::{test_hash_config, wait_embedded};
 use common::portable::{no_network, views};
 use common::provider::{FakeProvider, extract_json, finding_json};
@@ -55,6 +55,19 @@ const CLAUDE_APPENDED: &str = "E2APPEND-CLAUDE";
 const CODEX_APPENDED: &str = "E2APPEND-CODEX";
 const OMP_APPENDED: &str = "E2APPEND-OMP";
 const OPENCODE_APPENDED: &str = "E2APPEND-OPENCODE";
+
+const CLAUDE_FACT_TEXT: &str =
+    "E2INIT-CLAUDE-FACT the quartz cache flush runs hourly in the fixture";
+const SCRATCH_TEXT: &str = "E2INIT-CLAUDE-SCRATCH scratch note for the fixture run";
+const CODEX_FACT_TEXT: &str = "E2INIT-CODEX-FACT the amber ledger rotate weekly in the fixture";
+const OMP_FACT_TEXT: &str =
+    "E2INIT-OMP-FACT the cobalt ingress quota doubles nightly in the fixture";
+const OPENCODE_FACT_TEXT: &str =
+    "E2INIT-OPENCODE-FACT the ember shard retention lasts fortnightly in the fixture";
+const CLAUDE_APPENDED_TEXT: &str = "E2APPEND-CLAUDE a follow-up turn from the fixture";
+const CODEX_APPENDED_TEXT: &str = "E2APPEND-CODEX a follow-up turn from the fixture";
+const OMP_APPENDED_TEXT: &str = "E2APPEND-OMP a follow-up turn from the fixture";
+const OPENCODE_APPENDED_TEXT: &str = "E2APPEND-OPENCODE a follow-up turn from the fixture";
 
 const CODEX_CORRECTED: &str = "Amber ledger rotate monthly.";
 const OMP_CORRECTED: &str = "Cobalt ingress quota triples nightly.";
@@ -202,21 +215,22 @@ fn version_total(server: &TestServer, ids: &[String]) -> i64 {
         .sum()
 }
 
-fn quote_counts(server: &TestServer, ids: &[String]) -> BTreeMap<String, usize> {
+/// Each record's session sources, with their ordered quotes.
+fn session_sources(
+    server: &TestServer,
+    ids: &[String],
+) -> BTreeMap<String, Vec<ck::model::Source>> {
     let store = server.store();
     ids.iter()
         .map(|id| {
             let record = store.get_record(id).unwrap().expect("a listed record");
-            let quotes: usize = record
+            let sources: Vec<ck::model::Source> = record
                 .state
                 .sources
-                .iter()
-                .map(|source| match source {
-                    ck::model::Source::Session { quotes, .. } => quotes.len(),
-                    _ => 0,
-                })
-                .sum();
-            (id.clone(), quotes)
+                .into_iter()
+                .filter(|source| matches!(source, ck::model::Source::Session { .. }))
+                .collect();
+            (id.clone(), sources)
         })
         .collect()
 }
@@ -242,19 +256,6 @@ fn get_version_json(server: &TestServer, id: &str, version: i64) -> Value {
     serde_json::from_slice(&output.stdout).expect("a JSON record view")
 }
 
-fn has_session_source(view: &Value, harness: &str, session: &str) -> bool {
-    view["sources"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .any(|source| {
-            source["type"] == "session"
-                && source["harness"] == harness
-                && source["session"] == session
-        })
-}
-
 fn record_titles(server: &TestServer) -> BTreeSet<String> {
     let store = server.store();
     store
@@ -271,6 +272,24 @@ fn record_titles(server: &TestServer) -> BTreeSet<String> {
                 .title
         })
         .collect()
+}
+
+/// Maps each item's own input record title to its handle. Unlike
+/// `common::consolidation::handles`, a candidate repeating a title cannot
+/// shadow the item's record.
+fn item_handles(prompt: &str) -> BTreeMap<String, String> {
+    let message: Value = serde_json::from_str(prompt).unwrap_or(Value::Null);
+    let mut handles = BTreeMap::new();
+    for item in message["items"].as_array().cloned().unwrap_or_default() {
+        if let (Some(title), Some(handle)) = (
+            item["record"]["title"].as_str(),
+            item["record"]["handle"].as_str(),
+        ) {
+            handles.insert(title.to_string(), handle.to_string());
+        }
+    }
+
+    handles
 }
 
 fn turn_quote(user: &Value, marker: &str) -> Value {
@@ -543,12 +562,8 @@ fn session_to_restored_export() {
         "claude-1",
         start,
         &[
-            FixtureTurn::User(&format!(
-                "{CLAUDE_FACT} the quartz cache flush runs hourly in the fixture"
-            )),
-            FixtureTurn::User(&format!(
-                "{SCRATCH_MARKER} scratch note for the fixture run"
-            )),
+            FixtureTurn::User(CLAUDE_FACT_TEXT),
+            FixtureTurn::User(SCRATCH_TEXT),
         ],
     );
     let codex = codex_session(
@@ -556,9 +571,7 @@ fn session_to_restored_export() {
         &cwd,
         "codex-1",
         start,
-        &[FixtureTurn::User(&format!(
-            "{CODEX_FACT} the amber ledger rotate weekly in the fixture"
-        ))],
+        &[FixtureTurn::User(CODEX_FACT_TEXT)],
         None,
         None,
     );
@@ -567,9 +580,7 @@ fn session_to_restored_export() {
         &cwd,
         "omp-1",
         start,
-        &[FixtureTurn::User(&format!(
-            "{OMP_FACT} the cobalt ingress quota doubles nightly in the fixture"
-        ))],
+        &[FixtureTurn::User(OMP_FACT_TEXT)],
     );
     let conn = opencode_db(home.home());
     opencode_session(
@@ -578,9 +589,7 @@ fn session_to_restored_export() {
         None,
         &cwd,
         start,
-        &[FixtureTurn::User(&format!(
-            "{OPENCODE_FACT} the ember shard retention lasts fortnightly in the fixture"
-        ))],
+        &[FixtureTurn::User(OPENCODE_FACT_TEXT)],
     );
 
     let output = home.run_unit(&[]);
@@ -671,6 +680,12 @@ fn session_to_restored_export() {
     }
 
     // D8 (AC2): a collection while the server is down loses and duplicates nothing.
+    // The appended turns hold no finding, so recovery must leave every record,
+    // version and quote exactly as it was before the outage.
+    let ids_pre = server.store().record_ids().unwrap();
+    assert_eq!(ids_pre.len(), 5, "{ids_pre:?}");
+    let versions_pre = version_total(&server, &ids_pre);
+    let sources_pre = session_sources(&server, &ids_pre);
     let tracked = [
         (Harness::Claude, "claude-1"),
         (Harness::Codex, "codex-1"),
@@ -686,34 +701,30 @@ fn session_to_restored_export() {
         })
         .collect();
     let appended_at = start + SignedDuration::from_secs(120);
-    let claude_appended = format!("{CLAUDE_APPENDED} a follow-up turn from the fixture");
-    let codex_appended = format!("{CODEX_APPENDED} a follow-up turn from the fixture");
-    let omp_appended = format!("{OMP_APPENDED} a follow-up turn from the fixture");
-    let opencode_appended = format!("{OPENCODE_APPENDED} a follow-up turn from the fixture");
     append_claude(
         &claude,
         &cwd,
         "claude-1",
         appended_at,
-        &[FixtureTurn::User(&claude_appended)],
+        &[FixtureTurn::User(CLAUDE_APPENDED_TEXT)],
     );
     append_codex(
         &codex,
         &cwd,
         appended_at,
-        &[FixtureTurn::User(&codex_appended)],
+        &[FixtureTurn::User(CODEX_APPENDED_TEXT)],
     );
     append_omp(
         &omp,
         "omp-1",
         appended_at,
-        &[FixtureTurn::User(&omp_appended)],
+        &[FixtureTurn::User(OMP_APPENDED_TEXT)],
     );
     append_opencode(
         &conn,
         "opencode-1",
         appended_at,
-        &[FixtureTurn::User(&opencode_appended)],
+        &[FixtureTurn::User(OPENCODE_APPENDED_TEXT)],
     );
 
     let old_url = server.url().to_string();
@@ -732,7 +743,6 @@ fn session_to_restored_export() {
     }
 
     server.restart();
-    assert_ne!(server.url(), old_url);
     let output = setup(&home, &server);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert!(
@@ -757,17 +767,25 @@ fn session_to_restored_export() {
         (
             Harness::Claude,
             "claude-1",
-            &[CLAUDE_FACT, SCRATCH_MARKER, CLAUDE_APPENDED][..],
+            &[CLAUDE_FACT_TEXT, SCRATCH_TEXT, CLAUDE_APPENDED_TEXT][..],
         ),
-        (Harness::Codex, "codex-1", &[CODEX_FACT, CODEX_APPENDED][..]),
-        (Harness::Omp, "omp-1", &[OMP_FACT, OMP_APPENDED][..]),
+        (
+            Harness::Codex,
+            "codex-1",
+            &[CODEX_FACT_TEXT, CODEX_APPENDED_TEXT][..],
+        ),
+        (
+            Harness::Omp,
+            "omp-1",
+            &[OMP_FACT_TEXT, OMP_APPENDED_TEXT][..],
+        ),
         (
             Harness::Opencode,
             "opencode-1",
-            &[OPENCODE_FACT, OPENCODE_APPENDED][..],
+            &[OPENCODE_FACT_TEXT, OPENCODE_APPENDED_TEXT][..],
         ),
     ];
-    for (index, (harness, session, markers)) in expected.iter().enumerate() {
+    for (index, (harness, session, texts)) in expected.iter().enumerate() {
         let row = row_for(&rows, *harness, session);
         assert_eq!(row.turn_count, before[index].1 + 1, "{harness:?}");
         assert_eq!(row.extracted_turns, row.turn_count, "{harness:?}");
@@ -778,42 +796,36 @@ fn session_to_restored_export() {
             .unwrap();
         let seqs: Vec<i64> = stored.iter().map(|stored| stored.seq).collect();
         assert_eq!(seqs, (0..row.turn_count).collect::<Vec<_>>(), "{harness:?}");
-        assert_eq!(stored.len(), markers.len(), "{harness:?}");
-        for (stored, marker) in stored.iter().zip(markers.iter()) {
-            assert!(
-                stored.turn.text.contains(marker),
-                "{harness:?} turn {:?} does not hold {marker}",
-                stored.seq
-            );
-        }
+        let held: Vec<(Author, &str)> = stored
+            .iter()
+            .map(|stored| (stored.turn.author, stored.turn.text.as_str()))
+            .collect();
+        let wanted: Vec<(Author, &str)> = texts.iter().map(|text| (Author::User, *text)).collect();
+        assert_eq!(held, wanted, "{harness:?} turns differ from the fixture");
     }
-    for (title, marker) in [
-        (CLAUDE_TITLE, CLAUDE_FACT),
-        (CODEX_TITLE, CODEX_FACT),
-        (OMP_TITLE, OMP_FACT),
-        (OPENCODE_TITLE, OPENCODE_FACT),
-        (SCRATCH_TITLE, SCRATCH_MARKER),
+    for (title, text) in [
+        (CLAUDE_TITLE, CLAUDE_FACT_TEXT),
+        (CODEX_TITLE, CODEX_FACT_TEXT),
+        (OMP_TITLE, OMP_FACT_TEXT),
+        (OPENCODE_TITLE, OPENCODE_FACT_TEXT),
+        (SCRATCH_TITLE, SCRATCH_TEXT),
     ] {
         let id = record_by_title(&server, title);
         let record = server.store().get_record(&id).unwrap().unwrap();
         let quoted = record.state.sources.iter().any(|source| match source {
-            ck::model::Source::Session { quotes, .. } => {
-                quotes.iter().any(|quote| quote.text.contains(marker))
-            }
+            ck::model::Source::Session { quotes, .. } => quotes
+                .iter()
+                .any(|quote| quote.author == Author::User && quote.text == text),
             _ => false,
         });
-        assert!(quoted, "{title} lost its evidence from {marker}");
+        assert!(quoted, "{title} lost its evidence {text:?}");
     }
-    assert_eq!(
-        record_titles(&server).len(),
-        5,
-        "appended turns added a record"
-    );
-
-    let titles_before = record_titles(&server);
     let ids_before = server.store().record_ids().unwrap();
+    assert_eq!(ids_before, ids_pre, "recovery added or removed a record");
     let versions_before = version_total(&server, &ids_before);
-    let quotes_before = quote_counts(&server, &ids_before);
+    assert_eq!(versions_before, versions_pre, "recovery added a version");
+    let sources_before = session_sources(&server, &ids_before);
+    assert_eq!(sources_before, sources_pre, "recovery changed the evidence");
     let output = home.run_unit(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert!(
@@ -831,8 +843,7 @@ fn session_to_restored_export() {
     let ids_after = server.store().record_ids().unwrap();
     assert_eq!(ids_after, ids_before);
     assert_eq!(version_total(&server, &ids_after), versions_before);
-    assert_eq!(quote_counts(&server, &ids_after), quotes_before);
-    assert_eq!(record_titles(&server), titles_before);
+    assert_eq!(session_sources(&server, &ids_after), sources_before);
 
     // D4: one web correction and one ck flag each add one version. The web
     // correction's note does not state the replacement, so it stays
@@ -840,6 +851,7 @@ fn session_to_restored_export() {
     // the response claims the note states the change.
     let codex_id = record_by_title(&server, CODEX_TITLE);
     let omp_id = record_by_title(&server, OMP_TITLE);
+    let sources_uncorrected = session_sources(&server, &[codex_id.clone(), omp_id.clone()]);
     let web_note = "the ledger cadence needs a review";
     let mut web = Web::new(server.url());
     assert_eq!(web.login(OWNER_PASSWORD).status, 303);
@@ -879,7 +891,6 @@ fn session_to_restored_export() {
     assert_eq!(view["current_version"], 2, "{view}");
     assert_eq!(view["status"], "unverified", "{view}");
     assert_eq!(view["body"], CODEX_CORRECTED, "{view}");
-    assert!(has_session_source(&view, "codex", "codex-1"), "{view}");
     assert_eq!(view["updated_by"]["action"], "correct", "{view}");
     assert_eq!(get_version_json(&server, &codex_id, 1)["body"], CODEX_BODY);
 
@@ -888,9 +899,14 @@ fn session_to_restored_export() {
     assert_eq!(view["version"], 2, "{view}");
     assert_eq!(view["status"], "unverified", "{view}");
     assert_eq!(view["body"], OMP_CORRECTED, "{view}");
-    assert!(has_session_source(&view, "omp", "omp-1"), "{view}");
+    assert_eq!(view["current_version"], 2, "{view}");
     assert_eq!(view["updated_by"]["action"], "correct", "{view}");
     assert_eq!(get_version_json(&server, &omp_id, 1)["body"], OMP_BODY);
+    assert_eq!(
+        session_sources(&server, &[codex_id.clone(), omp_id.clone()]),
+        sources_uncorrected,
+        "a correction changed the session evidence"
+    );
 
     // D5: the configured schedule queues one run; restarting with the schedule
     // off keeps it queued for the client worker.
@@ -900,20 +916,14 @@ fn session_to_restored_export() {
     );
     server.restart();
     wait_embedded(&server);
+    // The next slot would only report the same open run, so the id is taken
+    // from the first status that shows one.
+    let mut scheduled_run = None;
     wait_until(60, "the scheduled consolidation run", || {
-        schedule(&status_json(&server), "consolidation")["last_run"].is_number()
+        scheduled_run = schedule(&status_json(&server), "consolidation")["last_run"].as_i64();
+        scheduled_run.is_some()
     });
-    let body = status_json(&server);
-    let run = schedule(&body, "consolidation")["last_run"]
-        .as_i64()
-        .expect("a run id");
-    assert!(
-        schedule(&body, "consolidation")["last_message"]
-            .as_str()
-            .unwrap_or("")
-            .contains(&format!("queued run {run}")),
-        "{body}"
-    );
+    let run = scheduled_run.expect("a run id");
     write_server_config(&server, off_schedules());
     server.restart();
     wait_embedded(&server);
@@ -934,6 +944,8 @@ fn session_to_restored_export() {
     let report: ck::api::RunReportView =
         serde_json::from_slice(&output.stdout).expect("a JSON consolidation report");
     let scratch_id = record_by_title(&server, SCRATCH_TITLE);
+    assert_eq!(report.summary.run, run, "{report:?}");
+    assert_eq!(report.summary.trigger, "schedule", "{report:?}");
     assert_eq!(report.changes.len(), 1, "{report:?}");
     let change = &report.changes[0];
     assert_eq!(change.record, scratch_id);
