@@ -815,6 +815,9 @@ Fixes made at check:
 - S6 `gather_runs_no_configured_helpers` now uses a crafted `gpgsig` commit as `origin/HEAD`, as planned.
 - C9: the run page offers a change's revert form by the store's own guards (`Store::consolidation_revert_blocks`: a later unreverted change, a missing record, or a head fingerprint other than `to_fingerprint`), and shows the revert notice.
 - D6: at a review submit, proposals naming a record whose `claim_key` changed since packing are dropped and their items queued for review again, within `MAX_RECOMPUTES`; past it they are reported as conflicts.
+- D13: expand and answer batches are a prefix of their pending queries; a query left out because the prompt filled is asked in the next batch, and only one that fits no empty batch is skipped.
+- D13: each separate search keeps at most `QUERY_CANDIDATES * 2` records across all scopes.
+- C4 settle: frozen conflict records are left out before the scan's limit, and a full scan moves the cursor past its last id; after the run's first group, a group is explored only up to the share left, so at most one large group is loaded.
 
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
