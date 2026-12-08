@@ -11,11 +11,11 @@ use crate::api::{
 use crate::config::JobSettings;
 use crate::embedding::{Semantic, record_text};
 use crate::extract::merge::{self, MergePlan, RecordRef};
-use crate::extract::output::{parse_extract, parse_judge};
+use crate::extract::output::{default_scope, parse_extract_offered, parse_judge};
 use crate::extract::prompt::{
-    EXTRACT_SYSTEM, JUDGE_SYSTEM, JudgeItem, KnownTitle, PromptSession, covered_turns,
-    extract_context, extract_prompt, extract_system, judge_budget, judge_item_cost, judge_prompt,
-    offered_prefix, plan_part,
+    JUDGE_SYSTEM, JudgeItem, KnownTitle, PromptSession, covered_turns, extract_context,
+    extract_prompt, extract_system, judge_budget, judge_item_cost, judge_prompt, offered_prefix,
+    plan_part,
 };
 use crate::extract::{
     Decision, Finding, Listed, MAX_STEP_OUTPUT, PartSpan, PartTurn, Progress, Target,
@@ -1740,6 +1740,18 @@ impl Store {
     }
 }
 
+fn parse_step(
+    output: &str,
+    turns: &[PartTurn],
+    session: &JobSession,
+    progress: &Progress,
+) -> Result<crate::extract::output::PartResult, String> {
+    let offered = progress.offered.clone().unwrap_or_default();
+    let default_scope = default_scope(session.repo.as_deref(), &offered);
+
+    parse_extract_offered(output, turns, &default_scope, &offered)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_extract(
     conn: &Connection,
@@ -1757,7 +1769,7 @@ fn submit_extract(
         return Ok(outcome);
     };
     let turns = part_turns(conn, session.seq, &part)?;
-    let parsed = match parse_extract(output, &turns, &session.scope()) {
+    let parsed = match parse_step(output, &turns, session, progress) {
         Ok(parsed) => parsed,
         Err(error) => {
             return set_failed(conn, row, &format!("invalid model output: {error}"), now);
@@ -1944,7 +1956,7 @@ impl Store {
             && let (Some(seq), Some(part)) = (row.session_seq, progress.part.clone())
             && let Ok(Some(session)) = load_session(&self.conn, seq)
             && let Ok(turns) = part_turns(&self.conn, seq, &part)
-            && let Ok(parsed) = parse_extract(output, &turns, &session.scope())
+            && let Ok(parsed) = parse_step(output, &turns, &session, &progress)
         {
             texts.extend(
                 parsed
@@ -5961,6 +5973,151 @@ mod tests {
             .unwrap();
 
         assert_eq!(report.enqueued, 1);
+    }
+
+    fn record_scopes(store: &Store) -> Vec<String> {
+        let mut statement = store
+            .conn
+            .prepare("SELECT scope FROM records ORDER BY seq")
+            .unwrap();
+
+        statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn submission_uses_the_offered_list_of_its_step() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("hello")]);
+        seed_touched(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            &["github.com/acme/a"],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), at(T2)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        assert_eq!(prompt["session"]["repos"], json!(["github.com/acme/a"]));
+
+        seed_touched(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            &["github.com/acme/b"],
+        );
+        let finding = finding_json(
+            "fact",
+            "Deploy day",
+            "on Mondays",
+            json!([quote_json(0, "hello", true)]),
+        );
+        let mut finding = finding;
+        finding["repo"] = json!("github.com/acme/b");
+        store
+            .submit_step(
+                step.job,
+                &step.lease,
+                &extract_json("summary", json!([finding])),
+                &settings,
+                at(T3),
+            )
+            .unwrap();
+
+        assert_eq!(record_scopes(&store), vec!["github.com/acme/a"]);
+    }
+
+    #[test]
+    fn disabled_session_honors_explicit_global() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some("github.com/acme/w"),
+            &[user("hello")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), at(T2)).unwrap();
+        assert_eq!(step.system, EXTRACT_SYSTEM);
+        let text: String = store
+            .conn
+            .query_row("SELECT progress FROM jobs WHERE id = ?1", [step.job], |row| row.get(0))
+            .unwrap();
+        let progress: Value = serde_json::from_str(&text).unwrap();
+        assert!(progress.get("offered").is_none(), "{progress}");
+
+        let mut explicit = finding_json(
+            "fact",
+            "Global fact",
+            "b1",
+            json!([quote_json(0, "hello", true)]),
+        );
+        explicit["repo"] = json!("global");
+        let mut unoffered = finding_json(
+            "fact",
+            "Other fact",
+            "b2",
+            json!([quote_json(0, "hello", true)]),
+        );
+        unoffered["repo"] = json!("github.com/acme/other");
+        let missing = finding_json(
+            "fact",
+            "Session fact",
+            "b3",
+            json!([quote_json(0, "hello", true)]),
+        );
+        let outcome = store
+            .submit_step(
+                step.job,
+                &step.lease,
+                &extract_json("summary", json!([explicit, unoffered, missing])),
+                &settings,
+                at(T3),
+            )
+            .unwrap();
+        assert_ne!(outcome.state, JobState::Failed, "{}", outcome.message);
+        loop {
+            let Some(next) = claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), at(T4))
+            else {
+                break;
+            };
+            if next.step != "judge" {
+                break;
+            }
+            let prompt: Value = serde_json::from_str(&next.prompt).unwrap();
+            let decisions: Vec<Value> = prompt["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|finding| {
+                    json!({"finding": finding["finding"], "relation": "new", "record": null})
+                })
+                .collect();
+            store
+                .submit_step(
+                    next.job,
+                    &next.lease,
+                    &json!({"decisions": decisions}).to_string(),
+                    &settings,
+                    at(T4),
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            record_scopes(&store),
+            vec![
+                "global".to_string(),
+                "github.com/acme/w".to_string(),
+                "github.com/acme/w".to_string(),
+            ]
+        );
     }
 
 }

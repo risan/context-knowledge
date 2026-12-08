@@ -36,6 +36,8 @@ struct RawFinding {
     #[serde(default)]
     links: Vec<RawLink>,
     quotes: Vec<RawQuote>,
+    #[serde(default)]
+    repo: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -189,7 +191,46 @@ fn build_finding(raw: RawFinding, part: &[PartTurn], scope: &str) -> Result<Opti
     }))
 }
 
+/// The default scope of a finding that names no usable `repo` (R7).
+pub fn default_scope(session_repo: Option<&str>, offered: &[String]) -> String {
+    match session_repo {
+        Some(repo) => repo.to_string(),
+        None if offered.len() == 1 => offered[0].clone(),
+        None => "global".to_string(),
+    }
+}
+
+fn resolved_scope(raw: &RawFinding, default_scope: &str, offered: Option<&[String]>) -> String {
+    let Some(offered) = offered else {
+        return default_scope.to_string();
+    };
+    match raw.repo.as_ref().and_then(Value::as_str) {
+        Some("global") => "global".to_string(),
+        Some(repo) if offered.iter().any(|known| known == repo) => repo.to_string(),
+        _ => default_scope.to_string(),
+    }
+}
+
 pub fn parse_extract(text: &str, part: &[PartTurn], scope: &str) -> Result<PartResult, String> {
+    parse_extract_inner(text, part, scope, None)
+}
+
+/// Parses an extract step's output against the exact offered list of that step.
+pub fn parse_extract_offered(
+    text: &str,
+    part: &[PartTurn],
+    default_scope: &str,
+    offered: &[String],
+) -> Result<PartResult, String> {
+    parse_extract_inner(text, part, default_scope, Some(offered))
+}
+
+fn parse_extract_inner(
+    text: &str,
+    part: &[PartTurn],
+    default_scope: &str,
+    offered: Option<&[String]>,
+) -> Result<PartResult, String> {
     let object = json_object_of(text)?;
     let summary = object
         .get("summary")
@@ -216,7 +257,8 @@ pub fn parse_extract(text: &str, part: &[PartTurn], scope: &str) -> Result<PartR
             invalid += 1;
             continue;
         };
-        match build_finding(raw, part, scope) {
+        let scope = resolved_scope(&raw, default_scope, offered);
+        match build_finding(raw, part, &scope) {
             Ok(Some(built)) => kept.push((index, built)),
             Ok(None) => rejected += 1,
             Err(_) => invalid += 1,
@@ -714,4 +756,75 @@ mod tests {
             assert!(error.starts_with("invalid judge output"), "{error}");
         }
     }
+    #[test]
+    fn repo_choice_table() {
+        let offered = vec![
+            "github.com/acme/a".to_string(),
+            "github.com/acme/b".to_string(),
+        ];
+        let default = default_scope(None, &offered);
+        assert_eq!(default, "global");
+        let mut item = good_finding();
+        let cases = [
+            (json!("github.com/acme/a"), "github.com/acme/a"),
+            (json!("global"), "global"),
+            (Value::Null, "global"),
+            (json!(1), "global"),
+            (json!(true), "global"),
+            (json!([]), "global"),
+            (json!({}), "global"),
+            (json!("not a repo"), "global"),
+            (json!("github.com/evil/x"), "global"),
+            (json!("Global"), "global"),
+        ];
+        for (repo, expected) in cases {
+            item["repo"] = repo;
+            let result = parse_extract_offered(
+                &doc("s", json!([item.clone()])),
+                &part(),
+                &default,
+                &offered,
+            )
+            .unwrap();
+            assert_eq!(result.findings.len(), 1);
+            assert_eq!(result.findings[0].content.scope, expected);
+            assert_eq!(result.invalid, 0);
+        }
+        item.as_object_mut().unwrap().remove("repo");
+        let result =
+            parse_extract_offered(&doc("s", json!([item])), &part(), &default, &offered).unwrap();
+        assert_eq!(result.findings[0].content.scope, "global");
+        assert_eq!(result.invalid, 0);
+    }
+
+    #[test]
+    fn default_scope_rule() {
+        assert_eq!(
+            default_scope(Some("github.com/acme/r"), &["x".to_string()]),
+            "github.com/acme/r"
+        );
+        assert_eq!(
+            default_scope(None, &["github.com/acme/a".to_string()]),
+            "github.com/acme/a"
+        );
+        assert_eq!(default_scope(None, &[]), "global");
+        assert_eq!(
+            default_scope(
+                None,
+                &["github.com/acme/a".to_string(), "github.com/acme/b".to_string()]
+            ),
+            "global"
+        );
+    }
+
+    #[test]
+    fn parse_extract_ignores_repo() {
+        let mut item = good_finding();
+        item["repo"] = json!("global");
+
+        let result = parse_extract(&doc("s", json!([item])), &part(), "github.com/acme/w").unwrap();
+
+        assert_eq!(result.findings[0].content.scope, "github.com/acme/w");
+    }
+
 }
