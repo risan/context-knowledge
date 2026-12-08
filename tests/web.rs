@@ -611,6 +611,61 @@ fn search_ranks_like_ck_search() {
     assert_eq!(&web_ids[..api_ids.len()], &api_ids[..]);
 }
 
+#[test]
+fn search_with_a_ready_model_ranks_and_labels_like_ck_search() {
+    let server = TestServer::start_with_config(&common::embedding::test_hash_config(&[
+        &["deploy", "ship", "release"],
+        &["widgets", "gadget"],
+    ]));
+    common::web::ensure_owner_password(&server);
+    seed(
+        &server,
+        "fact",
+        "Widgets deploys run on Mondays",
+        "Production deploys happen on Mondays",
+        "global",
+    );
+    seed(&server, "fact", "Ship gadget", "ship the gadget", "global");
+    seed(&server, "fact", "Unrelated", "nothing here", "global");
+    common::embedding::wait_embedded(&server);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let (status, body) = server.api(
+        "GET",
+        "/api/v1/search?q=ship%20gadget&all_repos=true&limit=50&semantic=true",
+        Some(server.token()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["fallback"], false);
+    let api_hits: Vec<(String, String)> = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["id"].as_str().unwrap().to_string(),
+                hit["match"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        api_hits.iter().any(|(_, kind)| kind == "semantic"),
+        "{body}"
+    );
+
+    let page = web.get("/records?q=ship+gadget&all_repos=true");
+    assert_eq!(page.status, 200);
+    let row = Regex::new(r#"href="/records/([0-9a-z]{10})".*?<td>([a-z]+)</td></tr>"#).unwrap();
+    let web_hits: Vec<(String, String)> = row
+        .captures_iter(&page.body)
+        .map(|captures| (captures[1].to_string(), captures[2].to_string()))
+        .collect();
+    assert_eq!(web_hits, api_hits, "{}", page.body);
+}
+
 fn content(kind: &str, title: &str, body: &str, scope: &str) -> RecordContent {
     RecordContent {
         kind: kind.to_string(),
