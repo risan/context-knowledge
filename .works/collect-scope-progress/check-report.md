@@ -8,9 +8,9 @@ Run: the real `ck` binary under a PTY against a local test server (`tests/collec
 Verify: 2 rounds, Claude Sonnet (qa-verifier lens) + Codex sol — "The fixes pass this scoped re-verification." (round 1: "The implementation delivers the planned production behavior; resolve the two Minor test issues before final sign-off.")
 
 ## Fixed
-- check commit 1 — PTY test scripts quote `"$CK"` as S8 specifies
-- check commit 2 — the four discovery tests assert the full count sequence `[1, 2]`
-- check commit 3 — both recorded under `## Changes after build` in plan.md
+- aae276a — PTY test scripts quote `"$CK"` as S8 specifies
+- 7534e04 — the four discovery tests assert the full count sequence `[1, 2]`
+- e4d34ca — both recorded under `## Changes after build` in plan.md
 
 ## Pushed back
 - none
