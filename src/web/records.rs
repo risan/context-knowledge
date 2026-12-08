@@ -32,6 +32,13 @@ fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// The list offset of a page, or None when it does not fit an SQLite offset.
+fn page_offset(page: usize) -> Option<usize> {
+    page.checked_sub(1)?
+        .checked_mul(50)
+        .filter(|offset| i64::try_from(*offset).is_ok())
+}
+
 pub async fn home() -> Response {
     Redirect::to("/records").into_response()
 }
@@ -112,7 +119,7 @@ pub async fn list(
         Some(text) => text
             .parse::<usize>()
             .ok()
-            .filter(|page| *page >= 1)
+            .filter(|page| *page >= 1 && page_offset(*page).is_some())
             .ok_or_else(|| {
                 WebError::new(StatusCode::BAD_REQUEST, "page must be a number from 1")
             })?,
@@ -123,7 +130,7 @@ pub async fn list(
         kind: kind.clone(),
         status,
     };
-    let offset = (page - 1) * 50;
+    let offset = page_offset(page).unwrap_or(0);
     let (mut rows, facets) = run_store(&state, move |store| {
         let rows = store.browse_records(&filter, 51, offset)?;
         let facets = store.browse_facets()?;

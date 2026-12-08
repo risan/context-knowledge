@@ -542,6 +542,19 @@ fn records_list_filters_by_repo_kind_and_status() {
 }
 
 #[test]
+fn list_page_beyond_any_offset_is_refused() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    for page in ["0", "x", "9223372036854775809", "18446744073709551615"] {
+        let response = web.get(&format!("/records?page={page}"));
+        assert_eq!(response.status, 400, "page {page}: {}", response.body);
+    }
+    assert_eq!(web.get("/records?page=2").status, 200);
+}
+
+#[test]
 fn search_ranks_like_ck_search() {
     let server = TestServer::start();
     seed(
