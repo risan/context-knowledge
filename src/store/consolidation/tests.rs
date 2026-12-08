@@ -4104,3 +4104,122 @@ fn a_group_behind_the_cursor_counts_against_the_settle_share() {
         assert!(!applier.works.contains_key(id), "{id} was loaded");
     }
 }
+
+/// On the server every claim and submit runs under the strict passage guard: a
+/// run's searches look up passages prepared outside the store lock (main's
+/// prepared-passage path), so a run must name its texts when one is missing.
+#[test]
+fn a_run_with_embeddings_ready_completes_through_the_prepared_path() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    let semantic = crate::embedding::Semantic::with_embedder(std::sync::Arc::new(
+        crate::embedding::test_hash::TestHash::new(&[]),
+    ));
+    store.set_semantic(std::sync::Arc::clone(&semantic));
+    loop {
+        match store.embed_pending(&semantic, 256).unwrap() {
+            crate::store::vectors::EmbedRun::Applied { read: 0, .. } => break,
+            crate::store::vectors::EmbedRun::Applied { .. } => continue,
+            _ => panic!("the embedder did not run"),
+        }
+    }
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let store = std::sync::Mutex::new(store);
+    let settings = settings();
+    let offers = offers();
+
+    let mut steps = Vec::new();
+    loop {
+        let claimed = crate::server::jobs::run_prepared(
+            &store,
+            None,
+            None,
+            |store, job| store.job_passages(job),
+            |store| store.claim_step("worker", &offers, &settings, now),
+        )
+        .unwrap();
+        let Some(step) = claimed else {
+            break;
+        };
+        let output = match step.step.as_str() {
+            "review" => ac1_review(&step.prompt),
+            "expand" | "answer" => "{}".to_string(),
+            other => panic!("unexpected step {other}"),
+        };
+        crate::server::jobs::run_prepared(
+            &store,
+            None,
+            Some(step.job),
+            |store, job| store.submit_passages(job, &step.lease, &output),
+            |store| store.submit_step(step.job, &step.lease, &output, &settings, now),
+        )
+        .unwrap();
+        steps.push(step.step);
+        assert!(steps.len() < 60, "the run did not converge");
+    }
+
+    let store = store.into_inner().unwrap();
+    assert_eq!(run_state(&store, run).0, "done");
+    // The expand step means the run's query was searched afterwards.
+    assert!(steps.contains(&"review".to_string()), "{steps:?}");
+    assert!(steps.contains(&"expand".to_string()), "{steps:?}");
+}
+
+#[test]
+fn a_bound_run_lists_the_passages_its_next_claim_searches() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    let semantic = crate::embedding::Semantic::with_embedder(std::sync::Arc::new(
+        crate::embedding::test_hash::TestHash::new(&[]),
+    ));
+    store.set_semantic(std::sync::Arc::clone(&semantic));
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let settings = settings();
+    let offers = offers();
+    for expected in ["review", "expand"] {
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(step.step, expected);
+        let output = match expected {
+            "review" => ac1_review(&step.prompt),
+            _ => "{}".to_string(),
+        };
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, now)
+            .unwrap();
+    }
+    let texts = store.job_passages(run).unwrap();
+    assert!(texts.contains(&crate::embedding::record_text("shipping frequency", "", "")));
+
+    semantic.prepare(run, &texts, None);
+    let claimed = {
+        let _guard = semantic.strict(&[run]);
+        store.claim_step("worker", &offers, &settings, now)
+    };
+
+    assert!(claimed.is_ok(), "{claimed:?}");
+}

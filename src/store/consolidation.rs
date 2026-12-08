@@ -1007,7 +1007,11 @@ pub(crate) fn claim_consolidation(
         }
         if progress.next_record < progress.records.len() {
             let start_record = progress.next_record;
-            if let Some(pack) = review_pack(conn, semantic, &mut progress, max_input_chars, now)? {
+            // A passage miss names this run, so the server prepares its texts
+            // outside the store lock and claims again.
+            let pack = review_pack(conn, semantic, &mut progress, max_input_chars, now)
+                .map_err(|error| error.in_job(row.id))?;
+            if let Some(pack) = pack {
                 progress.batch = Some(Batch {
                     kind: BatchKind::Review,
                     handles: pack.handles,
@@ -1078,7 +1082,8 @@ pub(crate) fn claim_consolidation(
             let mut work: Vec<(usize, Vec<StoredRecord>)> = Vec::new();
             let mut index = progress.next_answer;
             while index < progress.queries.len() && work.len() < MAX_BATCH_ITEMS {
-                let found = query_candidates(conn, semantic, &progress.queries[index])?;
+                let found = query_candidates(conn, semantic, &progress.queries[index])
+                    .map_err(|error| error.in_job(row.id))?;
                 if found.is_empty() {
                     if !progress.gaps.contains(&index) {
                         progress.gaps.push(index);
@@ -1272,6 +1277,31 @@ fn review_pack(
     }
 
     Ok(Some(pack))
+}
+
+/// The passage texts the next claims of a run search with: each record still to
+/// review, and each query still to answer with its phrasings. A run not bound yet
+/// lists nothing; the misses of its first claim name their texts one by one.
+pub(crate) fn run_passages(conn: &Connection, row: &JobRow) -> Result<Vec<String>, StoreError> {
+    let progress = progress_of(row)?;
+    let mut texts = Vec::new();
+    for id in progress.records.iter().skip(progress.next_record) {
+        if let Some(record) = load_record(conn, id, None)? {
+            let content = &record.state.content;
+            texts.push(crate::embedding::record_text(
+                &content.title,
+                &content.aliases.join("\n"),
+                &content.body,
+            ));
+        }
+    }
+    for query in progress.queries.iter().skip(progress.next_answer) {
+        for text in std::iter::once(&query.text).chain(query.phrasings.iter()) {
+            texts.push(crate::embedding::record_text(text, "", ""));
+        }
+    }
+
+    Ok(texts)
 }
 
 pub(crate) fn query_candidate_lists(

@@ -1839,6 +1839,10 @@ impl Store {
         let Some(row) = load_job(&self.conn, job)? else {
             return Ok(Vec::new());
         };
+        // A consolidation run searches with its records and queries.
+        if row.job_type == "consolidation" {
+            return crate::store::consolidation::run_passages(&self.conn, &row);
+        }
         // Only extraction progress holds findings; a correction embeds nothing.
         if row.job_type != "extraction" {
             return Ok(Vec::new());
