@@ -2671,3 +2671,90 @@ fn schedule_turned_on_after_a_start_gets_a_slot() {
     assert_eq!(next_at(&store, "consolidation"), Some(slot.clone()));
     assert_eq!(next_at(&store, "export"), Some(slot));
 }
+
+#[test]
+fn every_zero_result_query_is_expanded_and_answered_or_a_gap() {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+        &[(
+            "fact",
+            "Deploy cadence",
+            "Production deploys happen every Thursday.",
+        )],
+        at(T0),
+    );
+    let record = record_by_title(&store, "Deploy cadence");
+    // More queries than one batch holds, so expand and answer each need two.
+    for index in 0..25 {
+        store
+            .conn
+            .execute(
+                "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+                 VALUES (?1, NULL, 0, 0, 'laptop', ?2)",
+                params![format!("deploy question {index}"), T0],
+            )
+            .unwrap();
+    }
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let expanded: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let asked: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => "{}".to_string(),
+        "expand" => {
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let mut answers = Vec::new();
+            for query in message["queries"].as_array().cloned().unwrap_or_default() {
+                expanded
+                    .borrow_mut()
+                    .push(query["text"].as_str().unwrap().to_string());
+                answers.push(json!({"query": query["handle"], "searches": ["deploy cadence"]}));
+            }
+            json!({"queries": answers}).to_string()
+        }
+        "answer" => {
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let mut answers = Vec::new();
+            for query in message["queries"].as_array().cloned().unwrap_or_default() {
+                let text = query["text"].as_str().unwrap().to_string();
+                asked.borrow_mut().push(text.clone());
+                // Only the first query is answered; the model omits the rest.
+                if text == "deploy question 0" {
+                    let candidates = query["candidates"].as_array().cloned().unwrap();
+                    answers.push(json!({"query": query["handle"], "record": candidates[0]["handle"], "reason": "same topic"}));
+                }
+            }
+            json!({"answers": answers}).to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let all: BTreeSet<String> = (0..25).map(|index| format!("deploy question {index}")).collect();
+    let expanded = expanded.into_inner();
+    assert_eq!(expanded.len(), 25, "a query was expanded twice or never");
+    assert_eq!(expanded.into_iter().collect::<BTreeSet<_>>(), all);
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 25, "a query was asked twice or never");
+    assert_eq!(asked.into_iter().collect::<BTreeSet<_>>(), all);
+
+    let head = load_record(&store.conn, &record.id, None).unwrap().unwrap();
+    assert!(
+        head.state
+            .content
+            .aliases
+            .contains(&"deploy question 0".to_string())
+    );
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let gaps: BTreeSet<String> = report.gaps.iter().map(|gap| gap.query.clone()).collect();
+    assert_eq!(gaps.len(), 24);
+    assert!(!gaps.contains("deploy question 0"));
+}

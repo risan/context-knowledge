@@ -1120,7 +1120,6 @@ pub(crate) fn claim_consolidation(
 
                 return Ok(Some(ClaimAttempt::Claimed(Box::new(step))));
             }
-            progress.next_answer = progress.queries.len();
             continue;
         }
 
@@ -2227,6 +2226,16 @@ fn apply_run(
         working.op("alias", &answer.reason, evidence);
     }
 
+    // Every query without an answer is a gap, so the watermark never passes
+    // a query that was not answered (one the model skipped, or one that did
+    // not fit a batch).
+    let answered: HashSet<usize> = progress.answers.iter().map(|answer| answer.query).collect();
+    for index in 0..progress.queries.len() {
+        if !answered.contains(&index) && !applier.gaps.contains(&index) {
+            applier.gaps.push(index);
+        }
+    }
+
     // 10. Usage clock.
     let generation: i64 = conn.query_row(
         "SELECT generation FROM usage_state WHERE id = 1",
@@ -2736,6 +2745,13 @@ impl Store {
     }
 }
 
+fn batch_queries(batch: &Batch) -> impl Iterator<Item = usize> + '_ {
+    batch.items.iter().filter_map(|item| match item.input {
+        ItemInput::Query(index) => Some(index),
+        ItemInput::Record(_) => None,
+    })
+}
+
 pub(crate) fn submit_consolidation(
     conn: &Connection,
     row: &mut JobRow,
@@ -2780,7 +2796,11 @@ pub(crate) fn submit_consolidation(
                     query.phrasings = searches;
                 }
             }
-            progress.next_expand = progress.queries.len();
+            // Past this batch only: a query the model gave no searches is not
+            // asked again, and later queries get their own batch.
+            if let Some(last) = batch_queries(&batch).max() {
+                progress.next_expand = progress.next_expand.max(last + 1);
+            }
         }),
         BatchKind::Answer => parse_answer(output, &batch).map(|answers| {
             for (index, base, reason) in answers {
@@ -2797,7 +2817,6 @@ pub(crate) fn submit_consolidation(
                     }
                 }
             }
-            progress.next_answer = progress.queries.len();
         }),
     };
 
