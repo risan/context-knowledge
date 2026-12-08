@@ -827,6 +827,8 @@ Fixes made at check:
 - C4 review packing: records are packed first and summaries are added in the room they leave, so a record that fits an empty batch is never skipped for the summaries.
 - D6/D13 recompute: when a stale answer rewinds `next_answer`, the earlier answers and gaps of every query from there on are dropped, so each query keeps one decision.
 - D7/D16: a change's `to_fingerprint` is taken from the version actually stored (after `write_version_tx` normalizes times and text), for consolidation and repo-check changes alike.
+- C5 verify: a supported or contradicted verdict whose reason is missing or blank after trimming counts as unknown, so it changes nothing (R4).
+- C8/D21: `RunReportView` carries `sweeps_unfinished`; `ck consolidate report --json`, the CLI report and the web run page show it (CLI and web as one line only when non-empty); `ck status` is unchanged.
 
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
