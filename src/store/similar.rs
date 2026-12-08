@@ -235,14 +235,16 @@ pub fn job_candidates(
         let rows = statement.query_map(params![expression, index as i64], |row| {
             row.get::<_, i64>(0)
         })?;
+        let mut same_scope_rows = 0;
         for row in rows {
-            if keyword.len() >= limit {
+            if same_scope_rows >= limit {
                 break;
             }
             let earlier = usize::try_from(row?).unwrap_or(usize::MAX);
             if findings[earlier].content.scope != finding.content.scope {
                 continue;
             }
+            same_scope_rows += 1;
             if seen.insert(earlier) {
                 keyword.push(earlier);
             }

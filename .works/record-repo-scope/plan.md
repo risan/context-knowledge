@@ -824,6 +824,9 @@ the code enforces this order.
 | Must not change: migrations in order, `user_version == MIGRATIONS.len()`, client state kept (`records.rs:1142-1151`) | S6, S7 |
 | Must not change: settle uses `sessions.updated_at` (`jobs.rs:1290-1305`) | S7, S10 (`settled_session_gets_one_job`, `unsettled_session_waits`, `metadata_only_upload_keeps_the_settle`) |
 
+## Changes after build
+- check: `similar::job_candidates` counts the keyword `limit` over same-scope rows before the `seen` check (D12 wording), so single-scope sessions keep today's keyword window.
+
 ## Review round 1 — 2026-12-09
 - Accepted (Major): substring `survives` let a duplicate of a redacted path elsewhere in the call rescue it. D1 now counts a call only when cleaning left its whole turn text unchanged; `survives` removed; S8 adds `calls_count_only_when_cleaning_left_them_unchanged` and the duplicate-text case (`k2`) to the AC2 test.
 - Accepted (Major): quote removal made valid tokens like `/x/"my repo"/f` absent verbatim. Fixed by the same D1 change (no substring check); S2 lexer test and the AC1 integration test (`q repo`) cover quotes inside a token.
