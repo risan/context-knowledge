@@ -61,3 +61,16 @@ Deviations:
   string appears even on login/error. The intent — no marked section — is kept.
 - The diff/edit crumb assertion checks the full breadcrumb (Records / link to
   the record / diff or edit) that the markup contract specifies.
+
+## S4 — Records list toolbar and table [AC4, R3]
+
+Files:
+- `src/web/view.rs`: `list_page` per the markup contract; new `count_text`.
+- `tests/web.rs`: new helpers `between` and `escaped`; tests
+  `records_toolbar_holds_the_two_sibling_get_forms`,
+  `list_rows_link_titles_and_keep_the_full_text_in_title`,
+  `list_shows_how_many_rows_and_which_page` (new).
+
+Existing tests changed: none.
+
+Deviations: none.

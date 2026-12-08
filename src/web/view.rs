@@ -258,63 +258,80 @@ fn match_text(kind: &MatchKind) -> &'static str {
     }
 }
 
+fn count_text(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
 pub fn list_page(_session: &WebSession, state: &ListState<'_>) -> Markup {
+    let count = match state.hits {
+        Some(hits) => count_text(hits.len(), "result"),
+        None => format!(
+            "{} · page {}",
+            count_text(state.rows.len(), "record"),
+            state.page
+        ),
+    };
+
     html! {
         h1 { "Records" }
-        form method="get" action="/records" class="filters" {
-            label {
-                "Search"
-                input type="search" name="q" value=(state.q.unwrap_or(""));
+        div class="toolbar" {
+            form method="get" action="/records" class="row" {
+                input type="search" name="q" value=(state.q.unwrap_or("")) placeholder="Search records" aria-label="Search";
+                // The repository chosen in the filter form below scopes the search too.
+                @if let Some(scope) = state.scope {
+                    input type="hidden" name="scope" value=(scope);
+                }
+                label {
+                    input type="checkbox" name="all_repos" value="true" checked[state.all_repos];
+                    " all repositories"
+                }
+                label {
+                    input type="checkbox" name="history" value="true" checked[state.history];
+                    " include history"
+                }
+                button type="submit" class="primary" { "Search" }
             }
-            // The repository chosen in the filter form below scopes the search too.
-            @if let Some(scope) = state.scope {
-                input type="hidden" name="scope" value=(scope);
-            }
-            label {
-                input type="checkbox" name="all_repos" value="true" checked[state.all_repos];
-                " all repositories"
-            }
-            label {
-                input type="checkbox" name="history" value="true" checked[state.history];
-                " include history"
-            }
-            button type="submit" { "Search" }
-        }
-        form method="get" action="/records" class="filters" {
-            label {
-                "Repository"
-                select name="scope" {
-                    option value="" { "any scope" }
-                    @for (scope, count) in &state.facets.scopes {
-                        option value=(scope) selected[state.scope == Some(scope.as_str())] {
-                            (scope) " (" (count) ")"
+            form method="get" action="/records" class="row" {
+                label {
+                    "Repository"
+                    select name="scope" {
+                        option value="" { "any scope" }
+                        @for (scope, count) in &state.facets.scopes {
+                            option value=(scope) selected[state.scope == Some(scope.as_str())] {
+                                (scope) " (" (count) ")"
+                            }
                         }
                     }
                 }
-            }
-            label {
-                "Kind"
-                select name="kind" {
-                    option value="" { "any kind" }
-                    @for (kind, count) in &state.facets.kinds {
-                        option value=(kind) selected[state.kind == Some(kind.as_str())] {
-                            (kind) " (" (count) ")"
+                label {
+                    "Kind"
+                    select name="kind" {
+                        option value="" { "any kind" }
+                        @for (kind, count) in &state.facets.kinds {
+                            option value=(kind) selected[state.kind == Some(kind.as_str())] {
+                                (kind) " (" (count) ")"
+                            }
                         }
                     }
                 }
-            }
-            label {
-                "Status"
-                select name="status" {
-                    option value="" { "any status" }
-                    @for status in Status::ALL {
-                        option value=(status.as_str()) selected[state.status == Some(status)] {
-                            (status.as_str())
+                label {
+                    "Status"
+                    select name="status" {
+                        option value="" { "any status" }
+                        @for status in Status::ALL {
+                            option value=(status.as_str()) selected[state.status == Some(status)] {
+                                (status.as_str())
+                            }
                         }
                     }
                 }
+                button type="submit" { "Filter" }
             }
-            button type="submit" { "Filter" }
+            span class="count" { (count) }
         }
         @if let Some(text) = state.keyword_only {
             p class="notice" { (text) }
@@ -323,19 +340,23 @@ pub fn list_page(_session: &WebSession, state: &ListState<'_>) -> Markup {
             @if hits.is_empty() {
                 p { "No results." }
             } @else {
-                table {
-                    thead {
-                        tr { th { "ID" } th { "Status" } th { "Scope" } th { "Title" } th { "Snippet" } th { "Match" } }
-                    }
-                    tbody {
-                        @for hit in hits {
-                            tr {
-                                td { a href=(format!("/records/{}", hit.id)) { (hit.id) } }
-                                td { (status_span(hit.status)) }
-                                td { (hit.scope) }
-                                td { (hit.title) }
-                                td { (hit.snippet) }
-                                td { (match_text(&hit.match_kind)) }
+                div class="panel" {
+                    table class="list" {
+                        thead {
+                            tr { th { "ID" } th { "Status" } th { "Scope" } th { "Title" } th { "Snippet" } th { "Match" } }
+                        }
+                        tbody {
+                            @for hit in hits {
+                                tr {
+                                    td { a href=(format!("/records/{}", hit.id)) { (hit.id) } }
+                                    td { (status_span(hit.status)) }
+                                    td { (hit.scope) }
+                                    td title=(hit.title) {
+                                        a href=(format!("/records/{}", hit.id)) { (hit.title) }
+                                    }
+                                    td title=(hit.snippet) { (hit.snippet) }
+                                    td { (match_text(&hit.match_kind)) }
+                                }
                             }
                         }
                     }
@@ -345,19 +366,23 @@ pub fn list_page(_session: &WebSession, state: &ListState<'_>) -> Markup {
             @if state.rows.is_empty() {
                 p { "No records." }
             } @else {
-                table {
-                    thead {
-                        tr { th { "ID" } th { "Status" } th { "Scope" } th { "Kind" } th { "Title" } th { "Updated" } }
-                    }
-                    tbody {
-                        @for row in state.rows {
-                            tr {
-                                td { a href=(format!("/records/{}", row.id)) { (row.id) } }
-                                td { (status_span(row.status)) }
-                                td { (row.scope) }
-                                td { (row.kind) }
-                                td { (row.title) }
-                                td { (row.updated_at) }
+                div class="panel" {
+                    table class="list" {
+                        thead {
+                            tr { th { "ID" } th { "Status" } th { "Scope" } th { "Kind" } th { "Title" } th { "Updated" } }
+                        }
+                        tbody {
+                            @for row in state.rows {
+                                tr {
+                                    td { a href=(format!("/records/{}", row.id)) { (row.id) } }
+                                    td { (status_span(row.status)) }
+                                    td { (row.scope) }
+                                    td { (row.kind) }
+                                    td title=(row.title) {
+                                        a href=(format!("/records/{}", row.id)) { (row.title) }
+                                    }
+                                    td { (row.updated_at) }
+                                }
                             }
                         }
                     }

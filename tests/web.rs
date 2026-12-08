@@ -244,6 +244,26 @@ fn url_with(pairs: &[(&str, &str)]) -> String {
     format!("/records?{}", serde_urlencoded::to_string(pairs).unwrap())
 }
 
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("no {start:?} in {text}"))
+        + start.len();
+    let to = text[from..]
+        .find(end)
+        .unwrap_or_else(|| panic!("no {end:?} after {start:?} in {text}"))
+        + from;
+
+    &text[from..to]
+}
+
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 #[test]
 fn every_web_route_requires_a_session_and_changes_nothing() {
     let server = TestServer::start();
@@ -701,6 +721,162 @@ fn login_and_error_pages_have_no_top_bar() {
         assert!(!page.body.contains("aria-current="), "{}", page.body);
         assert!(!page.body.contains(r#"action="/logout""#), "{}", page.body);
     }
+}
+
+#[test]
+fn records_toolbar_holds_the_two_sibling_get_forms() {
+    let server = TestServer::start();
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get("/records?scope=github.com/a/b");
+    assert_eq!(page.status, 200);
+    let toolbar = between(&page.body, "<div class=\"toolbar\">", "</div>");
+    assert_eq!(
+        toolbar
+            .matches("<form method=\"get\" action=\"/records\"")
+            .count(),
+        2,
+        "{toolbar}"
+    );
+
+    let first_start = toolbar.find("<form").unwrap();
+    let first_end = toolbar[first_start..].find("</form>").unwrap() + first_start;
+    let first = &toolbar[first_start..first_end];
+    assert_eq!(first.matches("<form").count(), 1, "{first}");
+    for needed in [
+        "name=\"q\"",
+        "name=\"all_repos\"",
+        "name=\"history\"",
+        "<input type=\"hidden\" name=\"scope\" value=\"github.com/a/b\">",
+        ">Search</button>",
+    ] {
+        assert!(first.contains(needed), "missing {needed:?} in {first}");
+    }
+    assert!(!first.contains("name=\"kind\""), "{first}");
+    assert!(!first.contains("name=\"status\""), "{first}");
+
+    let rest = &toolbar[first_end + "</form>".len()..];
+    let second_start = rest.find("<form").unwrap();
+    let second_end = rest[second_start..].find("</form>").unwrap() + second_start;
+    let second = &rest[second_start..second_end];
+    for needed in [
+        "<select name=\"scope\">",
+        "<select name=\"kind\">",
+        "<select name=\"status\">",
+        ">Filter</button>",
+    ] {
+        assert!(second.contains(needed), "missing {needed:?} in {second}");
+    }
+    assert!(!second.contains("name=\"q\""), "{second}");
+}
+
+#[test]
+fn list_rows_link_titles_and_keep_the_full_text_in_title() {
+    let server = TestServer::start();
+    let tail = "a".repeat(150);
+    let title = format!("Deploy \"blue\" <green> & co — {tail}");
+    let id = create(
+        &server,
+        "fact",
+        &title,
+        "deploy \"quoted\" <b> text\nsecond line",
+        "global",
+    );
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let escaped_title = escaped(&title);
+    let title_cell = format!("<td title=\"{escaped_title}\"><a href=\"/records/{id}\">{escaped_title}</a></td>");
+
+    let browse = web.get("/records");
+    assert_eq!(browse.status, 200);
+    assert!(browse.body.contains(&title_cell), "{}", browse.body);
+    assert_eq!(
+        browse.body.matches(&format!("href=\"/records/{id}\"")).count(),
+        2,
+        "{}",
+        browse.body
+    );
+    assert!(!browse.body.contains("<green>"), "{}", browse.body);
+
+    let (status, body) = server.api(
+        "GET",
+        "/api/v1/search?q=deploy&all_repos=true&limit=50&semantic=true",
+        Some(server.token()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let snippet = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["id"] == id)
+        .unwrap_or_else(|| panic!("no hit for {id} in {body}"))["snippet"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let escaped_snippet = escaped(&snippet);
+
+    let search = web.get("/records?q=deploy&all_repos=true");
+    assert_eq!(search.status, 200);
+    assert!(search.body.contains(&title_cell), "{}", search.body);
+    assert!(
+        search
+            .body
+            .contains(&format!("<td title=\"{escaped_snippet}\">{escaped_snippet}</td>")),
+        "{}",
+        search.body
+    );
+    assert!(!search.body.contains("<green>"), "{}", search.body);
+}
+
+#[test]
+fn list_shows_how_many_rows_and_which_page() {
+    let server = TestServer::start();
+    for title in ["Deploy A", "Deploy B", "Deploy C"] {
+        create(&server, "fact", title, "deploy notes", "global");
+    }
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let first = web.get("/records");
+    assert_eq!(first.status, 200);
+    assert!(
+        first
+            .body
+            .contains("<span class=\"count\">3 records · page 1</span>"),
+        "{}",
+        first.body
+    );
+
+    let second = web.get("/records?page=2");
+    assert_eq!(second.status, 200);
+    assert!(
+        second.body.contains("0 records · page 2"),
+        "{}",
+        second.body
+    );
+    assert!(second.body.contains(">Previous</a>"), "{}", second.body);
+
+    let (status, body) = server.api(
+        "GET",
+        "/api/v1/search?q=deploy&all_repos=true&limit=50&semantic=true",
+        Some(server.token()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    let count = response["results"].as_array().unwrap().len();
+    let search = web.get("/records?q=deploy&all_repos=true");
+    assert!(
+        search
+            .body
+            .contains(&format!("<span class=\"count\">{count} results</span>")),
+        "{}",
+        search.body
+    );
+    assert!(!search.body.contains("class=\"pager\""), "{}", search.body);
 }
 
 #[test]
