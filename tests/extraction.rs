@@ -9,8 +9,8 @@ use common::provider::{
     FakeProvider, deepseek_config, extract_json, finding_json, judge_json, quote_json, seed_session,
 };
 use common::sessions::{
-    CollectHome, FixtureTurn, append_claude, claude_session, codex_session, omp_session,
-    opencode_db, opencode_session,
+    CollectHome, FixtureTurn, append_claude, claude_session, codex_session, forget_touched,
+    omp_session, opencode_db, opencode_session,
 };
 use common::{TestServer, run_with_timeout, wait_until};
 use jiff::Timestamp;
@@ -688,7 +688,7 @@ fn appended_turns_update_one_summary_without_duplicate_findings() {
 
 #[test]
 fn retention_deletes_old_turns_and_keeps_quotes() {
-    let server = TestServer::start_with_config("[jobs]\nsettle_minutes = 0\npoll_secs = 1\n");
+    let mut server = TestServer::start_with_config("[jobs]\nsettle_minutes = 0\npoll_secs = 1\n");
     seed_session(
         &mut server.store(),
         Harness::Claude,
@@ -798,4 +798,229 @@ fn home_get(server: &TestServer, id: &str) -> String {
     assert_eq!(output.status.code(), Some(0));
 
     String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn three_scope_answer() -> String {
+    extract_json(
+        "Deploys.",
+        json!([
+            finding_json(
+                "decision",
+                "Widgets deploys run on Mondays",
+                "Widgets deploys run on Mondays.",
+                json!([quote_json(0, "widgets deploys run on mondays", true)])
+            ),
+            finding_json(
+                "decision",
+                "Billing deploys run on Tuesdays",
+                "Billing deploys run on Tuesdays.",
+                json!([quote_json(0, "billing deploys run on tuesdays", true)])
+            ),
+            finding_json(
+                "preference",
+                "Deploys use the shared tool",
+                "Everyone deploys with the shared tool.",
+                json!([quote_json(0, "everyone deploys with the shared tool", true)])
+            ),
+        ]),
+    )
+}
+
+fn two_repo_session(home: &CollectHome) -> (std::path::PathBuf, std::path::PathBuf) {
+    let code = home.work_dir("code");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    let b = home.repo("code/b", "git@github.com:acme/b.git");
+    claude_session(
+        home.home(),
+        code.to_str().unwrap(),
+        "multi-1",
+        at(T1),
+        &[
+            FixtureTurn::User(
+                "One: alpha deploys happen on Mondays. Two: beta deploys happen on Tuesdays. Three: we use trunk-based development.",
+            ),
+            FixtureTurn::ToolCall(
+                "Read",
+                json!({"file_path": a.join("README.md").display().to_string()}),
+            ),
+            FixtureTurn::ToolCall("Bash", json!({"command": "cd b && make"})),
+        ],
+    );
+
+    (a, b)
+}
+
+fn reply_with_three_repos() -> String {
+    let mut findings = vec![
+        finding_json(
+            "fact",
+            "Alpha deploys on Mondays",
+            "Alpha deploys happen on Mondays.",
+            json!([quote_json(0, "alpha deploys happen on Mondays", true)]),
+        ),
+        finding_json(
+            "fact",
+            "Beta deploys on Tuesdays",
+            "Beta deploys happen on Tuesdays.",
+            json!([quote_json(0, "beta deploys happen on Tuesdays", true)]),
+        ),
+        finding_json(
+            "fact",
+            "Trunk-based deploys",
+            "The team uses trunk-based development.",
+            json!([quote_json(0, "we use trunk-based development", true)]),
+        ),
+    ];
+    findings[0]["repo"] = json!("github.com/acme/a");
+    findings[1]["repo"] = json!("github.com/acme/b");
+    findings[2]["repo"] = json!("global");
+
+    extract_json("Three facts.", json!(findings))
+}
+
+fn scoped_ids(server: &TestServer) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id, scope FROM records ORDER BY seq")
+        .unwrap();
+
+    statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+#[test]
+fn multi_repo_session_files_records_under_their_repos() {
+    let fake = FakeProvider::start();
+    fake.on_judge_all_new();
+    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| reply_with_three_repos());
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    let home = CollectHome::new();
+    let (a, _b) = two_repo_session(&home);
+
+    let collect = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(collect.status.code(), Some(0));
+    wait_summaries(&server, 1);
+
+    let ids = scoped_ids(&server);
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    let a_id = ids
+        .iter()
+        .find(|(_, scope)| scope == "github.com/acme/a")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    let b_id = ids
+        .iter()
+        .find(|(_, scope)| scope == "github.com/acme/b")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    let global_id = ids
+        .iter()
+        .find(|(_, scope)| scope == "global")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+
+    let offered: Vec<Vec<String>> = fake
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.body["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains(ck::extract::prompt::EXTRACT_MARKER)
+        })
+        .map(|request| {
+            let user: Value =
+                serde_json::from_str(request.body["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            user["session"]["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|repo| repo.as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        offered.first().unwrap(),
+        &vec![
+            "github.com/acme/a".to_string(),
+            "github.com/acme/b".to_string()
+        ]
+    );
+
+    let found = ck_in(&home, &server, &a, &["search", "deploys"]);
+    assert_eq!(found.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&found.stdout);
+    assert!(text.contains(&a_id), "{text}");
+    assert!(text.contains(&global_id), "{text}");
+    assert!(!text.contains(&b_id), "{text}");
+}
+
+fn assert_backfilled(server: &TestServer) {
+    let ids = scoped_ids(server);
+    let mut scopes: Vec<&str> = ids.iter().map(|(_, scope)| scope.as_str()).collect();
+    scopes.sort();
+    assert_eq!(
+        scopes,
+        vec!["github.com/acme/a", "github.com/acme/b", "global"]
+    );
+}
+
+#[test]
+fn backfilled_repos_reach_a_job_queued_before_the_backfill() {
+    let fake = FakeProvider::start();
+    fake.on_judge_all_new();
+    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| reply_with_three_repos());
+    let mut server = TestServer::start_with_config("[jobs]\nsettle_minutes = 0\npoll_secs = 1\n");
+    let home = CollectHome::new();
+    two_repo_session(&home);
+
+    let collect = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(collect.status.code(), Some(0));
+    forget_touched(&home, &server);
+    wait_until(40, "a queued extraction job", || {
+        count(&server, "jobs") >= 1
+    });
+    let collect = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(collect.status.code(), Some(0));
+
+    std::fs::write(
+        server.root().join("config/ck/server.toml"),
+        deepseek_config(&fake, ""),
+    )
+    .unwrap();
+    server.restart();
+    wait_summaries(&server, 1);
+
+    assert_backfilled(&server);
+}
+
+#[test]
+fn backfilled_repos_reach_the_first_extraction() {
+    let fake = FakeProvider::start();
+    fake.on_judge_all_new();
+    fake.on_with(ck::extract::prompt::EXTRACT_MARKER, |_| reply_with_three_repos());
+    let mut server = TestServer::start_with_config("[jobs]\nsettle_minutes = 600\npoll_secs = 1\n");
+    let home = CollectHome::new();
+    two_repo_session(&home);
+
+    let collect = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(collect.status.code(), Some(0));
+    forget_touched(&home, &server);
+    let collect = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(collect.status.code(), Some(0));
+    assert_eq!(count(&server, "jobs"), 0);
+
+    std::fs::write(
+        server.root().join("config/ck/server.toml"),
+        deepseek_config(&fake, ""),
+    )
+    .unwrap();
+    server.restart();
+    wait_summaries(&server, 1);
+
+    assert_backfilled(&server);
 }

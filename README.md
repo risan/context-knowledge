@@ -380,6 +380,12 @@ passwords in URLs and connection strings — are replaced by markers such as
 `[redacted password]` before anything is uploaded. The filter runs on every
 turn, including tool inputs, before the upload request is built.
 
+Collection also sends the identities of the repositories its tool calls touched
+(for example `github.com/acme/widgets`), never the file system paths those calls
+used. An identity that matches `exclude`, or whose filesystem path is excluded,
+is never sent, and content removed by `<private>` or by secret redaction never
+contributes an identity.
+
 ### When a harness changes
 
 Collection knows the newest session format of each harness (Claude Code major 2,

@@ -197,8 +197,11 @@ The collector uploads sessions over three routes; they have no CLI form and
 sit behind the same device-token check as every other route.
 
 - `POST /api/v1/sessions` takes a `SessionUpload`:
-  `{"harness":"claude","session":"<native id>","parent":null,"cwd":"/work/repo","repo":"github.com/acme/widgets","started_at":"2026-12-08T10:00:00Z","first_turn":0,"turns":[{"author":"user","at":"2026-12-08T10:00:01Z","text":"hi"}]}`
-  and answers `{"turn_count":2,"accepted":2}`.
+  `{"harness":"claude","session":"<native id>","parent":null,"cwd":"/work/repo","repo":"github.com/acme/widgets","started_at":"2026-12-08T10:00:00Z","first_turn":0,"turns":[{"author":"user","at":"2026-12-08T10:00:01Z","text":"hi"}],"touched_repos":["github.com/acme/widgets","github.com/acme/billing"]}`
+  and answers `{"turn_count":2,"accepted":2}`. `touched_repos` is optional: a
+  list of at most 20 repository identities the session's tool calls touched. Each
+  entry is canonicalised like `repo` and the server keeps the union of every
+  accepted list in first-accepted order.
 - `GET /api/v1/sessions?pending=true&limit=100` lists `{"sessions":[...]}`
   with each session's `harness`, `session`, `parent`, `device`, `cwd`, `repo`,
   `started_at`, `turn_count`, `extracted_turns` and `updated_at`.
