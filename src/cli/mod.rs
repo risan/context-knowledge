@@ -101,6 +101,11 @@ pub enum Command {
         link_type: String,
         target: String,
     },
+    Flag {
+        id: String,
+        #[arg(long)]
+        note: String,
+    },
     Edit {
         id: String,
     },
@@ -364,6 +369,9 @@ pub fn run() -> ExitCode {
             link_type,
             target,
         } => with_client(|client| write_commands::link(client, &id, &link_type, &target)),
+        Command::Flag { id, note } => {
+            with_client(|client| write_commands::flag(client, &id, &note))
+        }
         Command::Edit { id } => with_client(|client| edit::edit(client, &id)),
         Command::Collect { history, dry_run } => collect_commands::collect(history, dry_run),
         Command::Setup { server } => collect_commands::setup(server),

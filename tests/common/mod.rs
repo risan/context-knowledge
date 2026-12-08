@@ -3,6 +3,7 @@
 pub mod embedding;
 pub mod provider;
 pub mod sessions;
+pub mod web;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;

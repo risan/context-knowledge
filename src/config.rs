@@ -1402,6 +1402,7 @@ pub fn parse_providers(
 #[serde(deny_unknown_fields)]
 struct RawJobSettings {
     extraction: Option<String>,
+    correction: Option<String>,
     settle_minutes: Option<i64>,
     poll_secs: Option<u64>,
     step_timeout_secs: Option<u64>,
@@ -1422,6 +1423,15 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
             ));
         }
         settings.routes.insert("extraction".to_string(), route);
+    }
+    if let Some(route) = raw.correction {
+        if !valid_provider_name(&route) {
+            return Err(format!(
+                "invalid [jobs] correction in {}: {route:?} is not a provider name",
+                path.display()
+            ));
+        }
+        settings.routes.insert("correction".to_string(), route);
     }
     if let Some(settle) = raw.settle_minutes {
         if !(0..=10_080).contains(&settle) {
@@ -1751,6 +1761,20 @@ mod provider_tests {
             config.jobs.routes.get("extraction").map(String::as_str),
             Some("claude")
         );
+    }
+
+    #[test]
+    fn jobs_correction_route_is_parsed() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "[jobs]\ncorrection = \"fake\"\n").unwrap();
+
+        assert_eq!(
+            config.jobs.routes.get("correction").map(String::as_str),
+            Some("fake")
+        );
+
+        let error = server(temp.path(), "[jobs]\ncorrections = \"fake\"\n").unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     #[test]

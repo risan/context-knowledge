@@ -138,9 +138,11 @@ Each result:
   `version`, `title`, `body`, `status`, `scope`, `valid_from`, `valid_until`
   and `sources`.
 - `created_at`, `updated_at` — the record's first and last change.
-- `updated_by` — the last change: `device` (`null` for a server-side change),
-  `action` (`add`, `edit`, `confirm`, `restore`, `link` or `extract`) and
-  `restored_from` (the restored version on a restore, else `null`).
+- `updated_by` — the last change: `device` (`null` for a server-side change,
+  `@web` for a change the owner made in the web view), `action` (`add`, `edit`,
+  `confirm`, `restore`, `link`, `extract` or `correct`) and `restored_from` (the
+  restored version on a restore, else `null`). A `correct` change is a
+  correction job's new version, always with device `null`.
 
 ### Source objects
 
@@ -207,7 +209,8 @@ other route.
 - `POST /api/v1/jobs/claim` takes `{"providers":[{"name":"deepseek","max_input_chars":150000}]}`
   (1 to 16 offers) and answers `{"step":{...}}`, or `{"step":null}` when no
   job is claimable. The step has `job`, `lease`, `job_type`, `step`
-  (`extract` or `judge`), `provider`, `timeout_secs`, `system` and `prompt`.
+  (`extract`, `judge` or `correct`), `provider`, `timeout_secs`, `system` and
+  `prompt`.
 - `POST /api/v1/jobs/{id}/result` takes `{"lease":"<lease>","output":"<model text>"}`
   and answers a `StepOutcome`. An output above 1 MiB fails the job, not the
   request.
@@ -224,12 +227,14 @@ A `StepOutcome` is `{"job":12,"state":"done","step":"extract","message":"done: 2
 A `JobView` is:
 
 ```json
-{"id":12,"job_type":"extraction","state":"pending","step":"extract","harness":"claude","session":"ses_1","from_turn":0,"to_turn":8,"attempts":1,"failures":0,"last_error":null,"retry_at":null,"worker":"@server","provider":"deepseek","route":"deepseek","created_at":"2026-12-08T10:02:00Z","updated_at":"2026-12-08T10:02:00Z","finished_at":null}
+{"id":12,"job_type":"extraction","state":"pending","step":"extract","harness":"claude","session":"ses_1","record":null,"from_turn":0,"to_turn":8,"attempts":1,"failures":0,"last_error":null,"retry_at":null,"worker":"@server","provider":"deepseek","route":"deepseek","created_at":"2026-12-08T10:02:00Z","updated_at":"2026-12-08T10:02:00Z","finished_at":null}
 ```
 
 - `id`, `job_type`, `state`, `step` — the job and its next step.
 - `harness`, `session`, `from_turn`, `to_turn` — the session range it
   extracts, or `null` for a job without a session.
+- `record` — the record a `correction` job corrects, or `null`; `ck status`
+  prints `record <id>` in place of the harness and session for such a job.
 - `attempts`, `failures` — claims so far and consecutive failed steps.
 - `last_error` — the last failure's message, or `null`.
 - `retry_at` — when an automatic retry runs, or `null`.
@@ -237,3 +242,18 @@ A `JobView` is:
 - `route` — the provider name configured for this job type, or `null`.
 - `created_at`, `updated_at`, `finished_at` — the job's first, last and
   finishing times.
+
+## Flag API (HTTP only)
+
+`ck flag` has one HTTP route for an agent that wants a correction without the
+web view. It sits behind the same device-token check as every other route.
+
+- `POST /api/v1/records/{id}/flag` takes a `FlagRequest`:
+  `{"base_version":2,"note":"the port is 8080, not 8000"}` and answers
+  `201 {"job":{...}}` with the queued correction `JobView`.
+- `base_version` is the version the agent read; a stale one answers `409` with
+  `version_conflict`. An unknown record answers `404`; a missing or empty note
+  answers `400`.
+- The job marks the whole record, title and every body line. Its corrected
+  version is always `unverified` and gains a `client` source for the calling
+  device.

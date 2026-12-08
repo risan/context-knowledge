@@ -192,6 +192,7 @@ pub enum Action {
     Restore,
     Link,
     Extract,
+    Correct,
 }
 
 impl Action {
@@ -203,6 +204,7 @@ impl Action {
             Action::Restore => "restore",
             Action::Link => "link",
             Action::Extract => "extract",
+            Action::Correct => "correct",
         }
     }
 
@@ -214,6 +216,7 @@ impl Action {
             "restore" => Some(Action::Restore),
             "link" => Some(Action::Link),
             "extract" => Some(Action::Extract),
+            "correct" => Some(Action::Correct),
             _ => None,
         }
     }
@@ -404,6 +407,21 @@ impl RecordState {
         }
     }
 
+    pub fn owner_edit(&self, content: RecordContent, now: Timestamp) -> RecordState {
+        let mut sources = self.sources.clone();
+        sources.push(Source::Owner {
+            note: None,
+            added_at: now,
+        });
+
+        RecordState {
+            content,
+            status: Status::Confirmed,
+            sources,
+            links: self.links.clone(),
+        }
+    }
+
     pub fn owner_confirm(&self, note: Option<String>, now: Timestamp) -> RecordState {
         let mut sources = self.sources.clone();
         sources.push(Source::Owner {
@@ -503,6 +521,16 @@ mod tests {
     fn action_extract_round_trips() {
         assert_eq!(Action::Extract.as_str(), "extract");
         assert_eq!(Action::parse("extract"), Some(Action::Extract));
+    }
+
+    #[test]
+    fn action_correct_round_trips() {
+        assert_eq!(Action::Correct.as_str(), "correct");
+        assert_eq!(Action::parse("correct"), Some(Action::Correct));
+        assert_eq!(
+            serde_json::to_string(&Action::Correct).unwrap(),
+            "\"correct\""
+        );
     }
 
     #[test]
@@ -681,6 +709,31 @@ mod tests {
                 added_at: now
             }
         );
+    }
+
+    #[test]
+    fn owner_edit_confirms_and_adds_an_owner_source() {
+        let now = at("2026-12-01T00:00:00Z");
+        let link = Link {
+            link_type: "consumes".into(),
+            target: "0123456789".into(),
+        };
+        let state = RecordState::new_from_client(content("fact", "Title", "one"), "dev", now)
+            .with_link(link.clone());
+
+        let edited = state.owner_edit(content("fact", "Title", "two"), now);
+
+        assert_eq!(edited.status, Status::Confirmed);
+        assert_eq!(edited.content.body, "two");
+        assert_eq!(
+            edited.sources.last().unwrap(),
+            &Source::Owner {
+                note: None,
+                added_at: now
+            }
+        );
+        assert_eq!(edited.sources.len(), state.sources.len() + 1);
+        assert_eq!(edited.links, vec![link]);
     }
 
     #[test]

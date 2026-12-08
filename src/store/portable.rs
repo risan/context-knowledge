@@ -1144,6 +1144,7 @@ mod tests {
             "session_turns",
             "sessions",
             "usage_state",
+            "web_sessions",
             "zero_result_queries",
         ];
 
