@@ -674,6 +674,167 @@ fn zero_result_query_becomes_an_alias_and_unanswered_is_a_gap() {
 }
 
 #[test]
+fn a_recomputed_answer_batch_keeps_one_decision_per_query() {
+    let mut store = Store::open_in_memory().unwrap();
+    extract_session(
+        &mut store,
+        "s1",
+        None,
+        &[(Author::Assistant, Some(at(T0)), "deploy and font notes")],
+        &[
+            (
+                "fact",
+                "Deploy cadence",
+                "Production deploys happen every Thursday.",
+            ),
+            (
+                "fact",
+                "Font licence",
+                "The heading font is licensed under the OFL.",
+            ),
+        ],
+        at(T0),
+    );
+    for query in ["shipping frequency", "typeface terms"] {
+        store
+            .conn
+            .execute(
+                "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+                 VALUES (?1, NULL, 0, 0, 'laptop', ?2)",
+                params![query, T0],
+            )
+            .unwrap();
+    }
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+    let deploy = record_by_title(&store, "Deploy cadence");
+    let now = t_run();
+    let settings = settings();
+    let offers = offers();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let expand = |prompt: &str| {
+        let message: Value = serde_json::from_str(prompt).unwrap();
+        let queries: Vec<Value> = message["queries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|query| {
+                json!({"query": query["handle"], "searches": ["deploy cadence", "font licence"]})
+            })
+            .collect();
+        json!({"queries": queries}).to_string()
+    };
+    let answer = |prompt: &str, typeface: Option<&str>| {
+        let message: Value = serde_json::from_str(prompt).unwrap();
+        let mut answers = Vec::new();
+        for query in message["queries"].as_array().cloned().unwrap_or_default() {
+            let wanted = if query["text"] == "shipping frequency" {
+                Some("Deploy cadence")
+            } else {
+                typeface
+            };
+            let candidates = query["candidates"].as_array().cloned().unwrap_or_default();
+            let record = wanted
+                .and_then(|title| {
+                    candidates
+                        .iter()
+                        .find(|candidate| candidate["title"] == title)
+                })
+                .map(|candidate| candidate["handle"].clone())
+                .unwrap_or(Value::Null);
+            answers.push(json!({"query": query["handle"], "record": record, "reason": "checked"}));
+        }
+        json!({"answers": answers}).to_string()
+    };
+    let edit_deploy = |store: &mut Store| {
+        let head = load_record(&store.conn, &deploy.id, None).unwrap().unwrap();
+        let mut edited = head.state.clone();
+        edited.content.body = "Production deploys happen every Tuesday.".to_string();
+        store
+            .write_version(
+                &deploy.id,
+                head.version,
+                edited,
+                &Change {
+                    action: Action::Edit,
+                    device: Some("laptop".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap();
+    };
+    loop {
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .expect("the run reaches its answers");
+        let output = match step.step.as_str() {
+            "review" => "{}".to_string(),
+            "expand" => expand(&step.prompt),
+            "answer" => answer(&step.prompt, Some("Font licence")),
+            other => panic!("unexpected step {other}"),
+        };
+        if step.step == "answer" {
+            // The answered record changes before the answers are applied.
+            edit_deploy(&mut store);
+        }
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, now)
+            .unwrap();
+        if step.step == "answer" {
+            break;
+        }
+    }
+
+    let step = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.step, "answer", "the stale answer was not asked again");
+    store
+        .submit_step(
+            step.job,
+            &step.lease,
+            &answer(&step.prompt, None),
+            &settings,
+            now,
+        )
+        .unwrap();
+    drive(&mut store, now, &|_| "{}".to_string());
+
+    let font = record_by_title(&store, "Font licence");
+    let aliased = font
+        .state
+        .content
+        .aliases
+        .iter()
+        .any(|alias| alias == "typeface terms");
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let gap = report.gaps.iter().any(|gap| gap.query == "typeface terms");
+    assert!(gap, "the last answer left the query unanswered");
+    assert!(
+        !aliased,
+        "an answer replaced on recompute was still applied"
+    );
+    assert!(
+        record_by_title(&store, "Deploy cadence")
+            .state
+            .content
+            .aliases
+            .iter()
+            .any(|alias| alias == "shipping frequency")
+    );
+}
+
+#[test]
 fn alias_follows_a_merge() {
     let mut store = Store::open_in_memory().unwrap();
     extract_session(

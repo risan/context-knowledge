@@ -1979,9 +1979,13 @@ fn apply_run(
             progress.records.insert(progress.next_record, id);
         }
         for answer in &stale_answers {
-            progress.gaps.retain(|index| *index != answer.query);
             progress.next_answer = progress.next_answer.min(answer.query);
         }
+        // Every query from the rewound cursor on is asked again, so its earlier
+        // answer or gap goes: each query keeps one decision.
+        let next_answer = progress.next_answer;
+        progress.answers.retain(|answer| answer.query < next_answer);
+        progress.gaps.retain(|index| *index < next_answer);
         write_progress(conn, row.id, progress)?;
         set_pending(conn, row, progress, "review", now)?;
 
