@@ -4,6 +4,7 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_3,
     MIGRATION_4,
     MIGRATION_5,
+    MIGRATION_6,
 ];
 
 const MIGRATION_1: &str = r#"
@@ -224,4 +225,61 @@ CREATE TABLE web_sessions (
 CREATE INDEX web_sessions_expires ON web_sessions (expires_at);
 ALTER TABLE jobs ADD COLUMN record_id TEXT;
 CREATE INDEX jobs_record ON jobs (record_id, id) WHERE record_id IS NOT NULL;
+"#;
+
+const MIGRATION_6: &str = r#"
+CREATE TABLE consolidation_runs (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs (id),
+    trigger TEXT NOT NULL CHECK (trigger IN ('schedule', 'manual')),
+    queries_from INTEGER,
+    queries_to INTEGER,
+    report TEXT,
+    created_at TEXT NOT NULL,
+    applied_at TEXT
+) STRICT;
+CREATE TABLE consolidation_inputs (
+    extraction_job INTEGER PRIMARY KEY,
+    run_job INTEGER NOT NULL
+) STRICT;
+CREATE TABLE consolidation_changes (
+    run_job INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    record_id TEXT NOT NULL,
+    from_version INTEGER,
+    from_fingerprint TEXT,
+    to_version INTEGER NOT NULL,
+    to_fingerprint TEXT NOT NULL,
+    check_job INTEGER,
+    operations TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    reverted_at TEXT,
+    reverted_version INTEGER,
+    reverted_by TEXT,
+    PRIMARY KEY (run_job, seq)
+) STRICT;
+CREATE INDEX consolidation_changes_record ON consolidation_changes (record_id, reverted_at);
+CREATE TABLE consolidation_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    usage_generation INTEGER NOT NULL,
+    usage_since TEXT NOT NULL,
+    expire_after TEXT NOT NULL DEFAULT '',
+    settle_after TEXT NOT NULL DEFAULT '',
+    unused_after TEXT NOT NULL DEFAULT '',
+    superseded_after TEXT NOT NULL DEFAULT ''
+) STRICT;
+INSERT INTO consolidation_state (id, usage_generation, usage_since)
+    SELECT 1, generation, strftime('%Y-%m-%dT%H:%M:%SZ', 'now') FROM usage_state WHERE id = 1;
+CREATE TABLE schedules (
+    name TEXT PRIMARY KEY CHECK (name IN ('consolidation', 'export')),
+    next_at TEXT,
+    last_run INTEGER,
+    last_started_at TEXT,
+    last_finished_at TEXT,
+    last_result TEXT,
+    last_message TEXT
+) STRICT;
+CREATE UNIQUE INDEX jobs_open_consolidation ON jobs (job_type)
+    WHERE job_type = 'consolidation' AND state <> 'done';
+CREATE UNIQUE INDEX jobs_open_repo_check ON jobs (record_id)
+    WHERE job_type = 'repo_check' AND state <> 'done';
 "#;

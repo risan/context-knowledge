@@ -1,3 +1,4 @@
+pub mod consolidation;
 pub mod corrections;
 pub mod devices;
 pub mod hybrid;
@@ -5,6 +6,7 @@ pub mod jobs;
 pub mod owner;
 pub mod portable;
 pub mod records;
+pub mod repo_checks;
 pub mod schema;
 pub mod search;
 pub mod sessions;
@@ -31,7 +33,7 @@ pub struct Store {
     semantic: Option<Arc<Semantic>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StoredRecord {
     pub id: String,
     pub version: i64,

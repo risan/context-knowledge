@@ -37,6 +37,14 @@ pub async fn status(
     let pending = run_store(&state, move |store| store.embedding_pending()).await?;
     let embedding = state.semantic.status(pending);
     let usage = run_store(&state, move |store| store.usage_status(5)).await?;
+    let schedules_settings = std::sync::Arc::clone(&state.schedules);
+    let (schedules, consolidation) = run_store(&state, move |store| {
+        let schedules = store.schedule_status(&schedules_settings, model::now())?;
+        let consolidation = Some(store.consolidation_status(model::now())?);
+
+        Ok((schedules, consolidation))
+    })
+    .await?;
     let process = crate::server::memory::process_memory();
 
     Ok(Json(StatusResponse {
@@ -48,6 +56,8 @@ pub async fn status(
         embedding: Some(embedding),
         usage: Some(usage),
         process,
+        schedules,
+        consolidation,
     }))
 }
 

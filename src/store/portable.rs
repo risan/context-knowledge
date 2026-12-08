@@ -1135,11 +1135,16 @@ mod tests {
         };
         let kept = [
             "collect_runs",
+            "consolidation_changes",
+            "consolidation_inputs",
+            "consolidation_runs",
+            "consolidation_state",
             "devices",
             "embed_queue",
             "job_failure_events",
             "jobs",
             "owner",
+            "schedules",
             "session_summaries",
             "session_turns",
             "sessions",

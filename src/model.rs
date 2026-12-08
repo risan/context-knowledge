@@ -193,6 +193,9 @@ pub enum Action {
     Link,
     Extract,
     Correct,
+    Consolidate,
+    Check,
+    Revert,
 }
 
 impl Action {
@@ -205,6 +208,9 @@ impl Action {
             Action::Link => "link",
             Action::Extract => "extract",
             Action::Correct => "correct",
+            Action::Consolidate => "consolidate",
+            Action::Check => "check",
+            Action::Revert => "revert",
         }
     }
 
@@ -217,6 +223,9 @@ impl Action {
             "link" => Some(Action::Link),
             "extract" => Some(Action::Extract),
             "correct" => Some(Action::Correct),
+            "consolidate" => Some(Action::Consolidate),
+            "check" => Some(Action::Check),
+            "revert" => Some(Action::Revert),
             _ => None,
         }
     }
@@ -531,6 +540,26 @@ mod tests {
             serde_json::to_string(&Action::Correct).unwrap(),
             "\"correct\""
         );
+    }
+
+    #[test]
+    fn consolidation_actions_round_trip() {
+        for (action, name) in [
+            (Action::Consolidate, "consolidate"),
+            (Action::Check, "check"),
+            (Action::Revert, "revert"),
+        ] {
+            assert_eq!(action.as_str(), name);
+            assert_eq!(Action::parse(name), Some(action));
+            assert_eq!(
+                serde_json::to_string(&action).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<Action>(&format!("\"{name}\"")).unwrap(),
+                action
+            );
+        }
     }
 
     #[test]

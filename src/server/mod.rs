@@ -1,8 +1,10 @@
+pub mod consolidation;
 pub mod flag;
 pub mod jobs;
 pub mod memory;
 pub mod owner;
 pub mod routes;
+pub mod schedule;
 pub mod usage;
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +32,7 @@ pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub owner_gate: Arc<OwnerGate>,
     pub jobs: Arc<JobSettings>,
+    pub schedules: Arc<crate::config::ScheduleSettings>,
     pub semantic: Arc<Semantic>,
     pub usage: Arc<UsageBuffer>,
     pub prepare_budget: Duration,
@@ -211,6 +214,16 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/jobs/{id}/fail", post(jobs::fail))
         .route("/api/v1/jobs/{id}/retry", post(jobs::retry))
+        .route("/api/v1/consolidation/runs", post(consolidation::start))
+        .route("/api/v1/consolidation/runs", get(consolidation::runs))
+        .route(
+            "/api/v1/consolidation/runs/{id}",
+            get(consolidation::report),
+        )
+        .route(
+            "/api/v1/consolidation/runs/{id}/revert",
+            post(consolidation::revert),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_device,
@@ -244,6 +257,7 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
 
 async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
     let settings = Arc::new(config.jobs.clone());
+    let schedules = Arc::new(config.schedules.clone());
     let initial = match config.embedding.model {
         EmbeddingModel::None => EngineState::Disabled,
         _ => EngineState::Loading,
@@ -257,10 +271,18 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
         Arc::clone(&semantic),
         Arc::clone(&embedding_stop),
     );
+    {
+        let schedules_settings = config.schedules.clone();
+        let now = model::now();
+        store
+            .prepare_schedules(&schedules_settings, now)
+            .map_err(|error| format!("cannot prepare the schedules: {error}"))?;
+    }
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
         owner_gate: Arc::new(OwnerGate::new()),
         jobs: Arc::clone(&settings),
+        schedules,
         semantic,
         usage: Arc::new(UsageBuffer::new()),
         prepare_budget: PREPARE_BUDGET,
@@ -316,6 +338,8 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
             }
         }
     });
+    let _scheduler =
+        schedule::spawn_scheduler(state.clone(), config.db.clone(), shutdown_rx.clone());
     for listener in listeners {
         let app = app.clone();
         let mut shutdown = shutdown_rx.clone();
@@ -375,6 +399,7 @@ pub(crate) fn test_state(store: Store) -> AppState {
         store: Arc::new(Mutex::new(store)),
         owner_gate: Arc::new(OwnerGate::new()),
         jobs: Arc::new(JobSettings::default()),
+        schedules: Arc::new(crate::config::ScheduleSettings::default()),
         semantic,
         usage: Arc::new(UsageBuffer::new()),
         prepare_budget: PREPARE_BUDGET,
@@ -391,6 +416,7 @@ mod tests {
             db: db.to_path_buf(),
             jobs: Default::default(),
             providers: Vec::new(),
+            schedules: crate::config::ScheduleSettings::default(),
             embedding: crate::config::EmbeddingConfig {
                 model: crate::config::EmbeddingModel::None,
                 dir: std::path::PathBuf::from("/nonexistent"),

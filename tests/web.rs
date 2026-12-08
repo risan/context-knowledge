@@ -10,7 +10,7 @@ use ck::store::corrections::CorrectionRequest;
 use common::web::{Web, db_snapshot, input_value, textarea_value};
 use common::{OWNER_PASSWORD, TestServer};
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
@@ -191,6 +191,26 @@ fn protected_routes(id: &str, job: i64) -> Vec<Protected> {
         Protected {
             method: "GET",
             path: format!("/records/{id}/edit"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: "/consolidation".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: "/consolidation/1".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: "/consolidation/1/revert".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: "/consolidation/1/changes/1/revert".to_string(),
             fields: Vec::new(),
         },
     ]
@@ -1464,4 +1484,215 @@ fn invalid_edit_is_refused_with_the_form_kept() {
     assert!(response.body.contains("repo identity"), "{}", response.body);
     assert_eq!(textarea_value(&response.body, "body"), "typed body");
     assert_eq!(version_of(&server, &id), 1);
+}
+
+fn seed_web_run(
+    server: &TestServer,
+    title: &str,
+    body: &str,
+    seq: i64,
+    run: i64,
+) -> (String, RecordState) {
+    let id = seed(server, "fact", title, body, "global");
+    let mut store = server.store();
+    let head = store.get_record(&id).unwrap().unwrap();
+    let before = head.state.clone();
+    let mut state = head.state.clone();
+    state.content.aliases.push("a query".to_string());
+    let from_fingerprint = ck::correct::state_fingerprint(&head.state);
+    let to_fingerprint = ck::correct::state_fingerprint(&state);
+    store
+        .write_version(
+            &id,
+            head.version,
+            state,
+            &Change {
+                action: Action::Consolidate,
+                device: None,
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    rusqlite::Connection::open(server.db_path())
+        .unwrap()
+        .execute(
+            "INSERT INTO consolidation_changes
+             (run_job, seq, record_id, from_version, from_fingerprint, to_version, to_fingerprint,
+              operations, created_at)
+             VALUES (?1, ?2, ?3, 1, ?4, 2, ?5, ?6, '2026-12-01T00:00:00Z')",
+            rusqlite::params![
+                run,
+                seq,
+                id,
+                from_fingerprint,
+                to_fingerprint,
+                json!([{"op": "alias", "reason": "the query matched the record", "evidence": ["query \"a query\""]}]).to_string()
+            ],
+        )
+        .unwrap();
+
+    (id, before)
+}
+
+fn start_web_run(server: &TestServer) -> i64 {
+    let (run, _) = server
+        .store()
+        .start_consolidation(ck::store::consolidation::Trigger::Manual, 90, model::now())
+        .unwrap();
+
+    run
+}
+
+fn html_page(web: &Web, path: &str) -> String {
+    let response = web.get(path);
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    response.body
+}
+
+#[test]
+fn run_page_lists_changes_with_reasons_evidence_and_diff_links() {
+    let server = TestServer::start();
+    let run = start_web_run(&server);
+    let (id, _) = seed_web_run(&server, "Web change", "a body", 1, run);
+    let mut web = Web::new(server.url());
+    web.login(OWNER_PASSWORD);
+
+    let page = html_page(&web, &format!("/consolidation/{run}"));
+
+    assert!(page.contains("alias"), "{page}");
+    assert!(page.contains("the query matched the record"), "{page}");
+    assert!(page.contains("query &quot;a query&quot;"), "{page}");
+    assert!(
+        page.contains(&format!("href=\"/records/{id}/diff?from=1&amp;to=2\"")),
+        "{page}"
+    );
+    let index = html_page(&web, "/consolidation");
+    assert!(index.contains(&format!("/consolidation/{run}")), "{index}");
+    assert!(index.contains("schedule consolidation"), "{index}");
+    assert!(index.contains("schedule export"), "{index}");
+}
+
+#[test]
+fn web_revert_restores_a_change_and_the_run() {
+    let server = TestServer::start();
+    let run = start_web_run(&server);
+    let (first, first_before) = seed_web_run(&server, "First change", "one", 1, run);
+    let (second, second_before) = seed_web_run(&server, "Second change", "two", 2, run);
+    let mut web = Web::new(server.url());
+    web.login(OWNER_PASSWORD);
+    let csrf = web.csrf(&format!("/consolidation/{run}"));
+
+    let response = web.post(
+        &format!("/consolidation/{run}/changes/1/revert"),
+        &[("csrf", &csrf)],
+    );
+    assert_eq!(response.status, 303, "{}", response.body);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/consolidation/{run}?notice=reverted").as_str())
+    );
+    let head = server.store().get_record(&first).unwrap().unwrap();
+    assert_eq!(head.state, first_before);
+    assert_eq!(head.change.device.as_deref(), Some("@web"));
+    let page = html_page(&web, &format!("/consolidation/{run}?notice=reverted"));
+    assert!(page.contains("Reverted as a new version."), "{page}");
+
+    let response = web.post(&format!("/consolidation/{run}/revert"), &[("csrf", &csrf)]);
+    assert_eq!(response.status, 303, "{}", response.body);
+    let head = server.store().get_record(&second).unwrap().unwrap();
+    assert_eq!(head.state, second_before);
+}
+
+#[test]
+fn web_revert_of_a_changed_record_is_refused() {
+    let server = TestServer::start();
+    let run = start_web_run(&server);
+    let (id, _) = seed_web_run(&server, "Changed later", "one", 1, run);
+    let mut store = server.store();
+    let head = store.get_record(&id).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.content.body = "edited after the run".to_string();
+    store
+        .write_version(
+            &id,
+            head.version,
+            state,
+            &Change {
+                action: Action::Edit,
+                device: Some("laptop".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+    let mut web = Web::new(server.url());
+    web.login(OWNER_PASSWORD);
+    let csrf = web.csrf(&format!("/consolidation/{run}"));
+    let page = html_page(&web, &format!("/consolidation/{run}"));
+    assert!(page.contains("changed since the run"), "{page}");
+
+    let response = web.post(&format!("/consolidation/{run}/revert"), &[("csrf", &csrf)]);
+    assert_eq!(response.status, 303, "{}", response.body);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/consolidation/{run}?notice=revert_refused").as_str())
+    );
+    let head = server.store().get_record(&id).unwrap().unwrap();
+    assert_eq!(head.state.content.body, "edited after the run");
+}
+
+#[test]
+fn web_revert_needs_csrf() {
+    let server = TestServer::start();
+    let run = start_web_run(&server);
+    let (id, _) = seed_web_run(&server, "No csrf", "one", 1, run);
+    let before = server.store().get_record(&id).unwrap().unwrap().state;
+    let mut web = Web::new(server.url());
+    web.login(OWNER_PASSWORD);
+
+    let response = web.post(&format!("/consolidation/{run}/revert"), &[]);
+
+    assert_eq!(response.status, 403, "{}", response.body);
+    assert_eq!(
+        server.store().get_record(&id).unwrap().unwrap().state,
+        before
+    );
+}
+
+#[test]
+fn web_run_page_shows_unfinished_sweeps() {
+    let server = TestServer::start();
+    let run = start_web_run(&server);
+    seed_web_run(&server, "Sweep change", "one", 1, run);
+    let report = json!({
+        "inputs": {
+            "jobs": 0, "sessions": 0, "records": 0, "jobs_left": 0,
+            "queries": 0, "queries_left": 0
+        },
+        "sweeps_unfinished": ["expire", "settle"],
+        "gaps": [],
+        "conflicts": [],
+        "notes": [],
+        "invalid": 0
+    });
+    rusqlite::Connection::open(server.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE consolidation_runs SET report = ?2 WHERE job_id = ?1",
+            rusqlite::params![run, report.to_string()],
+        )
+        .unwrap();
+    let mut web = Web::new(server.url());
+    web.login(OWNER_PASSWORD);
+
+    let page = html_page(&web, &format!("/consolidation/{run}"));
+
+    let line = "unfinished sweeps: expire, settle";
+    let line_at = page
+        .find(line)
+        .unwrap_or_else(|| panic!("no {line:?} in {page}"));
+    let summary_at = page
+        .find(&format!("Consolidation run {run}"))
+        .unwrap_or_else(|| panic!("no summary in {page}"));
+    assert!(summary_at < line_at, "the line is not after the summary");
 }

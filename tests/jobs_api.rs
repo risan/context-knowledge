@@ -203,6 +203,7 @@ fn largest_claim_reaches_the_client() {
                 name: "fake".to_string(),
                 max_input_chars: 1_000_000,
             }],
+            repos: Vec::new(),
         })
         .unwrap();
 
@@ -400,4 +401,45 @@ fn status_keeps_core_and_collection_fields() {
         assert!(body["jobs"]["findings"][key].is_number(), "{key}");
     }
     assert_eq!(body["jobs"]["waiting_sessions"], 0);
+}
+
+#[test]
+fn claim_accepts_repos_and_keeps_the_provider_rule() {
+    let server = TestServer::start_with_config(CONFIG);
+
+    let (status, _) = server.api(
+        "POST",
+        "/api/v1/jobs/claim",
+        Some(server.token()),
+        Some(json!({"providers": [], "repos": ["github.com/acme/api"]})),
+    );
+    assert_eq!(status, 200);
+
+    let (status, body) = server.api(
+        "POST",
+        "/api/v1/jobs/claim",
+        Some(server.token()),
+        Some(json!({"providers": []})),
+    );
+    assert_eq!(status, 400);
+    assert!(body.contains("1 to 16 providers are required"), "{body}");
+
+    let (status, _) = server.api(
+        "POST",
+        "/api/v1/jobs/claim",
+        Some(server.token()),
+        Some(json!({"providers": [], "repos": ["https://github.com/acme/api"]})),
+    );
+    assert_eq!(status, 400);
+
+    let seventeen: Vec<String> = (0..17)
+        .map(|index| format!("github.com/acme/r{index}"))
+        .collect();
+    let (status, _) = server.api(
+        "POST",
+        "/api/v1/jobs/claim",
+        Some(server.token()),
+        Some(json!({"providers": [], "repos": seventeen})),
+    );
+    assert_eq!(status, 400);
 }

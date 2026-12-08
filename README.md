@@ -230,7 +230,13 @@ ck search deploy --json          # documented shape, see docs/json.md
 ck get <id>                      # the full record, sources, links, window
 ck get <id> --version 2          # an earlier version
 ck related <id>                  # links in both directions
-ck status                        # server, version, counts, device, embedding, usage, memory
+ck status                        # server, version, counts, device, embedding, usage, memory,
+                                 # schedules, and the last consolidation run
+ck consolidate                   # queue a consolidation run now (or retry the failed one)
+ck consolidate report            # the latest run, with reasons and evidence
+ck consolidate report 12 --json  # one run, documented shape
+ck consolidate revert 12         # revert a whole run; asks for the owner password
+ck consolidate revert 12 --change 3   # revert one change
 ```
 
 Write:
@@ -403,10 +409,30 @@ api_key = "sk-..."
 
 [jobs]
 # extraction = "deepseek"         # route job types; unset: any worker
+# consolidation = "deepseek"
+# repo_check = "deepseek"         # the verify step; gather runs on a client
 # settle_minutes = 30
 # poll_secs = 10
 # step_timeout_secs = 900
+
+[consolidation]
+every = "24h"                     # "<n>s|m|h|d" or "off"; default 24h
+unused_days = 90                  # 1..=3650; an unused record is archived
+
+[export]
+every = "24h"                     # default 24h; runs only with dir set
+dir = "/srv/ck-export"            # a clone of the export repository
+push = true                       # default true
 ```
+
+`ck serve` runs consolidation and export on their schedules; `ck status` shows
+each schedule's last run, result and next run. A consolidation run reviews the
+summaries and findings since the last run, and applies its changes in one
+transaction. `ck consolidate report` lists every change with its reason and
+evidence, and `ck consolidate revert` restores the prior versions (the web view
+at `/consolidation` offers the same with the owner's session). Archived records
+stay in history and in `ck search --history`. A run that fails is reported and
+retried at the next slot, resuming its progress.
 
 A client's `~/.config/ck/config.toml` holds the `ck worker` providers:
 
@@ -416,7 +442,17 @@ kind = "claude"                   # model "sonnet"; optional command, effort
 [providers.codex]
 kind = "codex"                    # model "gpt-6-luna"; optional command, effort
 home = "/home/me/.local/share/ck/codex-home"   # required; see Workers
+
+[checks]
+repos = ["/home/me/src/api"]      # checkouts a repo check may read
 ```
+
+`[checks] repos` lists the checkouts whose claims a repo check can verify. Each
+must have an `origin` remote; its normalized URL is the repository identity.
+ck never fetches: a gather reads `origin/HEAD` as your last `git fetch` left
+it, so run `git remote set-head origin --auto` once if it is missing. A
+`ck worker` with only `[checks] repos` and no providers is valid: it runs the
+read-only gather steps and leaves the verify steps to a provider worker.
 
 Defaults per kind:
 
@@ -454,8 +490,11 @@ ck worker            # drain the queue and exit
 ck worker --follow   # keep polling every 15 seconds
 ```
 
-`ck worker` exits `2` when the server is unreachable or no provider is
-configured. Each CLI step runs in a fresh directory under
+`ck worker` exits `2` when the server is unreachable, or when neither a
+provider nor a `[checks]` repository is configured. A repo-check gather runs
+fixed read-only `git` commands at the default branch's commit, with no
+textconv filters, hooks, credential helpers or network access, and sends only
+cleaned evidence (no `<private>` blocks or recognized secrets). Each CLI step runs in a fresh directory under
 `~/.local/share/ck/jobs` (mode `0700`), which is removed afterwards and is
 excluded from collection. To run it as a service, install a user unit:
 

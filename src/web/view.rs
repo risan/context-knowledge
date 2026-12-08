@@ -1,6 +1,9 @@
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
-use crate::api::{Direction, MatchKind, RecordView, RelatedItem, SearchHit};
+use crate::api::{
+    Direction, MatchKind, RecordView, RelatedItem, RunReportView, RunSummary, ScheduleStatus,
+    SearchHit,
+};
 use crate::correct::{Marks, Origin, state_fingerprint};
 use crate::model::{Source, Status};
 use crate::store::StoredRecord;
@@ -71,6 +74,7 @@ pub fn layout(
                     header {
                         nav {
                             a href="/records" { "Records" }
+                            a href="/consolidation" { "Consolidation" }
                             form method="post" action="/logout" {
                                 input type="hidden" name="csrf" value=(session.csrf);
                                 button type="submit" { "Log out" }
@@ -770,10 +774,223 @@ pub fn edit_body(
     }
 }
 
+pub fn consolidation_list(schedules: &[ScheduleStatus], runs: &[RunSummary]) -> Markup {
+    html! {
+        h1 { "Consolidation" }
+        h2 { "Schedules" }
+        ul {
+            @for schedule in schedules {
+                li { (crate::cli::output::schedule_line(schedule)) }
+            }
+        }
+        h2 { "Runs" }
+        @if runs.is_empty() {
+            p { "No runs yet." }
+        } @else {
+            table {
+                thead {
+                    tr { th { "Run" } th { "State" } th { "Created" } th { "Changes" } th { "Gaps" } th { "Checks" } }
+                }
+                tbody {
+                    @for run in runs {
+                        tr {
+                            td { a href=(format!("/consolidation/{}", run.run)) { (run.run) } }
+                            td { (run.state.as_str()) }
+                            td { (run.created_at) }
+                            td { (run.changes) }
+                            td { (run.gaps) }
+                            td { (run.checks) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn consolidation_report(
+    report: &RunReportView,
+    blocked: &std::collections::BTreeMap<i64, String>,
+    csrf: &str,
+) -> Markup {
+    // A run that only queued checks still has something to revert: its open
+    // checks are cancelled by the whole-run revert.
+    let revertible = !report.changes.is_empty()
+        || report
+            .checks
+            .iter()
+            .any(|check| check.state != crate::api::JobState::Done);
+
+    html! {
+        h1 { "Consolidation run " (report.summary.run) }
+        p {
+            (report.summary.state.as_str()) " at " (report.summary.created_at) ": "
+            (report.summary.changes) " changes, " (report.summary.gaps) " gaps, "
+            (report.summary.checks) " checks, " (report.summary.conflicts) " conflicts"
+        }
+        @if !report.sweeps_unfinished.is_empty() {
+            p { "unfinished sweeps: " (report.sweeps_unfinished.join(", ")) }
+        }
+        @if let Some(error) = &report.summary.last_error {
+            p class="error" { (error) }
+        }
+        h2 { "Changes" }
+        @if report.changes.is_empty() {
+            p { "No changes." }
+        } @else {
+            table {
+                thead {
+                    tr { th { "Change" } th { "Record" } th { "Version" } th { "Operations" } th { "Revert" } }
+                }
+                tbody {
+                    @for change in &report.changes {
+                        tr {
+                            td { (change.seq) }
+                            td {
+                                a href=(format!("/records/{}", change.record)) { (change.title) }
+                                " "
+                                code { (change.record) }
+                            }
+                            td {
+                                @match change.from_version {
+                                    Some(from) => {
+                                        a href=(format!("/records/{}/diff?from={}&to={}", change.record, from, change.to_version)) {
+                                            "v" (from) "→v" (change.to_version)
+                                        }
+                                    }
+                                    None => { "new v" (change.to_version) }
+                                }
+                            }
+                            td {
+                                @for operation in &change.operations {
+                                    div {
+                                        strong { (operation.op) }
+                                        ": " (operation.reason)
+                                        @if !operation.evidence.is_empty() {
+                                            " [" (operation.evidence.join("; ")) "]"
+                                        }
+                                    }
+                                }
+                            }
+                            td {
+                                @if let Some(reverted) = &change.reverted {
+                                    "reverted at " (reverted.at) " by " (reverted.by)
+                                } @else if let Some(reason) = blocked.get(&change.seq) {
+                                    (reason)
+                                } @else {
+                                    form method="post"
+                                        action=(format!("/consolidation/{}/changes/{}/revert", report.summary.run, change.seq)) {
+                                        input type="hidden" name="csrf" value=(csrf);
+                                        button type="submit" { "Revert this change" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        @if revertible {
+            form method="post" action=(format!("/consolidation/{}/revert", report.summary.run)) {
+                input type="hidden" name="csrf" value=(csrf);
+                button type="submit" { "Revert the whole run" }
+            }
+        }
+        @if !report.gaps.is_empty() {
+            h2 { "Knowledge gaps" }
+            ul {
+                @for gap in &report.gaps {
+                    li { (gap.query) " (" (crate::cli::output::gap_scope(gap)) ")" }
+                }
+            }
+        }
+        @if !report.checks.is_empty() {
+            h2 { "Checks" }
+            ul {
+                @for check in &report.checks {
+                    li {
+                        "job " (check.job) " record " (check.record) " " (check.repo) ": "
+                        (crate::cli::output::check_state(check))
+                    }
+                }
+            }
+        }
+        @if !report.conflicts.is_empty() {
+            h2 { "Conflicts" }
+            ul {
+                @for conflict in &report.conflicts { li { (conflict) } }
+            }
+        }
+        @if !report.notes.is_empty() {
+            h2 { "Notes" }
+            ul {
+                @for note in &report.notes { li { (note) } }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Action, Change, RecordContent, RecordState};
+
+    #[test]
+    fn a_run_with_only_open_checks_offers_the_whole_run_revert() {
+        let now: jiff::Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        let check = |state| crate::api::CheckView {
+            job: 5,
+            record: "0123456789".to_string(),
+            repo: "github.com/acme/api".to_string(),
+            state,
+            step: "gather".to_string(),
+            outcome: None,
+            commit: None,
+            reason: None,
+            last_error: None,
+        };
+        let report = |checks| RunReportView {
+            summary: crate::api::RunSummary {
+                run: 3,
+                trigger: "manual".to_string(),
+                state: crate::api::JobState::Done,
+                created_at: now,
+                applied_at: Some(now),
+                finished_at: Some(now),
+                changes: 0,
+                reverted: 0,
+                gaps: 0,
+                checks: 1,
+                conflicts: 0,
+                last_error: None,
+            },
+            inputs: Default::default(),
+            sweeps_unfinished: Vec::new(),
+            changes: Vec::new(),
+            gaps: Vec::new(),
+            checks,
+            conflicts: Vec::new(),
+            notes: Vec::new(),
+            invalid: 0,
+        };
+        let blocked = std::collections::BTreeMap::new();
+
+        let open = consolidation_report(
+            &report(vec![check(crate::api::JobState::Pending)]),
+            &blocked,
+            "token",
+        )
+        .into_string();
+        let finished = consolidation_report(
+            &report(vec![check(crate::api::JobState::Done)]),
+            &blocked,
+            "token",
+        )
+        .into_string();
+
+        assert!(open.contains("/consolidation/3/revert"), "{open}");
+        assert!(!finished.contains("/consolidation/3/revert"), "{finished}");
+    }
 
     #[test]
     fn correction_form_binds_lines_and_fingerprint_to_one_state() {

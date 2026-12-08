@@ -32,7 +32,7 @@ pub const MAX_REJUDGES: i64 = 3;
 pub const CANDIDATE_LIMIT: usize = 5;
 pub const MAX_LISTED: usize = 20;
 
-const JOB_COLUMNS: &str = "id, job_type, state, session_seq, from_turn, to_turn, step, \
+pub(crate) const JOB_COLUMNS: &str = "id, job_type, state, session_seq, from_turn, to_turn, step, \
      progress, attempts, failures, last_error, retry_at, lease, worker, provider, \
      created_at, updated_at, finished_at, record_id";
 
@@ -54,26 +54,26 @@ pub struct StoredSummary {
 }
 
 #[derive(Clone, Debug)]
-struct JobRow {
-    id: i64,
-    job_type: String,
-    state: JobState,
-    session_seq: Option<i64>,
-    from_turn: Option<i64>,
-    to_turn: Option<i64>,
-    step: String,
-    progress: String,
-    attempts: i64,
-    failures: i64,
-    last_error: Option<String>,
-    retry_at: Option<String>,
-    lease: Option<String>,
-    worker: Option<String>,
-    provider: Option<String>,
-    created_at: String,
-    updated_at: String,
-    finished_at: Option<String>,
-    record_id: Option<String>,
+pub(crate) struct JobRow {
+    pub(crate) id: i64,
+    pub(crate) job_type: String,
+    pub(crate) state: JobState,
+    pub(crate) session_seq: Option<i64>,
+    pub(crate) from_turn: Option<i64>,
+    pub(crate) to_turn: Option<i64>,
+    pub(crate) step: String,
+    pub(crate) progress: String,
+    pub(crate) attempts: i64,
+    pub(crate) failures: i64,
+    pub(crate) last_error: Option<String>,
+    pub(crate) retry_at: Option<String>,
+    pub(crate) lease: Option<String>,
+    pub(crate) worker: Option<String>,
+    pub(crate) provider: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+    pub(crate) finished_at: Option<String>,
+    pub(crate) record_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,19 +91,19 @@ impl JobSession {
     }
 }
 
-enum CheckOutcome {
+pub(crate) enum CheckOutcome {
     Pending { step: String, message: String },
     Done { message: String, stats: Value },
     Failed { error: String },
 }
 
-enum ClaimAttempt {
+pub(crate) enum ClaimAttempt {
     Claimed(Box<ClaimedStep>),
     Again,
     None,
 }
 
-fn parse_time(text: &str, field: &str) -> Result<Timestamp, StoreError> {
+pub(crate) fn parse_time(text: &str, field: &str) -> Result<Timestamp, StoreError> {
     text.parse()
         .map_err(|_| StoreError::Data(format!("invalid {field} timestamp {text:?}")))
 }
@@ -112,7 +112,7 @@ fn optional_time(text: Option<String>, field: &str) -> Result<Option<Timestamp>,
     text.map(|text| parse_time(&text, field)).transpose()
 }
 
-fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+pub(crate) fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     let state: String = row.get(2)?;
     let state = JobState::parse(&state).ok_or_else(|| {
         rusqlite::Error::InvalidColumnType(2, "state".to_string(), rusqlite::types::Type::Text)
@@ -141,7 +141,7 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     })
 }
 
-fn load_job(conn: &Connection, id: i64) -> Result<Option<JobRow>, StoreError> {
+pub(crate) fn load_job(conn: &Connection, id: i64) -> Result<Option<JobRow>, StoreError> {
     let row = conn
         .query_row(
             &format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1"),
@@ -196,7 +196,7 @@ fn job_error(error: String) -> StoreError {
     StoreError::Data(error)
 }
 
-fn check_lease(row: &JobRow, lease: &str) -> Result<(), StoreError> {
+pub(crate) fn check_lease(row: &JobRow, lease: &str) -> Result<(), StoreError> {
     if row.state != JobState::Running || row.lease.as_deref() != Some(lease) {
         return Err(StoreError::LeaseLost(format!(
             "job {} is no longer leased to this worker",
@@ -215,7 +215,7 @@ pub(crate) fn backoff_seconds(failures: i64) -> i64 {
     60 * 4i64.pow(u32::try_from(failures.saturating_sub(1)).unwrap_or(0))
 }
 
-fn provider_for(
+pub(crate) fn provider_for(
     job_type: &str,
     settings: &JobSettings,
     offers: &[ProviderOffer],
@@ -522,10 +522,10 @@ fn write_progress(conn: &Connection, id: i64, progress: &Progress) -> Result<(),
     Ok(())
 }
 
-fn set_pending(
+pub(crate) fn set_pending<T: serde::Serialize>(
     conn: &Connection,
     row: &JobRow,
-    progress: &Progress,
+    progress: &T,
     step: &str,
     now: Timestamp,
 ) -> Result<(), StoreError> {
@@ -540,14 +540,17 @@ fn set_pending(
     Ok(())
 }
 
-fn set_failed(
+pub(crate) fn set_failed(
     conn: &Connection,
     row: &mut JobRow,
     error: &str,
     now: Timestamp,
 ) -> Result<StepOutcome, StoreError> {
     let failures = row.failures + 1;
-    let retry_at = if failures <= AUTO_RETRY_LIMIT {
+    let retry_at = if row.job_type == "consolidation" {
+        // A run resumes its own progress at the next schedule slot (D18).
+        None
+    } else if failures <= AUTO_RETRY_LIMIT {
         Some(now + SignedDuration::from_secs(backoff_seconds(failures)))
     } else {
         None
@@ -968,11 +971,13 @@ fn apply(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn claim_attempt(
     conn: &Connection,
     semantic: Option<&Semantic>,
     worker: &str,
     offers: &[ProviderOffer],
+    repos: &[String],
     settings: &JobSettings,
     now: Timestamp,
 ) -> Result<ClaimAttempt, StoreError> {
@@ -1004,6 +1009,17 @@ fn claim_attempt(
             Some(step) => ClaimAttempt::Claimed(Box::new(step)),
             None => ClaimAttempt::Again,
         });
+    }
+
+    if let Some(attempt) =
+        crate::store::repo_checks::claim_repo_check(conn, worker, offers, repos, settings, now)?
+    {
+        return Ok(attempt);
+    }
+    if let Some(attempt) = crate::store::consolidation::claim_consolidation(
+        conn, semantic, worker, offers, settings, now,
+    )? {
+        return Ok(attempt);
     }
 
     let mut statement = conn.prepare(&format!(
@@ -1337,6 +1353,17 @@ impl Store {
         settings: &JobSettings,
         now: Timestamp,
     ) -> Result<Option<ClaimedStep>, StoreError> {
+        self.claim_step_with_repos(worker, offers, &[], settings, now)
+    }
+
+    pub fn claim_step_with_repos(
+        &mut self,
+        worker: &str,
+        offers: &[ProviderOffer],
+        repos: &[String],
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<Option<ClaimedStep>, StoreError> {
         self.job_tick(settings, now)?;
         let semantic = self.semantic.clone();
 
@@ -1347,6 +1374,7 @@ impl Store {
                 semantic.as_deref(),
                 worker,
                 offers,
+                repos,
                 settings,
                 now,
             )?;
@@ -1386,6 +1414,27 @@ impl Store {
             }
             let outcome =
                 crate::store::corrections::submit_correction(&transaction, job, output, now)?;
+            transaction.commit()?;
+
+            return Ok(outcome);
+        }
+
+        if row.job_type == "repo_check" {
+            let outcome =
+                crate::store::repo_checks::submit_repo_check(&transaction, &mut row, output, now)?;
+            transaction.commit()?;
+
+            return Ok(outcome);
+        }
+
+        if row.job_type == "consolidation" {
+            let outcome = crate::store::consolidation::submit_consolidation(
+                &transaction,
+                &mut row,
+                output,
+                settings,
+                now,
+            )?;
             transaction.commit()?;
 
             return Ok(outcome);
@@ -1471,9 +1520,11 @@ impl Store {
             )));
         }
         // Only extraction progress carries `rejudges`; a correction resumes with
-        // a fresh recompute budget instead.
+        // a fresh recompute budget, and a consolidation run with a fresh redo
+        // budget, as `ck consolidate` gives it.
         let progress_reset = match row.job_type.as_str() {
             "correction" => "json_set(progress, '$.recomputes', 0)",
+            "consolidation" => "json_set(progress, '$.redos', 0)",
             _ => "json_set(progress, '$.rejudges', 0)",
         };
         transaction.execute(
@@ -1788,6 +1839,10 @@ impl Store {
         let Some(row) = load_job(&self.conn, job)? else {
             return Ok(Vec::new());
         };
+        // A consolidation run searches with its records and queries.
+        if row.job_type == "consolidation" {
+            return crate::store::consolidation::run_passages(&self.conn, &row);
+        }
         // Only extraction progress holds findings; a correction embeds nothing.
         if row.job_type != "extraction" {
             return Ok(Vec::new());

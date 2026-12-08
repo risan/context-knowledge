@@ -44,6 +44,8 @@ pub fn status(
             "embedding": status.embedding,
             "usage": status.usage,
             "process": status.process,
+            "schedules": status.schedules,
+            "consolidation": status.consolidation,
         });
         println!("{}", serde_json::to_string(&body).expect("a JSON body"));
 
@@ -59,6 +61,10 @@ pub fn status(
         output::collection_text(&status.collection, crate::model::now())
     );
     print!("{}", output::jobs_text(&status.jobs));
+    print!("{}", output::schedules_text(&status.schedules));
+    if let Some(consolidation) = &status.consolidation {
+        print!("{}", output::consolidation_text(consolidation));
+    }
     if let Some(embedding) = &status.embedding {
         println!("{}", output::embedding_text(embedding));
     }

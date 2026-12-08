@@ -1,9 +1,11 @@
 pub mod api;
 pub mod bench;
+pub mod checks;
 pub mod cli;
 pub mod client;
 pub mod collect;
 pub mod config;
+pub mod consolidate;
 pub mod correct;
 pub mod embedding;
 pub mod eval;

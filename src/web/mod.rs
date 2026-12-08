@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod auth;
+pub mod consolidation;
 pub mod diff;
 pub mod records;
 pub mod view;
@@ -51,6 +52,8 @@ pub enum Notice {
     Restored,
     Queued,
     Retried,
+    Reverted,
+    RevertRefused,
 }
 
 impl Notice {
@@ -62,6 +65,8 @@ impl Notice {
             "restored" => Some(Notice::Restored),
             "queued" => Some(Notice::Queued),
             "retried" => Some(Notice::Retried),
+            "reverted" => Some(Notice::Reverted),
+            "revert_refused" => Some(Notice::RevertRefused),
             _ => None,
         }
     }
@@ -74,6 +79,8 @@ impl Notice {
             Notice::Restored => "restored",
             Notice::Queued => "queued",
             Notice::Retried => "retried",
+            Notice::Reverted => "reverted",
+            Notice::RevertRefused => "revert_refused",
         }
     }
 
@@ -85,6 +92,8 @@ impl Notice {
             Notice::Restored => "Restored as a new confirmed version.",
             Notice::Queued => "Correction queued; a worker applies it.",
             Notice::Retried => "Queued for another attempt.",
+            Notice::Reverted => "Reverted as a new version.",
+            Notice::RevertRefused => "Some changes were refused; reload the run to see why.",
         }
     }
 }
@@ -181,6 +190,16 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/records/{id}/restore", post(actions::restore))
         .route("/records/{id}/corrections", post(actions::mark))
         .route("/records/{id}/jobs/{job}/retry", post(actions::retry))
+        .route("/consolidation", get(consolidation::runs))
+        .route("/consolidation/{run}", get(consolidation::run))
+        .route(
+            "/consolidation/{run}/revert",
+            post(consolidation::revert_run),
+        )
+        .route(
+            "/consolidation/{run}/changes/{seq}/revert",
+            post(consolidation::revert_change),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,

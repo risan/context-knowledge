@@ -10,6 +10,7 @@ pub struct ServerConfig {
     pub jobs: JobSettings,
     pub providers: Vec<ProviderConfig>,
     pub embedding: EmbeddingConfig,
+    pub schedules: ScheduleSettings,
 }
 
 pub struct ServerConfigInput<'a> {
@@ -322,6 +323,10 @@ struct FileConfig {
     jobs: Option<toml::Table>,
     #[serde(default)]
     embedding: Option<toml::Table>,
+    #[serde(default)]
+    consolidation: Option<toml::Table>,
+    #[serde(default)]
+    export: Option<toml::Table>,
 }
 
 pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, String> {
@@ -351,6 +356,11 @@ pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, 
         input.xdg_data_home,
         input.home,
     )?;
+    let schedules = parse_schedules(
+        file.consolidation.as_ref(),
+        file.export.as_ref(),
+        &config_path,
+    )?;
 
     Ok(ServerConfig {
         listen,
@@ -358,6 +368,7 @@ pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, 
         jobs,
         providers,
         embedding,
+        schedules,
     })
 }
 
@@ -1055,6 +1066,124 @@ pub fn load_embedding_config(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Every {
+    pub secs: u64,
+    pub text: String,
+}
+
+pub fn parse_every(text: &str) -> Result<Option<Every>, String> {
+    let text = text.trim();
+    if text == "off" {
+        return Ok(None);
+    }
+    let Some(unit) = text.chars().last() else {
+        return Err("every must be a positive number and s, m, h or d".to_string());
+    };
+    let (number, seconds) = match unit {
+        's' => (&text[..text.len() - 1], 1u64),
+        'm' => (&text[..text.len() - 1], 60),
+        'h' => (&text[..text.len() - 1], 3_600),
+        'd' => (&text[..text.len() - 1], 86_400),
+        _ => return Err(format!("every {text:?} must end in s, m, h or d")),
+    };
+    let count: u64 = number
+        .parse()
+        .map_err(|_| format!("every {text:?} is not a positive number"))?;
+    if count == 0 {
+        return Err(format!("every {text:?} must be positive"));
+    }
+    let secs = count
+        .checked_mul(seconds)
+        .ok_or_else(|| format!("every {text:?} is too large"))?;
+    if secs > 365 * 86_400 {
+        return Err(format!("every {text:?} is longer than 365 days"));
+    }
+
+    Ok(Some(Every {
+        secs,
+        text: text.to_string(),
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleSettings {
+    pub consolidation: Option<Every>,
+    pub unused_days: i64,
+    pub export: Option<Every>,
+    pub export_dir: Option<PathBuf>,
+    pub export_push: bool,
+}
+
+impl Default for ScheduleSettings {
+    fn default() -> Self {
+        ScheduleSettings {
+            consolidation: parse_every("24h").ok().flatten(),
+            unused_days: 90,
+            export: parse_every("24h").ok().flatten(),
+            export_dir: None,
+            export_push: true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsolidation {
+    every: Option<String>,
+    unused_days: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExport {
+    every: Option<String>,
+    dir: Option<String>,
+    push: Option<bool>,
+}
+
+fn parse_schedules(
+    consolidation: Option<&toml::Table>,
+    export: Option<&toml::Table>,
+    path: &Path,
+) -> Result<ScheduleSettings, String> {
+    let mut settings = ScheduleSettings::default();
+    if let Some(table) = consolidation {
+        let raw = RawConsolidation::deserialize(toml::Value::Table(table.clone()))
+            .map_err(|error| format!("invalid [consolidation] in {}: {error}", path.display()))?;
+        if let Some(every) = raw.every {
+            settings.consolidation = parse_every(&every).map_err(|error| {
+                format!("invalid [consolidation] in {}: {error}", path.display())
+            })?;
+        }
+        if let Some(days) = raw.unused_days {
+            if !(1..=3650).contains(&days) {
+                return Err(format!(
+                    "invalid [consolidation] unused_days in {}: must be 1 to 3650",
+                    path.display()
+                ));
+            }
+            settings.unused_days = days;
+        }
+    }
+    if let Some(table) = export {
+        let raw = RawExport::deserialize(toml::Value::Table(table.clone()))
+            .map_err(|error| format!("invalid [export] in {}: {error}", path.display()))?;
+        if let Some(every) = raw.every {
+            settings.export = parse_every(&every)
+                .map_err(|error| format!("invalid [export] in {}: {error}", path.display()))?;
+        }
+        if let Some(dir) = raw.dir {
+            settings.export_dir = Some(PathBuf::from(dir));
+        }
+        if let Some(push) = raw.push {
+            settings.export_push = push;
+        }
+    }
+
+    Ok(settings)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobSettings {
     pub routes: std::collections::BTreeMap<String, String>,
     pub settle_minutes: i64,
@@ -1403,6 +1532,8 @@ pub fn parse_providers(
 struct RawJobSettings {
     extraction: Option<String>,
     correction: Option<String>,
+    consolidation: Option<String>,
+    repo_check: Option<String>,
     settle_minutes: Option<i64>,
     poll_secs: Option<u64>,
     step_timeout_secs: Option<u64>,
@@ -1433,6 +1564,21 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
         }
         settings.routes.insert("correction".to_string(), route);
     }
+    for (job_type, route) in [
+        ("consolidation", raw.consolidation),
+        ("repo_check", raw.repo_check),
+    ] {
+        let Some(route) = route else {
+            continue;
+        };
+        if !valid_provider_name(&route) {
+            return Err(format!(
+                "invalid [jobs] {job_type} in {}: {route:?} is not a provider name",
+                path.display()
+            ));
+        }
+        settings.routes.insert(job_type.to_string(), route);
+    }
     if let Some(settle) = raw.settle_minutes {
         if !(0..=10_080).contains(&settle) {
             return Err(format!(
@@ -1462,6 +1608,62 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
     }
 
     Ok(settings)
+}
+
+#[derive(Default, Deserialize)]
+struct ClientChecksFile {
+    #[serde(default)]
+    checks: Option<RawChecks>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChecks {
+    #[serde(default)]
+    repos: Option<Vec<String>>,
+}
+
+pub fn load_check_repos(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+
+    load_check_repos_with_home(path, &home)
+}
+
+pub fn load_check_repos_with_home(path: &Path, home: &Path) -> Result<Vec<PathBuf>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot read client config {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let file: ClientChecksFile = toml::from_str(&text).map_err(|error| {
+        format!(
+            "invalid client config {}: {}",
+            path.display(),
+            toml_error(&text, &error)
+        )
+    })?;
+    let Some(checks) = file.checks else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = checks.repos else {
+        return Ok(Vec::new());
+    };
+    let mut repos = Vec::new();
+    for entry in entries {
+        let repo_path = expand_entry(&entry, home, path)?;
+        repos.push(repo_path);
+    }
+
+    Ok(repos)
 }
 
 #[derive(Default, Deserialize)]
@@ -1761,6 +1963,100 @@ mod provider_tests {
             config.jobs.routes.get("extraction").map(String::as_str),
             Some("claude")
         );
+    }
+
+    #[test]
+    fn jobs_routes_accept_consolidation_and_repo_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(
+            temp.path(),
+            "[jobs]\nconsolidation = \"fake\"\nrepo_check = \"other\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.jobs.routes.get("consolidation").map(String::as_str),
+            Some("fake")
+        );
+        assert_eq!(
+            config.jobs.routes.get("repo_check").map(String::as_str),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn every_parses_units_and_off() {
+        assert_eq!(parse_every("2s").unwrap().unwrap().secs, 2);
+        assert_eq!(parse_every("15m").unwrap().unwrap().secs, 900);
+        assert_eq!(parse_every("24h").unwrap().unwrap().secs, 86_400);
+        assert_eq!(parse_every("7d").unwrap().unwrap().secs, 7 * 86_400);
+        assert!(parse_every("off").unwrap().is_none());
+        for bad in ["0h", "1y", "366d", "", "h", "1.5h"] {
+            assert!(parse_every(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn consolidation_and_export_tables_parse_with_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "").unwrap();
+        assert_eq!(
+            config
+                .schedules
+                .consolidation
+                .as_ref()
+                .map(|every| every.text.as_str()),
+            Some("24h")
+        );
+        assert_eq!(config.schedules.unused_days, 90);
+        assert_eq!(
+            config
+                .schedules
+                .export
+                .as_ref()
+                .map(|every| every.text.as_str()),
+            Some("24h")
+        );
+        assert!(config.schedules.export_dir.is_none());
+        assert!(config.schedules.export_push);
+
+        let config = server(
+            temp.path(),
+            "[consolidation]\nevery = \"2h\"\nunused_days = 30\n\
+             [export]\nevery = \"off\"\ndir = \"/srv/export\"\npush = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.schedules.consolidation.unwrap().secs, 7_200);
+        assert_eq!(config.schedules.unused_days, 30);
+        assert!(config.schedules.export.is_none());
+        assert_eq!(
+            config.schedules.export_dir.as_deref(),
+            Some(std::path::Path::new("/srv/export"))
+        );
+        assert!(!config.schedules.export_push);
+
+        let error = server(temp.path(), "[consolidation]\ntypo = 1\n").unwrap_err();
+        assert!(error.contains("consolidation"), "{error}");
+        let error = server(temp.path(), "[export]\ntypo = 1\n").unwrap_err();
+        assert!(error.contains("export"), "{error}");
+    }
+
+    #[test]
+    fn check_repos_are_read_from_the_client_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = temp.path().join("config.toml");
+        std::fs::write(&config, "[checks]\nrepos = [\"~/repo\", \"/srv/other\"]\n").unwrap();
+
+        let repos = load_check_repos_with_home(&config, &home).unwrap();
+        assert_eq!(repos, vec![home.join("repo"), PathBuf::from("/srv/other")]);
+
+        std::fs::write(&config, "[checks]\nrepos = [\"relative\"]\n").unwrap();
+        assert!(load_check_repos_with_home(&config, &home).is_err());
+        std::fs::write(&config, "[checks]\nrepos = [1]\n").unwrap();
+        assert!(load_check_repos_with_home(&config, &home).is_err());
+        std::fs::write(&config, "[checks]\npath = \"/x\"\n").unwrap();
+        assert!(load_check_repos_with_home(&config, &home).is_err());
     }
 
     #[test]

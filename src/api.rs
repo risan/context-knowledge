@@ -177,6 +177,10 @@ pub struct StatusResponse {
     pub usage: Option<UsageStatus>,
     #[serde(default)]
     pub process: Option<ProcessStatus>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleStatus>,
+    #[serde(default)]
+    pub consolidation: Option<ConsolidationStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -454,6 +458,8 @@ pub struct ProviderOffer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimRequest {
     pub providers: Vec<ProviderOffer>,
+    #[serde(default)]
+    pub repos: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,6 +532,145 @@ pub struct JobView {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub finished_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapView {
+    pub query: String,
+    pub repo: Option<String>,
+    pub all_repos: bool,
+    pub count: i64,
+    pub last_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub run: i64,
+    pub trigger: String,
+    pub state: JobState,
+    pub created_at: Timestamp,
+    pub applied_at: Option<Timestamp>,
+    pub finished_at: Option<Timestamp>,
+    pub changes: i64,
+    pub reverted: i64,
+    pub gaps: i64,
+    pub checks: i64,
+    pub conflicts: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationView {
+    pub op: String,
+    pub reason: String,
+    pub evidence: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertedView {
+    pub at: Timestamp,
+    pub by: String,
+    pub version: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeView {
+    pub seq: i64,
+    pub record: String,
+    pub title: String,
+    pub from_version: Option<i64>,
+    pub to_version: i64,
+    pub operations: Vec<OperationView>,
+    pub created_at: Timestamp,
+    pub reverted: Option<RevertedView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckView {
+    pub job: i64,
+    pub record: String,
+    pub repo: String,
+    pub state: JobState,
+    pub step: String,
+    pub outcome: Option<String>,
+    pub commit: Option<String>,
+    pub reason: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReportView {
+    pub summary: RunSummary,
+    pub inputs: crate::consolidate::InputCounts,
+    pub sweeps_unfinished: Vec<String>,
+    pub changes: Vec<ChangeView>,
+    pub gaps: Vec<GapView>,
+    pub checks: Vec<CheckView>,
+    pub conflicts: Vec<String>,
+    pub notes: Vec<String>,
+    pub invalid: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRunResponse {
+    pub run: RunSummary,
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunList {
+    pub runs: Vec<RunSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertRequest {
+    #[serde(default)]
+    pub owner_password: Option<String>,
+    #[serde(default)]
+    pub change: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertEntry {
+    pub seq: i64,
+    pub record: String,
+    pub version: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedEntry {
+    pub seq: i64,
+    pub record: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertResponse {
+    pub reverted: Vec<RevertEntry>,
+    pub refused: Vec<RefusedEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleStatus {
+    pub name: String,
+    pub every: Option<String>,
+    /// `on`, `off` or `not_configured`.
+    pub state: String,
+    pub last_run: Option<i64>,
+    pub last_started_at: Option<Timestamp>,
+    pub last_finished_at: Option<Timestamp>,
+    pub last_result: Option<String>,
+    pub last_message: Option<String>,
+    pub next_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolidationStatus {
+    pub last_run: Option<RunSummary>,
+    pub changes: Vec<ChangeView>,
+    pub more_changes: bool,
+    pub gaps: Vec<GapView>,
+    pub waiting_checks: Vec<CheckView>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
