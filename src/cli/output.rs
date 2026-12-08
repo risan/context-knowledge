@@ -2,9 +2,9 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::api::{
-    ChangeView, CollectionStatus, ConsolidationStatus, Direction, EmbeddingStatus, GapView,
-    JobsStatus, ProcessStatus, RecordView, RelatedItem, RunReportView, ScheduleStatus, SearchHit,
-    StatusResponse, UsageStatus,
+    ChangeView, CheckView, CollectionStatus, ConsolidationStatus, Direction, EmbeddingStatus,
+    GapView, JobsStatus, ProcessStatus, RecordView, RelatedItem, RunReportView, ScheduleStatus,
+    SearchHit, StatusResponse, UsageStatus,
 };
 use crate::model::{Author, Source, Status};
 
@@ -592,6 +592,21 @@ pub fn gap_scope(gap: &GapView) -> String {
     gap.repo.clone().unwrap_or_else(|| "global".to_string())
 }
 
+/// A check's outcome once it finished; a failed check names its step and error.
+pub fn check_state(check: &CheckView) -> String {
+    if let Some(outcome) = &check.outcome {
+        return outcome.clone();
+    }
+    if check.state == crate::api::JobState::Failed {
+        return match &check.last_error {
+            Some(error) => format!("failed at {}: {error}", check.step),
+            None => format!("failed at {}", check.step),
+        };
+    }
+
+    check.step.clone()
+}
+
 pub fn consolidation_text(status: &ConsolidationStatus) -> String {
     let Some(run) = &status.last_run else {
         return "consolidation: no runs yet\n".to_string();
@@ -655,7 +670,7 @@ pub fn report_text(report: &RunReportView) -> String {
             "check job {} record {} {}\n",
             check.job,
             check.record,
-            check.outcome.clone().unwrap_or_else(|| check.step.clone())
+            check_state(check)
         ));
     }
     for conflict in &report.conflicts {
@@ -685,6 +700,33 @@ mod tests {
 
     fn ts(text: &str) -> Timestamp {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_failed_check_shows_its_step_and_error() {
+        let mut check = crate::api::CheckView {
+            job: 4,
+            record: "aaaaaaaaaa".to_string(),
+            repo: "github.com/acme/api".to_string(),
+            state: crate::api::JobState::Failed,
+            step: "gather".to_string(),
+            outcome: None,
+            commit: None,
+            reason: Some("a config claim".to_string()),
+            last_error: Some("no configured checkout for repo github.com/acme/api".to_string()),
+        };
+        assert_eq!(
+            check_state(&check),
+            "failed at gather: no configured checkout for repo github.com/acme/api"
+        );
+
+        check.state = crate::api::JobState::Pending;
+        check.last_error = None;
+        assert_eq!(check_state(&check), "gather");
+
+        check.state = crate::api::JobState::Done;
+        check.outcome = Some("supported".to_string());
+        assert_eq!(check_state(&check), "supported");
     }
 
     #[test]

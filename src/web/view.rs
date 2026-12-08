@@ -813,6 +813,14 @@ pub fn consolidation_report(
     blocked: &std::collections::BTreeMap<i64, String>,
     csrf: &str,
 ) -> Markup {
+    // A run that only queued checks still has something to revert: its open
+    // checks are cancelled by the whole-run revert.
+    let revertible = !report.changes.is_empty()
+        || report
+            .checks
+            .iter()
+            .any(|check| check.state != crate::api::JobState::Done);
+
     html! {
         h1 { "Consolidation run " (report.summary.run) }
         p {
@@ -881,6 +889,8 @@ pub fn consolidation_report(
                     }
                 }
             }
+        }
+        @if revertible {
             form method="post" action=(format!("/consolidation/{}/revert", report.summary.run)) {
                 input type="hidden" name="csrf" value=(csrf);
                 button type="submit" { "Revert the whole run" }
@@ -900,7 +910,7 @@ pub fn consolidation_report(
                 @for check in &report.checks {
                     li {
                         "job " (check.job) " record " (check.record) " " (check.repo) ": "
-                        (check.outcome.clone().unwrap_or_else(|| check.step.clone()))
+                        (crate::cli::output::check_state(check))
                     }
                 }
             }
@@ -924,6 +934,63 @@ pub fn consolidation_report(
 mod tests {
     use super::*;
     use crate::model::{Action, Change, RecordContent, RecordState};
+
+    #[test]
+    fn a_run_with_only_open_checks_offers_the_whole_run_revert() {
+        let now: jiff::Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        let check = |state| crate::api::CheckView {
+            job: 5,
+            record: "0123456789".to_string(),
+            repo: "github.com/acme/api".to_string(),
+            state,
+            step: "gather".to_string(),
+            outcome: None,
+            commit: None,
+            reason: None,
+            last_error: None,
+        };
+        let report = |checks| RunReportView {
+            summary: crate::api::RunSummary {
+                run: 3,
+                trigger: "manual".to_string(),
+                state: crate::api::JobState::Done,
+                created_at: now,
+                applied_at: Some(now),
+                finished_at: Some(now),
+                changes: 0,
+                reverted: 0,
+                gaps: 0,
+                checks: 1,
+                conflicts: 0,
+                last_error: None,
+            },
+            inputs: Default::default(),
+            sweeps_unfinished: Vec::new(),
+            changes: Vec::new(),
+            gaps: Vec::new(),
+            checks,
+            conflicts: Vec::new(),
+            notes: Vec::new(),
+            invalid: 0,
+        };
+        let blocked = std::collections::BTreeMap::new();
+
+        let open = consolidation_report(
+            &report(vec![check(crate::api::JobState::Pending)]),
+            &blocked,
+            "token",
+        )
+        .into_string();
+        let finished = consolidation_report(
+            &report(vec![check(crate::api::JobState::Done)]),
+            &blocked,
+            "token",
+        )
+        .into_string();
+
+        assert!(open.contains("/consolidation/3/revert"), "{open}");
+        assert!(!finished.contains("/consolidation/3/revert"), "{finished}");
+    }
 
     #[test]
     fn correction_form_binds_lines_and_fingerprint_to_one_state() {
