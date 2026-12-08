@@ -2,7 +2,7 @@
 
 Status: complete
 Contract: .works/persistent-memory/work/consolidation/brief.md, plan.md
-Branch: feat/consolidation in /home/risan/code/context-knowledge/.claude/worktrees/consolidation — base feat/web-view @ e28925e
+Branch: feat/consolidation in /home/risan/code/context-knowledge/.claude/worktrees/consolidation — base main @ dfda2b0 (rebased from feat/web-view @ e28925e after hybrid-search #5 and web-view #6 merged)
 Builder: deepseek (implementer)
 Tests: `cargo test -j 2 -- --test-threads=2` → test result: ok. 673 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 13.82s
 
