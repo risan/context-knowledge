@@ -372,6 +372,12 @@ Pseudo-maud. Every element, class and text not shown here stays as it is today.
 | Must not change: hidden search scope; 50-row browse with Previous/Next | existing `records_list_filters_by_repo_kind_and_status`; S4 counts test; S1 `Next` assertion |
 | Must not change: search ranking, match labels, keyword-only notice | existing `search_ranks_like_ck_search`, `search_with_a_ready_model_ranks_and_labels_like_ck_search`, `search_page_says_keyword_only_when_embeddings_are_off`, `src/web/records.rs` unit tests |
 
+## Changes after build
+- Stylesheet: `td[title]` also carries `width: 40%` (S8 capture: auto layout gave almost all width to Scope and cut titles to a few letters, the D6 risk). `STYLE` is 5,822 bytes; the final `/records` fixture page is 27,529 bytes, M / N = 1.538 (limit 1.75). Pinned in `stylesheet_keeps_whitespace_focus_and_narrow_layout`.
+- D6 / S4: the `title` attribute sits on the cut `td` only, not on the link inside it, exactly as the *Markup contract* and the exact-string tests have it; the cell still shows the tooltip over the link.
+- Markup invariant 7: a conflict counterpart's id can appear before `links-out` (the Conflict panel is in the main column, before the aside). The test pins only the order inside the two links sections and the single `?version=` per history row.
+- check: new test `each_action_form_owns_its_hidden_fields` scopes the hidden fields of the correction, confirm, retry, restore, edit and both revert forms (and the diff picker) to their own form.
+
 ## Review round 1 — 2026-12-09
 - Accepted (Major): the demo's failed correction would turn pending again. One `fail_step` sets a 60 s `retry_at` and the server ticker requeues it, which hides Retry. S1 item 5 now exhausts the automatic retries on a logical clock (6 claim/fail rounds), and `demo_fixture_reaches_every_page_state` checks Retry after a `job_tick` 30 days later.
 - Accepted (Major): seeding before and after separately gives different random ids and browse order, so the screenshots would not use the same fixture. `seed_web_demo` now writes a self-contained, copyable directory with `serve.sh <ck> <port>`; S8 seeds once with the S1 code and serves two copies with the before and after binaries. D8 and the Risks section are updated.
