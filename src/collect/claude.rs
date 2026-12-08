@@ -91,7 +91,11 @@ fn is_jsonl(path: &Path) -> bool {
     path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
 }
 
-pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
+pub fn discover(
+    root: &Path,
+    state: &mut CollectState,
+    on_session: &mut dyn FnMut(usize),
+) -> Discovery {
     let mut discovery = Discovery::new(root.is_dir());
     if !discovery.installed {
         return discovery;
@@ -117,6 +121,7 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
         for file in files {
             if is_jsonl(&file) {
                 add_session(&file, false, None, None, state, &mut discovery);
+                on_session(discovery.sessions());
             }
         }
 
@@ -167,6 +172,7 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
                     state,
                     &mut discovery,
                 );
+                on_session(discovery.sessions());
             }
         }
     }
@@ -599,7 +605,7 @@ mod tests {
         );
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&projects, &mut state);
+        let discovery = discover(&projects, &mut state, &mut |_| {});
 
         assert!(discovery.installed);
         assert_eq!(discovery.found.len(), 1);
@@ -631,7 +637,7 @@ mod tests {
         );
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&projects, &mut state);
+        let discovery = discover(&projects, &mut state, &mut |_| {});
 
         let found = discovery
             .found
@@ -644,6 +650,36 @@ mod tests {
             turns(&read(&child, 0, true)),
             vec![(Author::Assistant, "do the thing".to_string())]
         );
+    }
+
+    #[test]
+    fn discover_reports_sessions_found_so_far() {
+        let temp = temp();
+        let projects = temp.path().join("projects");
+        write_lines(
+            &projects.join("-work-widgets/s1.jsonl"),
+            &[user("u1", "2026-12-01T10:00:01Z", json!("hi"))],
+        );
+        write_lines(
+            &projects.join("-work-widgets/s1/subagents/agent-x.jsonl"),
+            &[json!({
+                "type":"user","sessionId":"s1","cwd":"/work/widgets",
+                "timestamp":"2026-12-01T10:00:02Z","version":"2.1.337","uuid":"c1",
+                "isSidechain":true,"message":{"role":"user","content":"do the thing"}
+            })],
+        );
+        let mut state = CollectState::open_in_memory().unwrap();
+        let mut counts = Vec::new();
+
+        let discovery = discover(&projects, &mut state, &mut |count| counts.push(count));
+
+        assert!(!counts.is_empty());
+        assert!(
+            counts.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{counts:?}"
+        );
+        assert_eq!(counts.last().copied(), Some(discovery.sessions()));
+        assert_eq!(discovery.sessions(), 2);
     }
 
     #[test]
@@ -666,7 +702,7 @@ mod tests {
         std::fs::write(encoded.join("tool-results/t.jsonl"), "{}\n").unwrap();
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&projects, &mut state);
+        let discovery = discover(&projects, &mut state, &mut |_| {});
 
         let mut ids: Vec<&str> = discovery
             .found
@@ -687,7 +723,7 @@ mod tests {
         );
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&projects, &mut state);
+        let discovery = discover(&projects, &mut state, &mut |_| {});
 
         assert!(discovery.found.is_empty());
         assert!(discovery.unknown.is_empty());
@@ -702,7 +738,7 @@ mod tests {
         write_lines(&projects.join("-work-widgets/s1.jsonl"), &[line]);
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&projects, &mut state);
+        let discovery = discover(&projects, &mut state, &mut |_| {});
 
         assert!(discovery.found.is_empty());
         assert_eq!(discovery.unknown.len(), 1);

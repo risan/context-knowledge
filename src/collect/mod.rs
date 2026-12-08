@@ -76,6 +76,11 @@ impl Discovery {
             error: None,
         }
     }
+
+    /// Every session found so far, unknown-format ones included.
+    pub fn sessions(&self) -> usize {
+        self.found.len() + self.unknown.len()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -426,12 +431,17 @@ fn truncate_bytes(text: &str, limit: usize) -> String {
     text[..cut].to_string()
 }
 
-fn discover_harness(harness: Harness, paths: &LocalPaths, state: &mut CollectState) -> Discovery {
+fn discover_harness(
+    harness: Harness,
+    paths: &LocalPaths,
+    state: &mut CollectState,
+    on_session: &mut dyn FnMut(usize),
+) -> Discovery {
     match harness {
-        Harness::Claude => claude::discover(&paths.claude_projects, state),
-        Harness::Codex => codex::discover(&paths.codex_sessions, state),
-        Harness::Omp => omp::discover(&paths.omp_sessions, state),
-        Harness::Opencode => opencode::discover(&paths.opencode_db),
+        Harness::Claude => claude::discover(&paths.claude_projects, state, on_session),
+        Harness::Codex => codex::discover(&paths.codex_sessions, state, on_session),
+        Harness::Omp => omp::discover(&paths.omp_sessions, state, on_session),
+        Harness::Opencode => opencode::discover(&paths.opencode_db, on_session),
     }
 }
 
@@ -521,7 +531,7 @@ pub fn run(
     let rules = ScopeRules::new(paths, config);
     let mut harness_runs = Vec::new();
     for harness in Harness::ALL {
-        let discovery = discover_harness(harness, paths, &mut state);
+        let discovery = discover_harness(harness, paths, &mut state, &mut |_| {});
         harness_runs.push((
             HarnessRunReport {
                 harness,

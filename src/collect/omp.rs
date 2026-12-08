@@ -103,7 +103,11 @@ fn file_stem(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
+pub fn discover(
+    root: &Path,
+    state: &mut CollectState,
+    on_session: &mut dyn FnMut(usize),
+) -> Discovery {
     let mut discovery = Discovery::new(root.is_dir());
     if !discovery.installed {
         return discovery;
@@ -138,6 +142,7 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
             {
                 roots.insert(stem, header);
             }
+            on_session(discovery.sessions());
         }
 
         let dirs = match child_dirs(encoded) {
@@ -172,6 +177,7 @@ pub fn discover(root: &Path, state: &mut CollectState) -> Discovery {
 
     for (path, stem) in children {
         add_child(&path, &stem, &roots, state, &mut discovery);
+        on_session(discovery.sessions());
     }
 
     discovery
@@ -684,7 +690,7 @@ mod tests {
         );
 
         let mut state = CollectState::open_in_memory().unwrap();
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert_eq!(discovery.found.len(), 2);
         let child = discovery
@@ -711,7 +717,7 @@ mod tests {
         write_lines(&child, &[session("child1", "/work/widgets")]);
 
         let mut state = CollectState::open_in_memory().unwrap();
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         let child = discovery
             .found
@@ -719,6 +725,32 @@ mod tests {
             .find(|found| found.header.child)
             .expect("the child is found");
         assert_eq!(child.header.parent.as_deref(), Some("root1"));
+    }
+
+    #[test]
+    fn discover_reports_sessions_found_so_far() {
+        let temp = temp();
+        let root = temp.path().join("sessions");
+        let encoded = root.join("-work-widgets");
+        let mut newer = session("root1", "/work/widgets");
+        newer["version"] = json!(4);
+        write_lines(&encoded.join("2026_x.jsonl"), &[newer]);
+        write_lines(
+            &encoded.join("2026_x/Agent.jsonl"),
+            &[session("child1", "/work/widgets")],
+        );
+        let mut state = CollectState::open_in_memory().unwrap();
+        let mut counts = Vec::new();
+
+        let discovery = discover(&root, &mut state, &mut |count| counts.push(count));
+
+        assert!(!counts.is_empty());
+        assert!(
+            counts.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{counts:?}"
+        );
+        assert_eq!(counts.last().copied(), Some(discovery.sessions()));
+        assert_eq!(discovery.sessions(), 2);
     }
 
     #[test]
@@ -735,7 +767,7 @@ mod tests {
         );
 
         let mut state = CollectState::open_in_memory().unwrap();
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert_eq!(discovery.unknown.len(), 1);
         assert_eq!(discovery.unknown_headers[0].native_id, "root1");
@@ -780,7 +812,7 @@ mod tests {
         );
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert_eq!(discovery.found.len(), 1);
         assert!(discovery.unknown.is_empty());
@@ -803,7 +835,7 @@ mod tests {
         );
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert!(discovery.found.is_empty());
         assert_eq!(discovery.unknown.len(), 1);
@@ -820,7 +852,7 @@ mod tests {
         write_lines(&path, &[header]);
         let mut state = CollectState::open_in_memory().unwrap();
 
-        let discovery = discover(&root, &mut state);
+        let discovery = discover(&root, &mut state, &mut |_| {});
 
         assert!(discovery.found.is_empty());
         assert_eq!(discovery.unknown.len(), 1);
