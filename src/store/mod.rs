@@ -1,3 +1,4 @@
+pub mod consolidation;
 pub mod corrections;
 pub mod devices;
 pub mod hybrid;
