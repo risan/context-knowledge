@@ -818,6 +818,7 @@ Fixes made at check:
 - D13: expand and answer batches are a prefix of their pending queries; a query left out because the prompt filled is asked in the next batch, and only one that fits no empty batch is skipped.
 - D13: each separate search keeps at most `QUERY_CANDIDATES * 2` records across all scopes.
 - C4 settle: frozen conflict records are left out before the scan's limit, and a full scan moves the cursor past its last id; after the run's first group, a group is explored only up to the share left, so at most one large group is loaded.
+- C4 settle: a loaded group counts against the share even when it is skipped because its representative is behind the cursor.
 
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
