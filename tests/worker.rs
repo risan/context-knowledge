@@ -52,6 +52,26 @@ fn job_state(server: &TestServer, id: i64) -> Option<JobState> {
     store.job(id).ok().flatten().map(|job| job.state)
 }
 
+fn inject_submit_error(server: &TestServer) {
+    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER inject_submit_error BEFORE UPDATE OF state ON jobs
+         WHEN NEW.state = 'done'
+         BEGIN SELECT RAISE(ABORT, 'injected store error'); END",
+    )
+    .unwrap();
+}
+
+fn clear_submit_error(server: &TestServer) {
+    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn.execute_batch("DROP TRIGGER IF EXISTS inject_submit_error")
+        .unwrap();
+}
+
 fn seed_one(server: &TestServer, text: &'static str) {
     seed_session(
         &mut server.store(),
@@ -454,6 +474,86 @@ fn cli_timeout_fails_the_job() {
         "{stdout}"
     );
     assert_eq!(job_state(&server, 1), Some(JobState::Failed));
+}
+
+#[test]
+fn worker_submit_store_error_fails_the_job_and_retry_finishes_it() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    let stub = StubCli::install(&home.home().join("bin"), "claude");
+    stub.respond(&answer("store turn the ck server listens on port 7878"));
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+    seed_one(&server, "store turn the ck server listens on port 7878");
+    enqueue(&server);
+    inject_submit_error(&server);
+
+    let output = home.ck(&server, &["worker"], None);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("injected store error"), "{stderr}");
+    assert_eq!(job_state(&server, 1), Some(JobState::Failed));
+    let job = server.store().job(1).unwrap().unwrap();
+    assert_eq!(job.failures, 1);
+    assert!(job.retry_at.is_some());
+    assert_eq!(server.store().counts().unwrap().total, 0);
+    let status = home.ck(&server, &["status"], None);
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        stdout
+            .contains("failed 1 extraction claude s1: injected store error (attempts 1; retry at "),
+        "{stdout}"
+    );
+
+    clear_submit_error(&server);
+    let retry = home.ck(&server, &["jobs", "retry", "1"], None);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&retry.stdout).trim(),
+        "job 1 queued"
+    );
+    let output = home.ck(&server, &["worker"], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(job_state(&server, 1), Some(JobState::Done));
+    assert_eq!(server.store().counts().unwrap().total, 1);
+}
+
+#[test]
+fn follow_worker_reports_a_submit_store_error_and_keeps_running() {
+    let server = TestServer::start_with_config(PLAIN_CONFIG);
+    let home = CollectHome::new();
+    let stub = StubCli::install(&home.home().join("bin"), "claude");
+    stub.respond(&answer(
+        "follow store turn the ck server listens on port 7878",
+    ));
+    home.write_config("[providers.claude]\nkind = \"claude\"\n");
+    seed_one(
+        &server,
+        "follow store turn the ck server listens on port 7878",
+    );
+    enqueue(&server);
+    inject_submit_error(&server);
+
+    let mut command = home.command();
+    command
+        .args(["worker", "--follow"])
+        .env("CK_SERVER", server.url())
+        .env("CK_TOKEN", server.token());
+    let finished = run_with_timeout(&mut command, 6);
+
+    assert!(finished.timed_out, "worker --follow exited early");
+    let stdout = String::from_utf8_lossy(&finished.output.stdout);
+    assert!(stdout.contains("injected store error"), "{stdout}");
+    assert_eq!(job_state(&server, 1), Some(JobState::Failed));
+    assert!(server.store().job(1).unwrap().unwrap().retry_at.is_some());
 }
 
 #[test]

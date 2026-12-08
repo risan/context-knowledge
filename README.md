@@ -56,6 +56,11 @@ The view lets the owner browse and search records (the same ranking as
 `ck search`), read a record's sources and links in both directions, compare any
 two versions, edit, confirm and restore, and mark lines as inaccurate.
 
+A search that ran on keywords only shows one notice with the server's reason.
+While the embedding index is being built it also shows the indexed and pending
+counts that `ck status` prints; when the model answered the search there is no
+notice.
+
 A session lasts 12 hours; "Log out" ends it. `ck owner set-password` ends every
 open session. The server speaks plain HTTP, so use a Tailscale address as the
 README above already asks. Every page carries `Cache-Control: no-store` and the
@@ -145,16 +150,28 @@ background and at shutdown, and are reset by `ck import --replace`.
 
 ## Evaluation and benchmarks
 
-`ck eval` runs the versioned fixture and question set compiled into the binary,
-in keyword-only and hybrid mode, and prints hit@1 and hit@5 per question type.
-It exits `1` when the quality gate fails:
+`ck eval` runs the versioned fixture and questions v2 (compiled in from
+`eval/questions-v2.toml`), in keyword-only and hybrid mode, and prints hit@1 and
+hit@5 per question type. `--questions v1` reruns the frozen v1 set so earlier
+results stay reproducible. It exits `1` when the quality gate fails:
 
 ```sh
 ck eval
+ck eval --questions v1
 ```
 
-The question set is stored in `eval/questions.toml`; changing a question is a
-change to the measurement, not a tuning step.
+Every v2 question is marked `split = "tune"` (it may have informed tuning) or
+`split = "hold"` (newly written and never used in a real-model run or tuning),
+records its `origin` (`v1` for verbatim v1 text, `new` for a v2 question) and,
+for a paraphrase, its `lang`. A paraphrase may not reuse a meaningful word of
+its record's title or aliases: the word rule lowercases Unicode, splits on every
+non-letter/digit, keeps accents, and ignores frozen stop-word lists for English,
+Indonesian, Spanish and German (the rule applies to v2 only). A v2 report adds
+`paraphrased tune`, `paraphrased hold` and `cross-language` rows after `all`.
+
+The v2 set was frozen before its first real-model run; after that a question
+changes only to correct a factual error, recorded with its remeasurement. The v1
+files stay unchanged.
 
 `ck bench` reproduces the speed and memory measurement. On the server host,
 `prepare` builds a separate 50 000-record database (plus a 400-turn session)
@@ -383,6 +400,9 @@ findings: 7 accepted, 1 rejected (quote not found), 0 invalid
   sixth only `ck jobs retry <id>` runs it again.
 - Invalid model output, provider errors and timeouts mark the job `failed`;
   nothing is half-written, and a retry resumes at the failed step.
+- A store error while the server saves a result fails the job like a provider
+  error, with the same 1/4/16/64/256-minute retries and nothing half-written; a
+  lost lease records nothing.
 - `settle_minutes` (default 30) delays a session until its last upload is that
   old, so a live session is extracted once rather than piece by piece. Appended
   turns wait for the earlier range, then update the same summary.
@@ -432,7 +452,11 @@ transaction. `ck consolidate report` lists every change with its reason and
 evidence, and `ck consolidate revert` restores the prior versions (the web view
 at `/consolidation` offers the same with the owner's session). Archived records
 stay in history and in `ck search --history`. A run that fails is reported and
-retried at the next slot, resuming its progress.
+retried at the next slot, resuming its progress. A new run's first claim
+prepares its first review batch in that request. A query whose candidates do
+not all fit an answer batch waits for the next batch; a query too large for an
+empty batch is asked with fewer candidates and the run report says how many were
+left out. A run failed by a store error resumes at the next slot too.
 
 A client's `~/.config/ck/config.toml` holds the `ck worker` providers:
 

@@ -1696,3 +1696,59 @@ fn web_run_page_shows_unfinished_sweeps() {
         .unwrap_or_else(|| panic!("no summary in {page}"));
     assert!(summary_at < line_at, "the line is not after the summary");
 }
+
+#[test]
+fn search_page_says_keyword_only_when_embeddings_are_off() {
+    let server = TestServer::start_with_config("[embedding]\nmodel = \"none\"\n");
+    common::web::ensure_owner_password(&server);
+    seed(
+        &server,
+        "fact",
+        "Deploy policy",
+        "deploys run weekly",
+        "global",
+    );
+    seed(&server, "fact", "Release notes", "deploy deploy", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get("/records?q=deploy&all_repos=true");
+
+    assert_eq!(page.status, 200);
+    assert_eq!(
+        page.body.matches("class=\"notice\"").count(),
+        1,
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body
+            .contains("Results are keyword-only: embeddings are turned off"),
+        "{}",
+        page.body
+    );
+}
+
+#[test]
+fn search_page_has_no_notice_with_a_ready_model() {
+    let server = TestServer::start_with_config(&common::embedding::test_hash_config(&[&[
+        "deploy", "ship", "release",
+    ]]));
+    common::web::ensure_owner_password(&server);
+    seed(
+        &server,
+        "fact",
+        "Deploy policy",
+        "deploys run weekly",
+        "global",
+    );
+    seed(&server, "fact", "Release notes", "deploy deploy", "global");
+    common::embedding::wait_embedded(&server);
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get("/records?q=deploy&all_repos=true");
+
+    assert_eq!(page.status, 200);
+    assert!(!page.body.contains("class=\"notice\""), "{}", page.body);
+}

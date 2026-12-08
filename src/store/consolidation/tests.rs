@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Json;
+use axum::extract::{Extension, State};
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::api::{ClaimedStep, ProviderOffer};
+use crate::api::{ClaimRequest, ClaimedStep, ProviderOffer};
 use crate::config::JobSettings;
 use crate::consolidate::{
     BODY_CUT, Base, ConsolidationProgress, ItemInput, MAX_RECOMPUTES, Op, Proposal, StoredReport,
@@ -17,6 +20,7 @@ use crate::model::{
 use crate::store::records::load_record;
 use crate::store::search::SearchParams;
 use crate::store::{Store, StoreError, run_migrations, schema};
+use crate::worker::JobHost;
 
 const T0: &str = "2026-09-01T00:00:00Z";
 
@@ -4200,7 +4204,7 @@ fn a_run_with_embeddings_ready_completes_through_the_prepared_path() {
             &store,
             None,
             None,
-            |store, job| store.job_passages(job),
+            |store, job| store.job_passages(job, now),
             |store| store.claim_step("worker", &offers, &settings, now),
         )
         .unwrap();
@@ -4267,7 +4271,7 @@ fn a_bound_run_lists_the_passages_its_next_claim_searches() {
             .submit_step(step.job, &step.lease, &output, &settings, now)
             .unwrap();
     }
-    let texts = store.job_passages(run).unwrap();
+    let texts = store.job_passages(run, now).unwrap();
     assert!(texts.contains(&crate::embedding::record_text("shipping frequency", "", "")));
 
     semantic.prepare(run, &texts, None);
@@ -4277,4 +4281,630 @@ fn a_bound_run_lists_the_passages_its_next_claim_searches() {
     };
 
     assert!(claimed.is_ok(), "{claimed:?}");
+}
+
+fn long_topic_records(store: &mut Store, count: usize, now: Timestamp) {
+    for index in 0..count {
+        let body = format!(
+            "topicword {index} {}",
+            "lorem ipsum dolor sit amet ".repeat(80)
+        );
+        make_record(
+            store,
+            &format!("Topic {index}"),
+            &body[..1_500],
+            "global",
+            Status::Unverified,
+            Vec::new(),
+            now,
+            None,
+        );
+    }
+}
+
+fn long_topic_queries(store: &mut Store, count: usize) {
+    for index in 0..count {
+        store
+            .conn
+            .execute(
+                "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+                 VALUES (?1, NULL, 0, 0, 'laptop', ?2)",
+                params![format!("topicword question {index}"), T0],
+            )
+            .unwrap();
+    }
+}
+
+fn answer_candidates(prompt: &str) -> Vec<(String, Vec<Value>)> {
+    let message: Value = serde_json::from_str(prompt).unwrap();
+    message["queries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|query| {
+            (
+                query["text"].as_str().unwrap().to_string(),
+                query["candidates"].as_array().cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn first_candidate_answers(prompt: &str) -> String {
+    let message: Value = serde_json::from_str(prompt).unwrap();
+    let answers: Vec<Value> = message["queries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|query| {
+            let candidate = &query["candidates"].as_array().unwrap()[0];
+
+            json!({"query": query["handle"], "record": candidate["handle"], "reason": "same topic"})
+        })
+        .collect();
+
+    json!({"answers": answers}).to_string()
+}
+
+#[test]
+fn deferred_queries_are_asked_later_with_all_their_candidates() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    long_topic_records(&mut store, 8, now);
+    long_topic_queries(&mut store, 8);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let answer_steps = std::cell::RefCell::new(0);
+    let counts = std::cell::RefCell::new(Vec::new());
+
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" | "expand" => "{}".to_string(),
+        "answer" => {
+            *answer_steps.borrow_mut() += 1;
+            for (text, candidates) in answer_candidates(&step.prompt) {
+                asked.borrow_mut().push(text);
+                counts.borrow_mut().push(candidates.len());
+            }
+
+            first_candidate_answers(&step.prompt)
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    assert!(
+        answer_steps.into_inner() >= 2,
+        "the queries fit one batch; the test proves nothing"
+    );
+    let expected: Vec<String> = (0..8)
+        .map(|index| format!("topicword question {index}"))
+        .collect();
+    assert_eq!(
+        asked.into_inner(),
+        expected,
+        "a query was skipped, repeated or asked past a deferral"
+    );
+    assert!(
+        counts.into_inner().iter().all(|count| *count == 5),
+        "a query lost its candidates"
+    );
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(report.gaps.is_empty(), "{:?}", report.gaps);
+}
+
+#[test]
+fn a_deferred_query_survives_lease_replay_and_stale_recompute() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    long_topic_records(&mut store, 8, now);
+    long_topic_queries(&mut store, 8);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let settings = settings();
+    let offers = offers();
+    let mut submitted = Vec::new();
+
+    let (step, chosen_title) = loop {
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .expect("the run continues");
+        if step.step != "answer" {
+            let output = "{}".to_string();
+            store
+                .submit_step(step.job, &step.lease, &output, &settings, now)
+                .unwrap();
+            continue;
+        }
+        let chosen = answer_candidates(&step.prompt)
+            .into_iter()
+            .find(|(text, _)| text == "topicword question 0")
+            .map(|(_, candidates)| candidates[0]["title"].as_str().unwrap().to_string())
+            .expect("the first batch asks query 0");
+        break (step, chosen);
+    };
+    submitted.push(step.prompt.clone());
+    store
+        .submit_step(
+            step.job,
+            &step.lease,
+            &first_candidate_answers(&step.prompt),
+            &settings,
+            now,
+        )
+        .unwrap();
+    let chosen = record_by_title(&store, &chosen_title);
+    rewrite(&mut store, &chosen.id, |state| {
+        state.content.body.push_str(" edited");
+    });
+
+    let second = store
+        .claim_step("worker", &offers, &settings, now)
+        .unwrap()
+        .expect("the deferred batch is next");
+    assert_eq!(second.step, "answer");
+    let first_text = answer_candidates(&second.prompt)[0].0.clone();
+    assert_eq!(
+        first_text, "topicword question 3",
+        "packing moved past a deferral"
+    );
+    let later = now + Duration::from_secs(121);
+    let replayed = store
+        .claim_step("worker", &offers, &settings, later)
+        .unwrap()
+        .expect("the expired lease is replayed");
+    assert_eq!(replayed.prompt, second.prompt, "the batch was rewritten");
+    assert_eq!(replayed.step, "answer");
+
+    let mut pending = Some(replayed);
+    while let Some(step) = pending {
+        if step.step == "answer" {
+            assert!(
+                answer_candidates(&step.prompt)
+                    .iter()
+                    .all(|(_, candidates)| candidates.len() == 5),
+                "a submitted answer prompt lost candidates"
+            );
+            submitted.push(step.prompt.clone());
+        }
+        let output = match step.step.as_str() {
+            "review" | "expand" => "{}".to_string(),
+            "answer" => first_candidate_answers(&step.prompt),
+            other => panic!("unexpected step {other}"),
+        };
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, later)
+            .unwrap();
+        pending = store
+            .claim_step("worker", &offers, &settings, later)
+            .unwrap();
+    }
+
+    assert!(
+        submitted.len() > 3,
+        "the stale answer did not cause a second answer pass"
+    );
+    for index in 0..8 {
+        let alias = format!("topicword question {index}");
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM record_aliases WHERE alias_norm = ?1",
+                [&alias],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{alias} was applied {count} times");
+    }
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    assert!(report.gaps.is_empty(), "{:?}", report.gaps);
+}
+
+#[test]
+fn a_query_too_large_alone_is_reported_with_its_left_out_candidates() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    long_topic_records(&mut store, 5, now);
+    long_topic_queries(&mut store, 1);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    let settings = settings();
+    let small = vec![ProviderOffer {
+        name: "p".to_string(),
+        max_input_chars: 6_000,
+    }];
+    let mut asked = None;
+    while let Some(step) = store.claim_step("worker", &small, &settings, now).unwrap() {
+        let output = match step.step.as_str() {
+            "review" | "expand" => "{}".to_string(),
+            "answer" => {
+                let queries = answer_candidates(&step.prompt);
+                assert_eq!(queries.len(), 1);
+                let count = queries[0].1.len();
+                assert!((1..5).contains(&count), "the query fit whole");
+                asked = Some(count);
+
+                first_candidate_answers(&step.prompt)
+            }
+            other => panic!("unexpected step {other}"),
+        };
+        store
+            .submit_step(step.job, &step.lease, &output, &settings, now)
+            .unwrap();
+    }
+
+    let asked = asked.expect("the run asked its query");
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let expected = format!(
+        "was asked with {asked} of 5 candidates; {} left out",
+        5 - asked
+    );
+    assert!(
+        report.notes.iter().any(|note| note.contains(&expected)),
+        "{:?}",
+        report.notes
+    );
+    let aliases: i64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM record_aliases WHERE alias_norm = 'topicword question 0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(aliases, 1, "the query's alias was not applied");
+}
+
+fn run_with_records(store: &mut Store, count: usize, now: Timestamp) -> (i64, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut texts = Vec::new();
+    for index in 0..count {
+        let title = format!("Review record {index:02}");
+        let body = format!("review body {index} about topic {index}");
+        let record = make_record(
+            store,
+            &title,
+            &body,
+            "global",
+            Status::Unverified,
+            Vec::new(),
+            now,
+            None,
+        );
+        texts.push(crate::embedding::record_text(&title, "", &body));
+        ids.push(record.id);
+    }
+    seed_input(store, "run seed", &ids);
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+
+    (run, texts)
+}
+
+fn claim_json() -> Json<ClaimRequest> {
+    Json(ClaimRequest {
+        providers: offers(),
+        repos: Vec::new(),
+    })
+}
+
+async fn claim_worker(
+    state: &crate::server::AppState,
+) -> Result<Json<crate::api::ClaimResponse>, crate::server::ApiError> {
+    crate::server::jobs::claim(
+        State(state.clone()),
+        Extension(crate::server::Device {
+            name: "worker".to_string(),
+        }),
+        claim_json(),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_run_claims_its_first_review_batch_in_one_request() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let (run, _texts) = run_with_records(&mut store, 12, now);
+    let semantic = crate::embedding::Semantic::with_embedder(Arc::new(
+        crate::embedding::test_hash::TestHash::new(&[]),
+    ));
+    store.set_semantic(Arc::clone(&semantic));
+    let state = crate::server::test_state(store);
+
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the first claim is not delayed");
+    assert_eq!(step.job, run);
+    assert_eq!(step.step, "review");
+    for index in 0..12 {
+        assert!(
+            step.prompt.contains(&format!("Review record {index:02}")),
+            "the prompt is missing record {index}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_review_batches_are_prepared_by_their_own_claims() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let (run, texts) = run_with_records(&mut store, 30, now);
+    let (gated, received, permits) = crate::embedding::GatedEmbedder::new();
+    for _ in 0..64 {
+        permits.send(()).unwrap();
+    }
+    let semantic = crate::embedding::Semantic::with_embedder(Arc::new(gated));
+    store.set_semantic(Arc::clone(&semantic));
+    let state = crate::server::test_state(store);
+
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the first review batch is ready");
+    assert_eq!(step.step, "review");
+    let mut first = Vec::new();
+    while let Ok(text) = received.try_recv() {
+        first.push(text);
+    }
+    let mut expected = texts[..20].to_vec();
+    first.sort();
+    expected.sort();
+    assert_eq!(first, expected, "the first claim prepares its own batch");
+
+    let outcome = crate::server::jobs::submit(
+        State(state.clone()),
+        axum::extract::Path(step.job),
+        Json(crate::api::StepResult {
+            lease: step.lease,
+            output: "{}".to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.0.job, run);
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the second review batch is ready");
+    assert_eq!(step.step, "review");
+    let mut second = Vec::new();
+    while let Ok(text) = received.try_recv() {
+        second.push(text);
+    }
+    let mut expected = texts[20..].to_vec();
+    second.sort();
+    expected.sort();
+    assert_eq!(second, expected, "the second claim prepares the rest");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_claim_over_budget_resumes_without_embedding_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ck.db");
+    let mut store = Store::open(&path).unwrap();
+    let now = t_run();
+    let (run, texts_expected) = run_with_records(&mut store, 12, now);
+    let (gated, received, permits) = crate::embedding::GatedEmbedder::new();
+    let semantic = crate::embedding::Semantic::with_embedder(Arc::new(gated));
+    store.set_semantic(Arc::clone(&semantic));
+    let mut state = crate::server::test_state(store);
+    state.prepare_budget = Duration::from_millis(200);
+
+    let before = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT state, lease, attempts, progress FROM jobs WHERE id = ?1",
+            [run],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let first = {
+        let state = state.clone();
+        tokio::spawn(async move { claim_worker(&state).await })
+    };
+    let first_text = received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the claim starts embedding");
+
+    let write_state = state.clone();
+    let write = tokio::spawn(async move {
+        crate::server::run_store(&write_state, |store| {
+            store.create_record(
+                RecordState::new_from_client(
+                    RecordContent {
+                        kind: "fact".to_string(),
+                        title: "During preparation".to_string(),
+                        body: "a write".to_string(),
+                        aliases: Vec::new(),
+                        scope: "global".to_string(),
+                        valid_from: None,
+                        valid_until: None,
+                    },
+                    "dev",
+                    crate::model::now(),
+                ),
+                &Change {
+                    action: Action::Add,
+                    device: Some("dev".to_string()),
+                    restored_from: None,
+                },
+            )
+        })
+        .await
+    });
+    let raw = tokio::task::spawn_blocking({
+        let path = path.clone();
+        move || {
+            let conn = crate::store::open_file(&path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), write)
+        .await
+        .expect("the store lock was held during preparation")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), raw)
+        .await
+        .expect("the database was locked during preparation")
+        .unwrap();
+
+    std::thread::sleep(Duration::from_millis(300));
+    permits.send(()).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the claim answered")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.body.error, "preparing");
+    assert!(
+        error.body.message.contains("1 of 12"),
+        "{}",
+        error.body.message
+    );
+    let after = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row(
+            "SELECT state, lease, attempts, progress FROM jobs WHERE id = ?1",
+            [run],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(after.0, "pending");
+    assert_eq!(after.1, None);
+    assert_eq!(after.2, before.2);
+    assert_eq!(after.3, before.3);
+
+    for _ in 0..11 {
+        permits.send(()).unwrap();
+    }
+    let reply = claim_worker(&state).await.unwrap();
+    let step = reply.0.step.expect("the resumed claim returns the step");
+    assert_eq!(step.step, "review");
+    let mut seen = vec![first_text];
+    while let Ok(text) = received.try_recv() {
+        seen.push(text);
+    }
+    let mut expected = texts_expected.clone();
+    seen.sort();
+    expected.sort();
+    assert_eq!(seen, expected, "each passage was embedded exactly once");
+}
+
+#[test]
+fn a_run_failed_by_a_submit_store_error_resumes_at_its_schedule_slot() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    let now = t_run();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER inject_submit_error BEFORE UPDATE OF state ON jobs
+             WHEN OLD.state = 'running' AND NEW.state = 'pending'
+             BEGIN SELECT RAISE(ABORT, 'injected store error'); END",
+        )
+        .unwrap();
+    let host = crate::server::jobs::ServerHost {
+        store: std::sync::Arc::new(std::sync::Mutex::new(store)),
+        settings: std::sync::Arc::new(settings()),
+    };
+    let request = crate::api::ClaimRequest {
+        providers: offers(),
+        repos: Vec::new(),
+    };
+    let step = host.claim(&request).unwrap().expect("the review step");
+    assert_eq!(step.step, "review");
+    let prompt = step.prompt.clone();
+    let result = host.submit(
+        run,
+        &crate::api::StepResult {
+            lease: step.lease,
+            output: "{}".to_string(),
+        },
+    );
+    assert!(
+        matches!(&result, Err(crate::worker::HostError::Failed(message)) if message.contains("injected store error")),
+        "{result:?}"
+    );
+    {
+        let store = host.store.lock().unwrap();
+        let (state, error) = run_state(&store, run);
+        assert_eq!(state, "failed");
+        assert!(
+            error.unwrap_or_default().contains("injected store error"),
+            "the run keeps the submit error"
+        );
+        let retry_at: Option<String> = store
+            .conn
+            .query_row("SELECT retry_at FROM jobs WHERE id = ?1", [run], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(retry_at, None, "a run has no backoff retry");
+    }
+    {
+        let mut store = host.store.lock().unwrap();
+        store
+            .job_tick(&settings(), now + Duration::from_secs(24 * 60 * 60))
+            .unwrap();
+        assert_eq!(run_state(&store, run).0, "failed");
+        store
+            .conn
+            .execute_batch("DROP TRIGGER IF EXISTS inject_submit_error")
+            .unwrap();
+        let (again, outcome) = store
+            .start_consolidation(super::Trigger::Schedule, 90, now)
+            .unwrap();
+        assert_eq!(again, run);
+        assert_eq!(outcome, super::StartOutcome::Retried);
+    }
+    let step = host
+        .claim(&request)
+        .unwrap()
+        .expect("the kept review batch");
+    assert_eq!(step.step, "review");
+    assert_eq!(step.prompt, prompt, "the failed submit kept its batch");
+    let mut current = Some(step);
+    while let Some(step) = current {
+        host.submit(
+            run,
+            &crate::api::StepResult {
+                lease: step.lease,
+                output: "{}".to_string(),
+            },
+        )
+        .unwrap();
+        current = host.claim(&request).unwrap();
+    }
+    assert_eq!(run_state(&host.store.lock().unwrap(), run).0, "done");
 }

@@ -1,0 +1,866 @@
+version = 2
+
+# questions v2 — frozen before its first real-model run.
+#
+# Every question is marked split = "tune" or "hold": TUNE questions may have
+# informed tuning; HOLD questions were newly written for v2 and were never used
+# in a real-model run or tuning. origin = "v1" means the question is verbatim
+# from questions v1; origin = "new" means it was written for v2. lang is the
+# language a paraphrased question is written in.
+#
+# Once this file has been committed and run on the real model, a question
+# changes only to correct a factual error, recorded with its remeasurement.
+
+[[questions]]
+type = "exact_id"
+text = "r000000000"
+expect = "r000000000"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000001"
+expect = "r000000001"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000002"
+expect = "r000000002"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000015"
+expect = "r000000015"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000005"
+expect = "r000000005"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000034"
+expect = "r000000034"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000008"
+expect = "r000000008"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000037"
+expect = "r000000037"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000017"
+expect = "r000000017"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "exact_id"
+text = "r000000028"
+expect = "r000000028"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "jb-prod"
+expect = "r000000003"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "deploy freeze"
+expect = "r000000005"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "retention"
+expect = "r000000015"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "billing-api"
+expect = "r000000002"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "widgets release"
+expect = "r000000040"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "deploy day"
+expect = "r000000000"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "throttle limit"
+expect = "r000000031"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "node runtime"
+expect = "r000000026"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "php version"
+expect = "r000000027"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "alias"
+text = "image bucket"
+expect = "r000000029"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "which service consumes the invoices queue"
+expect = "r000000002"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "what does the checkout service consume"
+expect = "r000000002"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "which service sends an invoice request to the billing api"
+expect = "r000000070"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "what does the widgets release checklist depend on"
+expect = "r000000040"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "what does the widgets feature flag rollout depend on"
+expect = "r000000041"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "which record does the widgets release checklist depend on"
+expect = "r000000032"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "what does billing api read from the invoices queue"
+expect = "r000000002"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "which queue feeds billing api"
+expect = "r000000069"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "which record supersedes the november deployment freeze"
+expect = "r000000005"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "relationship"
+text = "which record supersedes the old three day kafka retention"
+expect = "r000000015"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "widgets deploy day"
+expect = "r000000000"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "ck server port"
+expect = "r000000001"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "billing api invoices queue"
+expect = "r000000002"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "aws profile for production"
+expect = "r000000003"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "cloudflare profile"
+expect = "r000000004"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "change freeze dates"
+expect = "r000000005"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "read replica for reporting queries"
+expect = "r000000007"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "rust toolchain version"
+expect = "r000000008"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "test workers limit"
+expect = "r000000009"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "sqlserver container reboot"
+expect = "r000000010"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "postmark email"
+expect = "r000000011"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "feature flags"
+expect = "r000000012"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "squash merge"
+expect = "r000000013"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "sentry dsn"
+expect = "r000000014"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "direct"
+text = "kafka retention"
+expect = "r000000015"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "is the holiday deploy freeze active now"
+expect = "r000000005"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "who is on the december support rota"
+expect = "r000000125"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "when does the annual security audit start"
+expect = "r000000127"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "is conference travel allowed this month"
+expect = "r000000129"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "how long does the december production blackout last"
+expect = "r000000131"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "when does january maintenance start"
+expect = "r000000133"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "when is the march release window"
+expect = "r000000135"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "can I deploy during the blackout"
+expect = "r000000131"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "what is allowed during the holiday change freeze"
+expect = "r000000005"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "time_scoped"
+text = "when can conference travel happen"
+expect = "r000000129"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "when do widgets deploys actually run now"
+expect = "r000000000"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "what is the current kafka retention"
+expect = "r000000015"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "how long do redis sessions last now"
+expect = "r000000017"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "when is staging turned off now"
+expect = "r000000020"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "when do nightly backups run now"
+expect = "r000000019"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "what is the current api rate limit"
+expect = "r000000031"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "which node version do frontend builds use now"
+expect = "r000000026"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "which php version runs in production now"
+expect = "r000000027"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "where is terraform state stored now"
+expect = "r000000028"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "superseded"
+text = "when does the vendor contract renew now"
+expect = "r000000037"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "what encryption does the office wifi use"
+expect = "r000000090"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "how often is phishing awareness training required"
+expect = "r000000089"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "what accessibility standard do widgets audits target"
+expect = "r000000053"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "which hypervisor does the homelab use"
+expect = "r000000035"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "which GPU does the desktop machine have"
+expect = "r000000023"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "how far ahead should travel be booked"
+expect = "r000000095"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "how are user visible changes announced"
+expect = "r000000098"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "what are the interview stages"
+expect = "r000000093"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "do large expenses need a receipt"
+expect = "r000000094"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "unseen_topic"
+text = "when does customer support answer tickets"
+expect = "r000000096"
+split = "tune"
+origin = "v1"
+
+[[questions]]
+type = "paraphrased"
+text = "which weekday do we ship the gadget app to prod"
+expect = "r000000000"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "where does the payments backend get its work items"
+expect = "r000000002"
+repo = "github.com/acme/billing"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "which cloud credentials do I use for live systems"
+expect = "r000000003"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "can I release something during christmas"
+expect = "r000000005"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "should I add React to the UI"
+expect = "r000000006"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "where should I run analytics SQL without hurting the main database"
+expect = "r000000007"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "how many parallel test processes are allowed"
+expect = "r000000009"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "which service delivers outgoing emails to customers"
+expect = "r000000011"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "how long are events kept on the message broker"
+expect = "r000000015"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "how are admin secrets stored"
+expect = "r000000016"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "when do logged-in users get signed out"
+expect = "r000000017"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "what time do database dumps happen"
+expect = "r000000019"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "are scheduled tasks in local time"
+expect = "r000000021"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "is the test environment turned off on weekends"
+expect = "r000000020"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "pada hari apa rilis ke produksi"
+expect = "r000000000"
+repo = "github.com/acme/widgets"
+split = "tune"
+origin = "v1"
+lang = "id"
+
+[[questions]]
+type = "paraphrased"
+text = "con que frecuencia se hacen las copias de seguridad"
+expect = "r000000019"
+split = "tune"
+origin = "v1"
+lang = "es"
+
+[[questions]]
+type = "paraphrased"
+text = "where do uploaded pictures get stored"
+expect = "r000000029"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "which package manager does the web repo use"
+expect = "r000000030"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "how do I reach internal services from my laptop"
+expect = "r000000036"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "who processes credit cards"
+expect = "r000000034"
+split = "tune"
+origin = "v1"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "jam berapa backup database dilakukan setiap malam"
+expect = "r000000019"
+split = "tune"
+origin = "v1"
+lang = "id"
+
+[[questions]]
+type = "paraphrased"
+text = "where does promtail deliver application output and how long is it kept"
+expect = "r000000025"
+split = "hold"
+origin = "new"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "nobody responds within ten minutes, who gets alerted next"
+expect = "r000000073"
+split = "hold"
+origin = "new"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "what percentage of spans are sampled before export"
+expect = "r000000082"
+split = "hold"
+origin = "new"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "what compressed limit must the frontend stay under"
+expect = "r000000045"
+repo = "github.com/acme/widgets"
+split = "hold"
+origin = "new"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "where should someone record a summary of a discussion and when"
+expect = "r000000091"
+split = "hold"
+origin = "new"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "when does the schema change happen on tuesdays"
+expect = "r000000074"
+split = "hold"
+origin = "new"
+lang = "en"
+
+[[questions]]
+type = "paraphrased"
+text = "di mana sakelar fitur untuk toko daring dikelola"
+expect = "r000000012"
+split = "hold"
+origin = "new"
+lang = "id"
+
+[[questions]]
+type = "paraphrased"
+text = "kapan salinan data uji diperbarui dari produksi"
+expect = "r000000039"
+split = "hold"
+origin = "new"
+lang = "id"
+
+[[questions]]
+type = "paraphrased"
+text = "berapa shard yang dipakai cache produksi"
+expect = "r000000076"
+split = "hold"
+origin = "new"
+lang = "id"
+
+[[questions]]
+type = "paraphrased"
+text = "tahapan apa saja untuk merekrut insinyur baru"
+expect = "r000000093"
+split = "hold"
+origin = "new"
+lang = "id"
+
+[[questions]]
+type = "paraphrased"
+text = "qué tecnología indexa las palabras clave"
+expect = "r000000033"
+split = "hold"
+origin = "new"
+lang = "es"
+
+[[questions]]
+type = "paraphrased"
+text = "cómo se limpian los recursos estáticos después de un cambio"
+expect = "r000000077"
+split = "hold"
+origin = "new"
+lang = "es"
+
+[[questions]]
+type = "paraphrased"
+text = "con qué frecuencia aprende el personal a detectar correos falsos"
+expect = "r000000089"
+split = "hold"
+origin = "new"
+lang = "es"
+
+[[questions]]
+type = "paraphrased"
+text = "a qué hora atienden las consultas entre semana"
+expect = "r000000096"
+split = "hold"
+origin = "new"
+lang = "es"
+
+[[questions]]
+type = "paraphrased"
+text = "wie werden änderungen zusammengeführt und was passiert mit dem zweig"
+expect = "r000000013"
+split = "hold"
+origin = "new"
+lang = "de"
+
+[[questions]]
+type = "paraphrased"
+text = "in welchem abstand sammelt der überwacher messwerte"
+expect = "r000000081"
+split = "hold"
+origin = "new"
+lang = "de"
+
+[[questions]]
+type = "paraphrased"
+text = "welches protokoll schützt den fernzugriff auf das heimnetz"
+expect = "r000000087"
+split = "hold"
+origin = "new"
+lang = "de"
+
+[[questions]]
+type = "paraphrased"
+text = "woraus erzeugt die pipeline die ankündigung für nutzer"
+expect = "r000000099"
+split = "hold"
+origin = "new"
+lang = "de"

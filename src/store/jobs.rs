@@ -1835,13 +1835,13 @@ fn passage_text(content: &crate::model::RecordContent) -> String {
 
 impl Store {
     /// The passage texts of a job's stored findings; an unknown job is empty.
-    pub fn job_passages(&self, job: i64) -> Result<Vec<String>, StoreError> {
+    pub fn job_passages(&self, job: i64, now: Timestamp) -> Result<Vec<String>, StoreError> {
         let Some(row) = load_job(&self.conn, job)? else {
             return Ok(Vec::new());
         };
         // A consolidation run searches with its records and queries.
         if row.job_type == "consolidation" {
-            return crate::store::consolidation::run_passages(&self.conn, &row);
+            return crate::store::consolidation::run_passages(&self.conn, &row, now);
         }
         // Only extraction progress holds findings; a correction embeds nothing.
         if row.job_type != "extraction" {
@@ -4275,7 +4275,7 @@ mod tests {
         judge_job(&mut store, &settings);
         let before = store.conn.total_changes();
 
-        assert_eq!(store.job_passages(1).unwrap().len(), 1);
+        assert_eq!(store.job_passages(1, at(T3)).unwrap().len(), 1);
         assert!(
             store
                 .submit_passages(1, "wrong lease", "{}")
@@ -4288,7 +4288,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(store.job_passages(999).unwrap().is_empty());
+        assert!(store.job_passages(999, at(T3)).unwrap().is_empty());
 
         assert_eq!(store.conn.total_changes(), before);
     }
@@ -4352,7 +4352,7 @@ mod tests {
         let (embedder, calls) = counting_semantic();
         store.set_semantic(std::sync::Arc::clone(&embedder));
         let offers = offers(&[("fake", 100_000)]);
-        let texts = store.job_passages(1).unwrap();
+        let texts = store.job_passages(1, at(T3)).unwrap();
         assert_eq!(
             embedder.prepare(1, &texts, None),
             crate::embedding::Preparation::Done
@@ -4414,7 +4414,7 @@ mod tests {
         let (embedder, calls) = counting_semantic();
         store.set_semantic(std::sync::Arc::clone(&embedder));
         let offers = offers(&[("fake", 100_000)]);
-        let texts = store.job_passages(1).unwrap();
+        let texts = store.job_passages(1, at(T3)).unwrap();
         assert_eq!(texts.len(), 2);
         assert_eq!(
             embedder.prepare(1, &texts, None),
@@ -4575,7 +4575,7 @@ mod tests {
             error,
             StoreError::NotPrepared { job: Some(1), .. }
         ));
-        let texts = store.job_passages(1).unwrap();
+        let texts = store.job_passages(1, at(T3)).unwrap();
         embedder.prepare(1, &texts, None);
         let step = {
             let _guard = embedder.strict(&[1]);

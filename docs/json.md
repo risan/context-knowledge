@@ -27,7 +27,8 @@ A refused HTTP request answers with:
 - `error` — a stable code: `invalid`, `unauthorized`, `owner_password_required`,
   `owner_password_invalid`, `owner_password_not_set`, `not_found`,
   `version_conflict`, `owner_throttled`, `store_busy`, `lease_lost`,
-  `store_error`.
+  `store_error`, `preparing`. A `preparing` answer (`503`) changed nothing;
+  send the same request again.
 - `message` — the human-readable reason.
 - `current_version` — the record's current version on a `version_conflict`.
 
@@ -229,6 +230,10 @@ other route.
   `JobView`.
 - A result or failure with a lease the job no longer holds answers `409` with
   error `lease_lost`.
+- A store error while applying a result answers `500` with error `store_error`
+  and fails the job: `failures` rises and `retry_at` follows the
+  1/4/16/64/256-minute backoff, or stays `null` for a consolidation run. A lost
+  lease still records nothing.
 
 A `StepOutcome` is `{"job":12,"state":"done","step":"extract","message":"done: 2 findings (...)"}`;
 `state` is `pending`, `running`, `done` or `failed`.

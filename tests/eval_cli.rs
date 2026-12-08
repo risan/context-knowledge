@@ -26,10 +26,14 @@ fn eval_prints_the_table_for_both_modes() {
     let code = finished.output.status.code().unwrap();
     assert!(code == 0 || code == 1, "{code}: {stdout}");
     assert!(stdout.starts_with("ck eval: fixture v1"), "{stdout}");
+    assert!(stdout.contains("questions v2 ("), "{stdout}");
     for kind in QuestionType::ALL {
         assert!(stdout.contains(kind.as_str()), "{stdout}");
     }
     assert!(stdout.contains("\nall "), "{stdout}");
+    for label in ["paraphrased tune", "paraphrased hold", "cross-language"] {
+        assert!(stdout.contains(label), "{stdout}");
+    }
     assert_eq!(stdout.matches("gate: ").count(), 4, "{stdout}");
     assert!(stdout.contains("result: "), "{stdout}");
     if stdout.contains("result: pass") {
@@ -37,6 +41,45 @@ fn eval_prints_the_table_for_both_modes() {
     } else {
         assert_eq!(code, 1);
     }
+}
+
+#[test]
+fn eval_runs_questions_v1_on_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(temp.path(), "[embedding]\nmodel = \"test-hash\"\n");
+    let mut command = ck_command(temp.path());
+    command
+        .args(["eval", "--questions", "v1", "--config"])
+        .arg(&path);
+    let finished = run_with_timeout(&mut command, 60);
+
+    assert!(!finished.timed_out, "ck eval timed out");
+    let stdout = String::from_utf8_lossy(&finished.output.stdout);
+    let code = finished.output.status.code().unwrap();
+    assert!(code == 0 || code == 1, "{code}: {stdout}");
+    assert!(stdout.contains("questions v1 (105)"), "{stdout}");
+    assert!(!stdout.contains("paraphrased tune"), "{stdout}");
+    assert!(!stdout.contains("paraphrased hold"), "{stdout}");
+    assert!(!stdout.contains("cross-language"), "{stdout}");
+}
+
+#[test]
+fn eval_rejects_an_unknown_question_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(temp.path(), "[embedding]\nmodel = \"test-hash\"\n");
+    let mut command = ck_command(temp.path());
+    command
+        .args(["eval", "--questions", "v3", "--config"])
+        .arg(&path);
+    let finished = run_with_timeout(&mut command, 30);
+
+    assert!(!finished.timed_out);
+    assert_eq!(finished.output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&finished.output.stderr).contains("v1 or v2"),
+        "{}",
+        String::from_utf8_lossy(&finished.output.stderr)
+    );
 }
 
 #[test]

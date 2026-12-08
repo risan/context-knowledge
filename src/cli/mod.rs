@@ -157,6 +157,8 @@ pub enum Command {
     Eval {
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long, default_value = "v2")]
+        questions: String,
     },
     Bench {
         #[command(subcommand)]
@@ -422,7 +424,7 @@ pub fn run() -> ExitCode {
         Command::Model { command } => match command {
             ModelCommand::Install { from, config } => eval_commands::model_install(from, config),
         },
-        Command::Eval { config } => eval_commands::eval(config),
+        Command::Eval { config, questions } => eval_commands::eval(config, &questions),
         Command::Bench { command } => match command {
             BenchCommand::Prepare {
                 dir,

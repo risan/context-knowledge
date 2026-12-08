@@ -750,7 +750,10 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(store.job_passages(step.job).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            store.job_passages(step.job, crate::model::now()).unwrap(),
+            Vec::<String>::new()
+        );
         assert_eq!(
             store.submit_passages(step.job, &step.lease, "{}").unwrap(),
             Vec::<String>::new()

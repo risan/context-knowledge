@@ -50,7 +50,13 @@ pub fn model_install(from: Option<PathBuf>, config_flag: Option<PathBuf>) -> Res
     Ok(())
 }
 
-pub fn eval(config_flag: Option<PathBuf>) -> Result<(), Failure> {
+pub fn eval(config_flag: Option<PathBuf>, questions: &str) -> Result<(), Failure> {
+    let questions = match questions {
+        "v1" => crate::eval::questions(),
+        "v2" => crate::eval::questions_v2(),
+        _ => return Err(Failure::error("--questions must be v1 or v2")),
+    }
+    .map_err(Failure::error)?;
     let config = embedding_config(config_flag.as_deref())?;
     let name = config.model.name();
     let embedder: Arc<dyn Embedder> = match &config.model {
@@ -71,7 +77,7 @@ pub fn eval(config_flag: Option<PathBuf>) -> Result<(), Failure> {
         }
     };
 
-    let report = crate::eval::run(embedder).map_err(Failure::error)?;
+    let report = crate::eval::run(embedder, questions).map_err(Failure::error)?;
     print!("{}", crate::eval::render(&report));
     if report.passed() {
         return Ok(());

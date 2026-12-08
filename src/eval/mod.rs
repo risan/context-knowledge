@@ -1,3 +1,5 @@
+mod words;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -14,6 +16,7 @@ use crate::store::{Store, StoredRecord};
 
 const FIXTURE: &str = include_str!("../../eval/fixture.toml");
 const QUESTIONS: &str = include_str!("../../eval/questions.toml");
+const QUESTIONS_V2: &str = include_str!("../../eval/questions-v2.toml");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +111,53 @@ impl QuestionType {
     }
 }
 
+/// Whether a v2 question was already used for tuning or is held back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Split {
+    Tune,
+    Hold,
+}
+
+/// Where a v2 question came from: reused v1 text, or newly written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    V1,
+    New,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    En,
+    Id,
+    Es,
+    De,
+}
+
+impl Lang {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Id => "id",
+            Lang::Es => "es",
+            Lang::De => "de",
+        }
+    }
+}
+
+/// Fixture v1 is frozen, so its one non-English record is a constant.
+const NON_ENGLISH_RECORDS: [(&str, Lang); 1] = [("r000000020", Lang::Id)];
+
+fn record_lang(id: &str) -> Lang {
+    NON_ENGLISH_RECORDS
+        .iter()
+        .find(|(record, _)| *record == id)
+        .map(|(_, lang)| *lang)
+        .unwrap_or(Lang::En)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Question {
@@ -116,6 +166,12 @@ pub struct Question {
     pub text: String,
     pub expect: String,
     pub repo: Option<String>,
+    #[serde(default)]
+    pub split: Option<Split>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    #[serde(default)]
+    pub lang: Option<Lang>,
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +299,16 @@ pub fn questions() -> Result<QuestionSet, String> {
     })
 }
 
+pub fn questions_v2() -> Result<QuestionSet, String> {
+    let file: QuestionFile = toml::from_str(QUESTIONS_V2)
+        .map_err(|error| format!("invalid questions-v2.toml: {error}"))?;
+
+    Ok(QuestionSet {
+        version: file.version,
+        questions: file.questions,
+    })
+}
+
 fn parse_time(text: &str, field: &str) -> Result<Timestamp, String> {
     text.parse::<Timestamp>()
         .map_err(|error| format!("invalid {field} {text:?}: {error}"))
@@ -290,6 +356,10 @@ pub fn validate(fixture: &Fixture, questions: &QuestionSet) -> Result<(), String
                 ));
             }
         }
+    }
+    if questions.version >= 2 {
+        v2_question_rules(&file, &crate::eval::questions()?, questions)?;
+        v2_counts(questions)?;
     }
 
     let mut counts = BTreeMap::new();
@@ -374,6 +444,132 @@ pub fn validate(fixture: &Fixture, questions: &QuestionSet) -> Result<(), String
     Ok(())
 }
 
+fn same_question(left: &Question, right: &Question) -> bool {
+    left.kind == right.kind
+        && left.text == right.text
+        && left.expect == right.expect
+        && left.repo == right.repo
+}
+
+/// The v2-only rules: every question is marked TUNE or HOLD and records its
+/// origin; a reused v1 question is TUNE and really is in v1; a paraphrase names
+/// its language and reuses no title or alias word of its record. All word
+/// offenders are reported together.
+fn v2_question_rules(
+    file: &FixtureFile,
+    v1: &QuestionSet,
+    questions: &QuestionSet,
+) -> Result<(), String> {
+    let mut offenders = Vec::new();
+    for question in &questions.questions {
+        let Some(split) = question.split else {
+            return Err(format!("question {:?} has no split", question.text));
+        };
+        let Some(origin) = question.origin else {
+            return Err(format!("question {:?} has no origin", question.text));
+        };
+        match origin {
+            Origin::V1 => {
+                if split != Split::Tune {
+                    return Err(format!("question {:?} must be tune", question.text));
+                }
+                if !v1.questions.iter().any(|old| same_question(old, question)) {
+                    return Err(format!(
+                        "question {:?} is not in questions v1",
+                        question.text
+                    ));
+                }
+            }
+            Origin::New => {
+                if v1.questions.iter().any(|old| same_question(old, question)) {
+                    return Err(format!("question {:?} is in questions v1", question.text));
+                }
+            }
+        }
+        if question.kind == QuestionType::Paraphrased {
+            let Some(lang) = question.lang else {
+                return Err(format!("question {:?} has no lang", question.text));
+            };
+            let Some(expected) = file
+                .records
+                .iter()
+                .find(|record| record.id == question.expect)
+            else {
+                // The per-question loop reports a missing expected record.
+                continue;
+            };
+            let reused =
+                words::reused_words(&question.text, lang, &expected.title, &expected.aliases);
+            if !reused.is_empty() {
+                offenders.push(format!(
+                    "question {:?} reuses {reused:?} of {:?}",
+                    question.text, question.expect
+                ));
+            }
+        } else if question.lang.is_some() {
+            return Err(format!(
+                "question {:?} has a lang; only paraphrased questions carry one",
+                question.text
+            ));
+        }
+    }
+    if !offenders.is_empty() {
+        return Err(offenders.join("; "));
+    }
+
+    Ok(())
+}
+
+/// A v2 set has at least 12 cross-language paraphrased questions covering
+/// Indonesian, Spanish and German, and at least 15 HOLD paraphrases.
+fn v2_counts(questions: &QuestionSet) -> Result<(), String> {
+    let paraphrased: Vec<&Question> = questions
+        .questions
+        .iter()
+        .filter(|question| question.kind == QuestionType::Paraphrased)
+        .collect();
+    let cross_language: Vec<&&Question> = paraphrased
+        .iter()
+        .filter(|question| {
+            question.lang.is_some_and(|lang| {
+                matches!(lang, Lang::Id | Lang::Es | Lang::De)
+                    && lang != record_lang(&question.expect)
+            })
+        })
+        .collect();
+    if cross_language.len() < 12 {
+        return Err(format!(
+            "only {} cross-language paraphrased questions; the set needs 12",
+            cross_language.len()
+        ));
+    }
+    for (lang, name) in [
+        (Lang::Id, "Indonesian"),
+        (Lang::Es, "Spanish"),
+        (Lang::De, "German"),
+    ] {
+        if !cross_language
+            .iter()
+            .any(|question| question.lang == Some(lang))
+        {
+            return Err(format!(
+                "no paraphrased question in {name}; the set needs Indonesian, Spanish and German"
+            ));
+        }
+    }
+    let hold = paraphrased
+        .iter()
+        .filter(|question| question.split == Some(Split::Hold))
+        .count();
+    if hold < 15 {
+        return Err(format!(
+            "only {hold} hold paraphrased questions; the set needs 15"
+        ));
+    }
+
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TypeScore {
     pub questions: usize,
@@ -381,6 +577,16 @@ pub struct TypeScore {
     pub keyword_at5: usize,
     pub hybrid_at1: usize,
     pub hybrid_at5: usize,
+}
+
+impl TypeScore {
+    fn add(&mut self, keyword_at1: bool, keyword_at5: bool, hybrid_at1: bool, hybrid_at5: bool) {
+        self.questions += 1;
+        self.keyword_at1 += usize::from(keyword_at1);
+        self.keyword_at5 += usize::from(keyword_at5);
+        self.hybrid_at1 += usize::from(hybrid_at1);
+        self.hybrid_at5 += usize::from(hybrid_at5);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +606,7 @@ pub struct EvalReport {
     pub model: String,
     pub per_type: BTreeMap<QuestionType, TypeScore>,
     pub all: TypeScore,
+    pub subsets: Vec<(&'static str, TypeScore)>,
     pub exact_alias_pass: bool,
     pub overall_pass: bool,
     pub paraphrased_pass: bool,
@@ -443,11 +650,10 @@ fn gate_met(hits: usize, questions: usize) -> bool {
     questions > 0 && hits * 100 >= 85 * questions
 }
 
-pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
+pub fn run(embedder: Arc<dyn Embedder>, questions: QuestionSet) -> Result<EvalReport, String> {
     let model = embedder.model_id().to_string();
     let mut store = Store::open_in_memory().map_err(|error| error.to_string())?;
     let fixture = load_fixture(&mut store)?;
-    let questions = questions()?;
     validate(&fixture, &questions)?;
     store.set_semantic(Semantic::with_embedder(embedder));
     let semantic = store
@@ -472,6 +678,19 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
         per_type.insert(kind, TypeScore::default());
     }
     let mut all = TypeScore::default();
+    let with_subsets = questions
+        .questions
+        .iter()
+        .any(|question| question.split.is_some());
+    let mut subsets: Vec<(&'static str, TypeScore)> = if with_subsets {
+        vec![
+            ("paraphrased tune", TypeScore::default()),
+            ("paraphrased hold", TypeScore::default()),
+            ("cross-language", TypeScore::default()),
+        ]
+    } else {
+        Vec::new()
+    };
     let mut misses = Vec::new();
     let now = fixture.now;
 
@@ -510,17 +729,29 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
             let score = per_type
                 .get_mut(&question.kind)
                 .expect("every type is scored");
-            score.questions += 1;
-            score.keyword_at1 += usize::from(keyword_at1);
-            score.keyword_at5 += usize::from(keyword_at5);
-            score.hybrid_at1 += usize::from(hybrid_at1);
-            score.hybrid_at5 += usize::from(hybrid_at5);
+            score.add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
         }
-        all.questions += 1;
-        all.keyword_at1 += usize::from(keyword_at1);
-        all.keyword_at5 += usize::from(keyword_at5);
-        all.hybrid_at1 += usize::from(hybrid_at1);
-        all.hybrid_at5 += usize::from(hybrid_at5);
+        all.add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+        if with_subsets && question.kind == QuestionType::Paraphrased {
+            if question.split == Some(Split::Tune) {
+                subsets[0]
+                    .1
+                    .add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+            }
+            if question.split == Some(Split::Hold) {
+                subsets[1]
+                    .1
+                    .add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+            }
+            if question
+                .lang
+                .is_some_and(|lang| lang != record_lang(&question.expect))
+            {
+                subsets[2]
+                    .1
+                    .add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+            }
+        }
         if !hybrid_at5 {
             misses.push(Miss {
                 kind: question.kind,
@@ -542,6 +773,7 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
         model,
         per_type,
         all,
+        subsets,
         exact_alias_pass,
         overall_pass,
         paraphrased_pass,
@@ -625,6 +857,17 @@ pub fn render(report: &EvalReport) -> String {
         percent(all.hybrid_at1, all.questions),
         percent(all.hybrid_at5, all.questions)
     ));
+    for (label, score) in &report.subsets {
+        text.push_str(&format!(
+            "{:<16} {:>6} {:>10} {:>10} {:>9} {:>9}\n",
+            label,
+            score.questions,
+            percent(score.keyword_at1, score.questions),
+            percent(score.keyword_at5, score.questions),
+            percent(score.hybrid_at1, score.questions),
+            percent(score.hybrid_at5, score.questions)
+        ));
+    }
     let pass = |ok: bool| if ok { "pass" } else { "fail" };
     text.push_str(&format!(
         "gate: exact IDs and aliases at rank 1 in both modes: {}\n",
@@ -906,6 +1149,7 @@ mod tests {
                 hybrid_at1: 5,
                 hybrid_at5: 9,
             },
+            subsets: Vec::new(),
             exact_alias_pass: true,
             overall_pass: true,
             paraphrased_pass: true,
@@ -916,7 +1160,7 @@ mod tests {
 
     #[test]
     fn render_shows_both_modes_per_type() {
-        let report = run(Arc::new(TestHash::new(&[]))).unwrap();
+        let report = run(Arc::new(TestHash::new(&[])), questions().unwrap()).unwrap();
         let text = render(&report);
 
         assert!(text.starts_with("ck eval: fixture v1"), "{text}");
@@ -928,6 +1172,53 @@ mod tests {
         assert!(text.contains("hybrid@1"), "{text}");
         assert!(text.contains("keyword@5"), "{text}");
         assert!(text.contains("result: "), "{text}");
+        assert!(!text.contains("paraphrased tune"), "{text}");
+        assert!(!text.contains("paraphrased hold"), "{text}");
+        assert!(!text.contains("cross-language"), "{text}");
+    }
+
+    #[test]
+    fn v2_report_names_its_version_and_adds_split_rows() {
+        let report = run(Arc::new(TestHash::new(&[])), questions_v2().unwrap()).unwrap();
+        let text = render(&report);
+
+        assert!(
+            text.starts_with("ck eval: fixture v1 (146 records), questions v2 ("),
+            "{text}"
+        );
+        assert_eq!(text.matches("gate: ").count(), 4, "{text}");
+        for label in ["paraphrased tune", "paraphrased hold", "cross-language"] {
+            assert!(text.contains(label), "{text}");
+        }
+        let hold_paraphrased = questions_v2()
+            .unwrap()
+            .questions
+            .iter()
+            .filter(|question| {
+                question.kind == QuestionType::Paraphrased && question.split == Some(Split::Hold)
+            })
+            .count();
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("paraphrased hold"))
+            .expect("the hold row is printed");
+        let printed: usize = row
+            .strip_prefix("paraphrased hold")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(printed, hold_paraphrased);
+    }
+
+    #[test]
+    fn bench_questions_stay_v1() {
+        let questions = questions().unwrap();
+
+        assert_eq!(questions.version, 1);
+        assert_eq!(questions.questions.len(), 105);
     }
 
     #[test]
@@ -991,9 +1282,291 @@ mod tests {
             fail_on,
         };
 
-        let error = run(Arc::new(embedder)).unwrap_err();
+        let error = run(Arc::new(embedder), questions().unwrap()).unwrap_err();
 
         assert!(error.contains("not ready during eval"), "{error}");
         assert!(!error.is_empty());
+    }
+
+    #[test]
+    fn v2_file_is_valid() {
+        let mut store = Store::open_in_memory().unwrap();
+        let fixture = load_fixture(&mut store).unwrap();
+        let v1 = questions().unwrap();
+        let v2 = questions_v2().unwrap();
+        assert_eq!(v2.version, 2);
+        validate(&fixture, &v2).unwrap();
+
+        let paraphrased: Vec<&Question> = v2
+            .questions
+            .iter()
+            .filter(|question| question.kind == QuestionType::Paraphrased)
+            .collect();
+        assert!(paraphrased.len() >= 30, "{}", paraphrased.len());
+        let cross_language: Vec<&&Question> = paraphrased
+            .iter()
+            .filter(|question| {
+                question.lang.is_some_and(|lang| {
+                    matches!(lang, Lang::Id | Lang::Es | Lang::De)
+                        && lang != record_lang(&question.expect)
+                })
+            })
+            .collect();
+        assert!(cross_language.len() >= 12, "{}", cross_language.len());
+        for lang in [Lang::Id, Lang::Es, Lang::De] {
+            assert!(
+                cross_language
+                    .iter()
+                    .any(|question| question.lang == Some(lang)),
+                "the set has no cross-language question in {}",
+                lang.as_str()
+            );
+        }
+        let hold: Vec<&&Question> = paraphrased
+            .iter()
+            .filter(|question| question.split == Some(Split::Hold))
+            .collect();
+        assert!(hold.len() >= 15, "{}", hold.len());
+        assert!(
+            hold.iter()
+                .all(|question| question.origin == Some(Origin::New)),
+            "a HOLD question was reused from v1"
+        );
+        for question in &v2.questions {
+            assert!(question.split.is_some(), "{:?}", question.text);
+            assert!(question.origin.is_some(), "{:?}", question.text);
+        }
+        for old in v1
+            .questions
+            .iter()
+            .filter(|question| question.kind != QuestionType::Paraphrased)
+        {
+            assert!(
+                v2.questions.iter().any(|question| {
+                    same_question(question, old)
+                        && question.split == Some(Split::Tune)
+                        && question.origin == Some(Origin::V1)
+                }),
+                "the v1 question {:?} is missing from v2",
+                old.text
+            );
+        }
+    }
+
+    fn synthetic(kind: QuestionType, text: &str, expect: &str) -> Question {
+        Question {
+            kind,
+            text: text.to_string(),
+            expect: expect.to_string(),
+            repo: None,
+            split: None,
+            origin: None,
+            lang: None,
+        }
+    }
+
+    fn fixture_file() -> FixtureFile {
+        toml::from_str(FIXTURE).unwrap()
+    }
+
+    fn v2_set(questions: Vec<Question>) -> QuestionSet {
+        QuestionSet {
+            version: 2,
+            questions,
+        }
+    }
+
+    #[test]
+    fn the_fixture_has_one_indonesian_record() {
+        let file = fixture_file();
+        let record = file
+            .records
+            .iter()
+            .find(|record| record.id == "r000000020")
+            .unwrap();
+
+        assert_eq!(record.title, "Server staging dimatikan setiap akhir pekan");
+        assert_eq!(record_lang("r000000020"), Lang::Id);
+        assert_eq!(record_lang("r000000000"), Lang::En);
+    }
+
+    #[test]
+    fn v2_rules_need_split_and_origin() {
+        let file = fixture_file();
+        let v1 = questions().unwrap();
+        let mut question = synthetic(QuestionType::Direct, "when is the deploy", "r000000000");
+        question.origin = Some(Origin::New);
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![question])).unwrap_err();
+        assert!(error.contains("has no split"), "{error}");
+
+        let mut question = synthetic(QuestionType::Direct, "when is the deploy", "r000000000");
+        question.split = Some(Split::Tune);
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![question])).unwrap_err();
+        assert!(error.contains("has no origin"), "{error}");
+    }
+
+    #[test]
+    fn v2_reused_v1_questions_are_tune_and_really_from_v1() {
+        let file = fixture_file();
+        let v1 = questions().unwrap();
+        let reused = v1.questions[0].clone();
+
+        let mut question = reused.clone();
+        question.split = Some(Split::Hold);
+        question.origin = Some(Origin::V1);
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![question])).unwrap_err();
+        assert!(error.contains("must be tune"), "{error}");
+
+        let mut question = reused.clone();
+        question.split = Some(Split::Tune);
+        question.origin = Some(Origin::V1);
+        question.text = "a question that is not in v1".to_string();
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![question])).unwrap_err();
+        assert!(error.contains("is not in questions v1"), "{error}");
+
+        let mut question = reused;
+        question.split = Some(Split::Tune);
+        question.origin = Some(Origin::New);
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![question])).unwrap_err();
+        assert!(error.contains("is in questions v1"), "{error}");
+    }
+
+    #[test]
+    fn v2_paraphrases_need_a_language_and_reuse_no_title_word() {
+        let file = fixture_file();
+        let v1 = questions().unwrap();
+        let mut paraphrase = synthetic(
+            QuestionType::Paraphrased,
+            "when do widgets deploys happen",
+            "r000000000",
+        );
+        paraphrase.split = Some(Split::Tune);
+        paraphrase.origin = Some(Origin::New);
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![paraphrase.clone()])).unwrap_err();
+        assert!(error.contains("has no lang"), "{error}");
+
+        let mut direct = synthetic(QuestionType::Direct, "some direct question", "r000000000");
+        direct.split = Some(Split::Tune);
+        direct.origin = Some(Origin::New);
+        direct.lang = Some(Lang::En);
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![direct])).unwrap_err();
+        assert!(error.contains("only paraphrased questions"), "{error}");
+
+        let mut offending = paraphrase.clone();
+        offending.lang = Some(Lang::En);
+        let error = v2_question_rules(&file, &v1, &v2_set(vec![offending.clone()])).unwrap_err();
+        assert!(error.contains("when do widgets deploys happen"), "{error}");
+        assert!(error.contains("deploys"), "{error}");
+        assert!(error.contains("widgets"), "{error}");
+
+        let mut second = synthetic(
+            QuestionType::Paraphrased,
+            "when do mondays start",
+            "r000000000",
+        );
+        second.split = Some(Split::Tune);
+        second.origin = Some(Origin::New);
+        second.lang = Some(Lang::En);
+        let error =
+            v2_question_rules(&file, &v1, &v2_set(vec![offending, second.clone()])).unwrap_err();
+        assert!(error.contains("when do widgets deploys happen"), "{error}");
+        assert!(error.contains("when do mondays start"), "{error}");
+    }
+
+    fn cross_language(questions: &mut Vec<Question>, count: usize, lang: Lang) {
+        for _ in 0..count {
+            let index = questions.len();
+            let mut question = synthetic(
+                QuestionType::Paraphrased,
+                &format!("q{index}"),
+                "r000000000",
+            );
+            question.split = Some(Split::Hold);
+            question.origin = Some(Origin::New);
+            question.lang = Some(lang);
+            questions.push(question);
+        }
+    }
+
+    fn english_paraphrases(questions: &mut Vec<Question>, count: usize) {
+        for _ in 0..count {
+            let index = questions.len();
+            let mut question = synthetic(
+                QuestionType::Paraphrased,
+                &format!("q{index}"),
+                "r000000000",
+            );
+            question.split = Some(Split::Hold);
+            question.origin = Some(Origin::New);
+            question.lang = Some(Lang::En);
+            questions.push(question);
+        }
+    }
+
+    #[test]
+    fn v2_needs_twelve_cross_language_and_fifteen_hold_paraphrases() {
+        let mut questions = Vec::new();
+        cross_language(&mut questions, 4, Lang::Id);
+        cross_language(&mut questions, 4, Lang::Es);
+        cross_language(&mut questions, 3, Lang::De);
+        english_paraphrases(&mut questions, 4);
+        let error = v2_counts(&v2_set(questions)).unwrap_err();
+        assert!(error.contains("only 11 cross-language"), "{error}");
+
+        let mut questions = Vec::new();
+        cross_language(&mut questions, 4, Lang::Id);
+        cross_language(&mut questions, 4, Lang::Es);
+        cross_language(&mut questions, 4, Lang::De);
+        english_paraphrases(&mut questions, 2);
+        let error = v2_counts(&v2_set(questions)).unwrap_err();
+        assert!(error.contains("only 14 hold"), "{error}");
+
+        let mut questions = Vec::new();
+        cross_language(&mut questions, 6, Lang::Id);
+        cross_language(&mut questions, 6, Lang::Es);
+        english_paraphrases(&mut questions, 3);
+        let error = v2_counts(&v2_set(questions)).unwrap_err();
+        assert!(
+            error.contains("no paraphrased question in German"),
+            "{error}"
+        );
+
+        let mut questions = Vec::new();
+        cross_language(&mut questions, 4, Lang::Id);
+        cross_language(&mut questions, 4, Lang::Es);
+        cross_language(&mut questions, 4, Lang::De);
+        english_paraphrases(&mut questions, 3);
+        v2_counts(&v2_set(questions)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs CK_TEST_MODEL_DIR with the real model"]
+    fn questions_v2_on_the_real_model() {
+        let Ok(dir) = std::env::var("CK_TEST_MODEL_DIR") else {
+            println!("CK_TEST_MODEL_DIR is not set; skipping the real-model v2 measurement");
+
+            return;
+        };
+        let load = || {
+            crate::embedding::e5::load(std::path::Path::new(&dir), &crate::embedding::e5::E5_SMALL)
+                .unwrap()
+        };
+        let v1 = run(Arc::new(load()), questions().unwrap()).unwrap();
+        let v2 = run(Arc::new(load()), questions_v2().unwrap()).unwrap();
+        let v1_text = render(&v1);
+        let v2_text = render(&v2);
+        println!("{v1_text}\n{v2_text}");
+        let expected = "type           questions  keyword@1  keyword@5  hybrid@1  hybrid@5
+exact_id             10       1.00       1.00      1.00      1.00
+alias                10       1.00       1.00      1.00      1.00
+relationship         10       0.50       0.70      0.60      0.90
+direct               15       0.87       0.93      0.93      1.00
+paraphrased          30       0.33       0.43      0.47      0.93
+time_scoped          10       1.00       1.00      0.90      1.00
+superseded           10       0.20       0.30      0.90      1.00
+unseen_topic         10       0.90       0.90      1.00      1.00
+all                 105       0.66       0.72      0.78      0.97";
+        let table: Vec<&str> = v1_text.lines().skip(1).take(10).collect();
+        assert_eq!(table.join("\n"), expected);
     }
 }
