@@ -1648,17 +1648,17 @@ impl<'a> Applier<'a> {
         drop(statement);
         let mut visited: HashSet<String> = HashSet::new();
         let mut used = 0usize;
-        let mut handled_any = false;
+        let mut loaded_any = false;
         let mut deferred: Option<String> = None;
         let mut defer_cursor = String::new();
         for id in &ids {
             if visited.contains(id) {
                 continue;
             }
-            // Only the run's first group may exceed the share; a later one is
+            // Only the run's first loaded group may exceed the share; a later one is
             // explored only up to what is left of it, so at most one large
             // group is held in memory.
-            let room = if handled_any {
+            let room = if loaded_any {
                 Some(share.saturating_sub(used))
             } else {
                 None
@@ -1676,12 +1676,14 @@ impl<'a> Applier<'a> {
             for member in &group {
                 visited.insert(member.clone());
             }
+            // A loaded group counts against the share even when it is not
+            // settled here (its representative is behind the cursor).
+            used += group.len();
+            loaded_any = true;
             if self.representative(&group).as_ref() != Some(id) {
                 continue;
             }
-            used += group.len();
             self.settle_group(&group)?;
-            handled_any = true;
         }
         if deferred.is_some() {
             return Ok((defer_cursor, false));

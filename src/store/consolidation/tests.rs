@@ -3418,3 +3418,21 @@ fn frozen_conflict_records_do_not_hold_the_settle_cursor() {
 
     assert_eq!(applier.works["bbbbbbbbbb"].state.status, Status::Outdated);
 }
+
+#[test]
+fn a_group_behind_the_cursor_counts_against_the_settle_share() {
+    let store = Store::open_in_memory().unwrap();
+    conflict_chain(&store, &["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"]);
+    conflict_chain(&store, &["dddddddddd", "eeeeeeeeee", "ffffffffff"]);
+    let mut applier = bare_applier(&store, t_run());
+
+    // The scan resumes inside the first group, whose representative is
+    // behind the cursor: it is loaded but not settled here.
+    let (cursor, done) = applier.settle("bbbbbbbbbb", 2).unwrap();
+
+    assert!(!done);
+    assert!(cursor.as_str() < "dddddddddd", "{cursor}");
+    for id in ["dddddddddd", "eeeeeeeeee", "ffffffffff"] {
+        assert!(!applier.works.contains_key(id), "{id} was loaded");
+    }
+}
