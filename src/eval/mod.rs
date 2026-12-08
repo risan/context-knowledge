@@ -579,6 +579,16 @@ pub struct TypeScore {
     pub hybrid_at5: usize,
 }
 
+impl TypeScore {
+    fn add(&mut self, keyword_at1: bool, keyword_at5: bool, hybrid_at1: bool, hybrid_at5: bool) {
+        self.questions += 1;
+        self.keyword_at1 += usize::from(keyword_at1);
+        self.keyword_at5 += usize::from(keyword_at5);
+        self.hybrid_at1 += usize::from(hybrid_at1);
+        self.hybrid_at5 += usize::from(hybrid_at5);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Miss {
     pub kind: QuestionType,
@@ -596,6 +606,7 @@ pub struct EvalReport {
     pub model: String,
     pub per_type: BTreeMap<QuestionType, TypeScore>,
     pub all: TypeScore,
+    pub subsets: Vec<(&'static str, TypeScore)>,
     pub exact_alias_pass: bool,
     pub overall_pass: bool,
     pub paraphrased_pass: bool,
@@ -639,11 +650,10 @@ fn gate_met(hits: usize, questions: usize) -> bool {
     questions > 0 && hits * 100 >= 85 * questions
 }
 
-pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
+pub fn run(embedder: Arc<dyn Embedder>, questions: QuestionSet) -> Result<EvalReport, String> {
     let model = embedder.model_id().to_string();
     let mut store = Store::open_in_memory().map_err(|error| error.to_string())?;
     let fixture = load_fixture(&mut store)?;
-    let questions = questions()?;
     validate(&fixture, &questions)?;
     store.set_semantic(Semantic::with_embedder(embedder));
     let semantic = store
@@ -668,6 +678,19 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
         per_type.insert(kind, TypeScore::default());
     }
     let mut all = TypeScore::default();
+    let with_subsets = questions
+        .questions
+        .iter()
+        .any(|question| question.split.is_some());
+    let mut subsets: Vec<(&'static str, TypeScore)> = if with_subsets {
+        vec![
+            ("paraphrased tune", TypeScore::default()),
+            ("paraphrased hold", TypeScore::default()),
+            ("cross-language", TypeScore::default()),
+        ]
+    } else {
+        Vec::new()
+    };
     let mut misses = Vec::new();
     let now = fixture.now;
 
@@ -706,17 +729,29 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
             let score = per_type
                 .get_mut(&question.kind)
                 .expect("every type is scored");
-            score.questions += 1;
-            score.keyword_at1 += usize::from(keyword_at1);
-            score.keyword_at5 += usize::from(keyword_at5);
-            score.hybrid_at1 += usize::from(hybrid_at1);
-            score.hybrid_at5 += usize::from(hybrid_at5);
+            score.add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
         }
-        all.questions += 1;
-        all.keyword_at1 += usize::from(keyword_at1);
-        all.keyword_at5 += usize::from(keyword_at5);
-        all.hybrid_at1 += usize::from(hybrid_at1);
-        all.hybrid_at5 += usize::from(hybrid_at5);
+        all.add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+        if with_subsets && question.kind == QuestionType::Paraphrased {
+            if question.split == Some(Split::Tune) {
+                subsets[0]
+                    .1
+                    .add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+            }
+            if question.split == Some(Split::Hold) {
+                subsets[1]
+                    .1
+                    .add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+            }
+            if question
+                .lang
+                .is_some_and(|lang| lang != record_lang(&question.expect))
+            {
+                subsets[2]
+                    .1
+                    .add(keyword_at1, keyword_at5, hybrid_at1, hybrid_at5);
+            }
+        }
         if !hybrid_at5 {
             misses.push(Miss {
                 kind: question.kind,
@@ -738,6 +773,7 @@ pub fn run(embedder: Arc<dyn Embedder>) -> Result<EvalReport, String> {
         model,
         per_type,
         all,
+        subsets,
         exact_alias_pass,
         overall_pass,
         paraphrased_pass,
@@ -821,6 +857,17 @@ pub fn render(report: &EvalReport) -> String {
         percent(all.hybrid_at1, all.questions),
         percent(all.hybrid_at5, all.questions)
     ));
+    for (label, score) in &report.subsets {
+        text.push_str(&format!(
+            "{:<16} {:>6} {:>10} {:>10} {:>9} {:>9}\n",
+            label,
+            score.questions,
+            percent(score.keyword_at1, score.questions),
+            percent(score.keyword_at5, score.questions),
+            percent(score.hybrid_at1, score.questions),
+            percent(score.hybrid_at5, score.questions)
+        ));
+    }
     let pass = |ok: bool| if ok { "pass" } else { "fail" };
     text.push_str(&format!(
         "gate: exact IDs and aliases at rank 1 in both modes: {}\n",
@@ -1102,6 +1149,7 @@ mod tests {
                 hybrid_at1: 5,
                 hybrid_at5: 9,
             },
+            subsets: Vec::new(),
             exact_alias_pass: true,
             overall_pass: true,
             paraphrased_pass: true,
@@ -1112,7 +1160,7 @@ mod tests {
 
     #[test]
     fn render_shows_both_modes_per_type() {
-        let report = run(Arc::new(TestHash::new(&[]))).unwrap();
+        let report = run(Arc::new(TestHash::new(&[])), questions().unwrap()).unwrap();
         let text = render(&report);
 
         assert!(text.starts_with("ck eval: fixture v1"), "{text}");
@@ -1124,6 +1172,53 @@ mod tests {
         assert!(text.contains("hybrid@1"), "{text}");
         assert!(text.contains("keyword@5"), "{text}");
         assert!(text.contains("result: "), "{text}");
+        assert!(!text.contains("paraphrased tune"), "{text}");
+        assert!(!text.contains("paraphrased hold"), "{text}");
+        assert!(!text.contains("cross-language"), "{text}");
+    }
+
+    #[test]
+    fn v2_report_names_its_version_and_adds_split_rows() {
+        let report = run(Arc::new(TestHash::new(&[])), questions_v2().unwrap()).unwrap();
+        let text = render(&report);
+
+        assert!(
+            text.starts_with("ck eval: fixture v1 (146 records), questions v2 ("),
+            "{text}"
+        );
+        assert_eq!(text.matches("gate: ").count(), 4, "{text}");
+        for label in ["paraphrased tune", "paraphrased hold", "cross-language"] {
+            assert!(text.contains(label), "{text}");
+        }
+        let hold_paraphrased = questions_v2()
+            .unwrap()
+            .questions
+            .iter()
+            .filter(|question| {
+                question.kind == QuestionType::Paraphrased && question.split == Some(Split::Hold)
+            })
+            .count();
+        let row = text
+            .lines()
+            .find(|line| line.starts_with("paraphrased hold"))
+            .expect("the hold row is printed");
+        let printed: usize = row
+            .strip_prefix("paraphrased hold")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(printed, hold_paraphrased);
+    }
+
+    #[test]
+    fn bench_questions_stay_v1() {
+        let questions = questions().unwrap();
+
+        assert_eq!(questions.version, 1);
+        assert_eq!(questions.questions.len(), 105);
     }
 
     #[test]
@@ -1187,7 +1282,7 @@ mod tests {
             fail_on,
         };
 
-        let error = run(Arc::new(embedder)).unwrap_err();
+        let error = run(Arc::new(embedder), questions().unwrap()).unwrap_err();
 
         assert!(error.contains("not ready during eval"), "{error}");
         assert!(!error.is_empty());
@@ -1442,5 +1537,36 @@ mod tests {
         cross_language(&mut questions, 4, Lang::De);
         english_paraphrases(&mut questions, 3);
         v2_counts(&v2_set(questions)).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs CK_TEST_MODEL_DIR with the real model"]
+    fn questions_v2_on_the_real_model() {
+        let Ok(dir) = std::env::var("CK_TEST_MODEL_DIR") else {
+            println!("CK_TEST_MODEL_DIR is not set; skipping the real-model v2 measurement");
+
+            return;
+        };
+        let load = || {
+            crate::embedding::e5::load(std::path::Path::new(&dir), &crate::embedding::e5::E5_SMALL)
+                .unwrap()
+        };
+        let v1 = run(Arc::new(load()), questions().unwrap()).unwrap();
+        let v2 = run(Arc::new(load()), questions_v2().unwrap()).unwrap();
+        let v1_text = render(&v1);
+        let v2_text = render(&v2);
+        println!("{v1_text}\n{v2_text}");
+        let expected = "type           questions  keyword@1  keyword@5  hybrid@1  hybrid@5
+exact_id             10       1.00       1.00      1.00      1.00
+alias                10       1.00       1.00      1.00      1.00
+relationship         10       0.50       0.70      0.60      0.90
+direct               15       0.87       0.93      0.93      1.00
+paraphrased          30       0.33       0.43      0.47      0.93
+time_scoped          10       1.00       1.00      0.90      1.00
+superseded           10       0.20       0.30      0.90      1.00
+unseen_topic         10       0.90       0.90      1.00      1.00
+all                 105       0.66       0.72      0.78      0.97";
+        let table: Vec<&str> = v1_text.lines().skip(1).take(10).collect();
+        assert_eq!(table.join("\n"), expected);
     }
 }
