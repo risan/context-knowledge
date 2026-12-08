@@ -1,4 +1,10 @@
-pub const MIGRATIONS: &[&str] = &[MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4];
+pub const MIGRATIONS: &[&str] = &[
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+];
 
 const MIGRATION_1: &str = r#"
 CREATE TABLE records (
@@ -206,4 +212,16 @@ CREATE TABLE job_failure_events (
     count INTEGER NOT NULL
 ) STRICT;
 INSERT INTO job_failure_events (id, count) VALUES (1, 0);
+"#;
+
+const MIGRATION_5: &str = r#"
+CREATE TABLE web_sessions (
+    token_hash TEXT PRIMARY KEY,
+    owner_digest TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+) STRICT;
+CREATE INDEX web_sessions_expires ON web_sessions (expires_at);
+ALTER TABLE jobs ADD COLUMN record_id TEXT;
+CREATE INDEX jobs_record ON jobs (record_id, id) WHERE record_id IS NOT NULL;
 "#;

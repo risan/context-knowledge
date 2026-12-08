@@ -10,6 +10,7 @@ pub mod sessions;
 pub mod similar;
 pub mod usage;
 pub mod vectors;
+pub mod web;
 
 use std::path::Path;
 use std::sync::Arc;
