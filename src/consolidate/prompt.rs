@@ -200,6 +200,7 @@ pub fn pack_review(
             ));
         }
 
+        let mut fitted = false;
         loop {
             let candidate_values: Vec<&Value> =
                 candidate_handles.iter().map(|entry| &entry.2).collect();
@@ -213,28 +214,17 @@ pub fn pack_review(
             });
             if message_fits(&message, budget) {
                 items = candidate_items;
+                fitted = true;
                 break;
             }
             if candidate_handles.pop().is_none() {
                 break;
             }
         }
-
-        let candidate_values: Vec<&Value> =
-            candidate_handles.iter().map(|entry| &entry.2).collect();
-        let item = review_item_json(&record_value.0, &candidate_values);
-        let mut candidate_items = items.clone();
-        candidate_items.push(item.clone());
-        let message = json!({
-            "task": "review",
-            "items": candidate_items,
-            "summaries": kept_summaries,
-        });
-        if !message_fits(&message, budget) {
+        if !fitted {
             continue;
         }
 
-        items = candidate_items;
         let mut item_handles = vec![record_handle.clone()];
         handles.insert(
             record_handle.clone(),
@@ -332,7 +322,8 @@ pub fn pack_queries(
             ));
         }
 
-        loop {
+        let mut fitted = false;
+        while !candidate_handles.is_empty() {
             let values: Vec<&Value> = candidate_handles.iter().map(|entry| &entry.2).collect();
             let item = json!({"handle": query_handle, "text": text, "candidates": values});
             let mut candidate_items = items.clone();
@@ -340,19 +331,15 @@ pub fn pack_queries(
             let message = json!({"task": "answer", "queries": candidate_items});
             if message_fits(&message, budget) {
                 items = candidate_items;
+                fitted = true;
                 break;
             }
-            if candidate_handles.pop().is_none() {
-                break;
-            }
+            candidate_handles.pop();
         }
-        if candidate_handles.is_empty() {
+        if !fitted {
             continue;
         }
 
-        let values: Vec<&Value> = candidate_handles.iter().map(|entry| &entry.2).collect();
-        let item = json!({"handle": query_handle, "text": text, "candidates": values});
-        items.push(item);
         let mut item_handles = vec![query_handle];
         for (handle, base, _) in candidate_handles {
             item_handles.push(handle.clone());
@@ -488,5 +475,36 @@ mod tests {
             "the message plus the system prompt is over budget"
         );
         assert!(!pack.handles.is_empty());
+    }
+
+    #[test]
+    fn every_packed_item_appears_once() {
+        let first = record("aaaaaaaaaa", "First", "first body");
+        let second = record("bbbbbbbbbb", "Second", "second body");
+        let candidate = record("cccccccccc", "Candidate", "candidate body");
+        let entries = vec![
+            ReviewEntry {
+                record: &first,
+                candidates: vec![&candidate],
+            },
+            ReviewEntry {
+                record: &second,
+                candidates: Vec::new(),
+            },
+        ];
+        let pack = pack_review(&entries, &[], 32_000).unwrap();
+        let message: Value = serde_json::from_str(&pack.prompt).unwrap();
+        assert_eq!(message["items"].as_array().unwrap().len(), 2);
+        assert_eq!(pack.items.len(), 2);
+
+        let queries = vec![
+            (0usize, "shipping frequency", vec![&first]),
+            (1usize, "font licence", vec![&second, &candidate]),
+        ];
+        let pack = pack_queries(BatchKind::Answer, &queries, 32_000).unwrap();
+        let message: Value = serde_json::from_str(&pack.prompt).unwrap();
+        assert_eq!(message["queries"].as_array().unwrap().len(), 2);
+        assert_eq!(pack.items.len(), 2);
+        assert!(pack.prompt.chars().count() + ANSWER_SYSTEM.chars().count() <= 32_000);
     }
 }
