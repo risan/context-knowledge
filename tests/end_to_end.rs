@@ -1,14 +1,17 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
 
+use ck::api::JobState;
 use ck::collect::state::Position;
 use ck::config::JobSettings;
 use ck::consolidate::prompt::REVIEW_MARKER;
 use ck::correct::CORRECT_MARKER;
 use ck::model::Harness;
+use ck::portable::format;
 use common::consolidation::{item_handles, review_answer};
 use common::embedding::{test_hash_config, wait_embedded};
 use common::provider::{FakeProvider, extract_json, finding_json};
@@ -17,7 +20,7 @@ use common::sessions::{
     claude_session, codex_session, omp_session, opencode_db, opencode_session,
 };
 use common::web::{Web, input_value};
-use common::{OWNER_PASSWORD, TestServer, ck_bin};
+use common::{OWNER_PASSWORD, TestServer, base_command, ck_bin, run_with_timeout, wait_until};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
@@ -381,6 +384,92 @@ fn fixture_provider(fake: &FakeProvider) {
             &extract_json("appended fixture turns hold no new finding", json!([])),
         );
     }
+}
+
+fn status_json(server: &TestServer) -> Value {
+    let output = server.ck(server.root(), &["status", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
+    serde_json::from_slice(&output.stdout).expect("a JSON status body")
+}
+
+fn schedule<'a>(body: &'a Value, name: &str) -> &'a Value {
+    body["schedules"]
+        .as_array()
+        .expect("a schedules array")
+        .iter()
+        .find(|schedule| schedule["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} schedule"))
+}
+
+fn git(root: &Path, dir: &Path, args: &[&str]) -> String {
+    let mut command = base_command(root, "git");
+    command.current_dir(dir).args(args);
+    let finished = run_with_timeout(&mut command, 20);
+    assert!(
+        finished.output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&finished.output.stderr)
+    );
+
+    String::from_utf8(finished.output.stdout)
+        .expect("a UTF-8 git output")
+        .trim()
+        .to_string()
+}
+
+fn commit(root: &Path, dir: &Path, message: &str) {
+    git(
+        root,
+        dir,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    );
+}
+
+/// A bare origin, a seed clone that pushes `main`, and the work clone the
+/// scheduled export writes and pushes.
+fn export_clone(root: &Path) -> (PathBuf, PathBuf) {
+    let bare = root.join("export.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(root, &bare, &["init", "-q", "--bare", "-b", "main"]);
+    let seed = root.join("export-seed");
+    let mut command = base_command(root, "git");
+    command.args(["clone", "-q"]).arg(&bare).arg(&seed);
+    let finished = run_with_timeout(&mut command, 20);
+    assert!(
+        finished.output.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&finished.output.stderr)
+    );
+    std::fs::write(seed.join("README.md"), "seed\n").unwrap();
+    git(root, &seed, &["add", "."]);
+    commit(root, &seed, "seed");
+    git(root, &seed, &["push", "-q", "origin", "main"]);
+    let clone = root.join("export-work");
+    let mut command = base_command(root, "git");
+    command.args(["clone", "-q"]).arg(&bare).arg(&clone);
+    let finished = run_with_timeout(&mut command, 20);
+    assert!(
+        finished.output.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&finished.output.stderr)
+    );
+
+    (bare, clone)
+}
+
+/// Reads `path` from the bare origin's `main` branch.
+fn pushed_file(root: &Path, bare: &Path, path: &str) -> String {
+    git(root, bare, &["show", &format!("main:{path}")])
 }
 
 fn session_rows(server: &TestServer) -> Vec<ck::api::SessionSummary> {
@@ -796,4 +885,120 @@ fn session_to_restored_export() {
     assert!(has_session_source(&view, "omp", "omp-1"), "{view}");
     assert_eq!(view["updated_by"]["action"], "correct", "{view}");
     assert_eq!(get_version_json(&server, &omp_id, 1)["body"], OMP_BODY);
+
+    // D5: the configured schedule queues one run; restarting with the schedule
+    // off keeps it queued for the client worker.
+    write_server_config(
+        &server,
+        "[consolidation]\nevery = \"2s\"\n[export]\nevery = \"off\"\n",
+    );
+    server.restart();
+    wait_embedded(&server);
+    wait_until(60, "the scheduled consolidation run", || {
+        schedule(&status_json(&server), "consolidation")["last_run"].is_number()
+    });
+    let run = schedule(&status_json(&server), "consolidation")["last_run"]
+        .as_i64()
+        .expect("a run id");
+    write_server_config(&server, off_schedules());
+    server.restart();
+    wait_embedded(&server);
+    let body = status_json(&server);
+    assert_eq!(schedule(&body, "consolidation")["state"], "off", "{body}");
+    assert_eq!(schedule(&body, "export")["state"], "off", "{body}");
+    drain_jobs(&home, &server);
+    assert_eq!(
+        server.store().job(run).unwrap().expect("the run").state,
+        JobState::Done
+    );
+
+    let output = server.ck(
+        server.root(),
+        &["consolidate", "report", &run.to_string(), "--json"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let report: ck::api::RunReportView =
+        serde_json::from_slice(&output.stdout).expect("a JSON consolidation report");
+    let scratch_id = record_by_title(&server, SCRATCH_TITLE);
+    assert_eq!(report.changes.len(), 1, "{report:?}");
+    let change = &report.changes[0];
+    assert_eq!(change.record, scratch_id);
+    assert_eq!(change.from_version, Some(1));
+    assert_eq!(change.to_version, 2);
+    assert!(
+        change.operations.iter().any(|operation| {
+            operation.op == "trivial"
+                && !operation.reason.is_empty()
+                && !operation.evidence.is_empty()
+        }),
+        "{report:?}"
+    );
+    let view = get_json(&server, &scratch_id);
+    assert_eq!(view["version"], 2, "{view}");
+    assert_eq!(view["status"], "archived", "{view}");
+
+    // The scheduled export pushes the post-consolidation tree.
+    let export_temp = tempfile::tempdir().unwrap();
+    let (bare, clone) = export_clone(export_temp.path());
+    write_server_config(
+        &server,
+        &format!(
+            "[consolidation]\nevery = \"off\"\n[export]\nevery = \"2s\"\ndir = \"{}\"\npush = true\n",
+            clone.display()
+        ),
+    );
+    server.restart();
+    wait_embedded(&server);
+    wait_until(60, "a successful scheduled export", || {
+        let body = status_json(&server);
+        schedule(&body, "export")["last_result"] == "ok"
+    });
+    let body = status_json(&server);
+    assert_eq!(schedule(&body, "export")["state"], "on", "{body}");
+
+    let codex_id = record_by_title(&server, CODEX_TITLE);
+    let omp_id = record_by_title(&server, OMP_TITLE);
+    let claude_id = record_by_title(&server, CLAUDE_TITLE);
+    let opencode_id = record_by_title(&server, OPENCODE_TITLE);
+    for (id, version, marker) in [
+        (&codex_id, 2, CODEX_CORRECTED),
+        (&omp_id, 2, OMP_CORRECTED),
+        (&scratch_id, 2, SCRATCH_BODY),
+        (&claude_id, 1, CLAUDE_BODY),
+        (&opencode_id, 1, OPENCODE_BODY),
+    ] {
+        let record = server.store().get_record(id).unwrap().unwrap();
+        let path =
+            format::record_path(&record.state.content.scope, &record.state.content.title, id);
+        let text = pushed_file(export_temp.path(), &bare, &path.to_string_lossy());
+        assert!(
+            text.contains(&format!("version = {version}")),
+            "{id}: {text}"
+        );
+        assert!(text.contains(marker), "{id}: {text}");
+    }
+    let scratch_path = {
+        let record = server.store().get_record(&scratch_id).unwrap().unwrap();
+        format::record_path(
+            &record.state.content.scope,
+            &record.state.content.title,
+            &scratch_id,
+        )
+    };
+    let scratch_text = pushed_file(export_temp.path(), &bare, &scratch_path.to_string_lossy());
+    assert!(
+        scratch_text.contains("status = \"archived\""),
+        "{scratch_text}"
+    );
+    assert_eq!(
+        git(export_temp.path(), &bare, &["rev-list", "--count", "main"]),
+        "2",
+        "the scheduled export should have pushed one commit over the seed"
+    );
+
+    write_server_config(&server, off_schedules());
+    server.restart();
+    let body = status_json(&server);
+    assert_eq!(schedule(&body, "consolidation")["state"], "off", "{body}");
+    assert_eq!(schedule(&body, "export")["state"], "off", "{body}");
 }
