@@ -108,3 +108,26 @@ Existing tests changed: none. `web_run_page_shows_unfinished_sweeps` and
 `a_run_with_only_open_checks_offers_the_whole_run_revert` still pass unchanged.
 
 Deviations: none.
+
+## S7 — Gate and page weight after [AC1, AC2, AC6]
+
+Page weight:
+- before (`N`, S1, baseline `b821974`): **17,896 bytes**
+- after (`M`, branch): **27,517 bytes**
+- `M / N` = **1.5377** — pass (`M ≤ N × 1.75`, limit 31,318 bytes)
+- `STYLE.len()`: **5,810 bytes** (limit 8,192)
+
+Gate:
+- `cargo fmt --check`: pass
+- `cargo clippy -j 2 --all-targets -- -D warnings`: pass
+- `cargo test -j 2 -- --test-threads=2`: **1,146 passed, 0 failed, 6 ignored**
+  (805 lib, 51 web, 1 web_demo plus 2 ignored in web_demo, and the remaining
+  CLI/integration targets).
+
+Existing tests and helpers changed: **none**. `tests/common/web.rs` and every
+pre-existing test are untouched; the new helpers `between` and `escaped` are
+additions to `tests/web.rs`.
+
+Deviations: the S7 uncommitted tree also contains `cargo fmt` reflow and three
+`clippy::useless_format` fixes in the tests added by this build (no existing
+test was changed).
