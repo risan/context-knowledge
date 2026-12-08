@@ -2,7 +2,7 @@
 
 Status: complete
 Contract: brief.md, plan.md
-Branch: feat/web-view in /home/risan/code/context-knowledge/.claude/worktrees/web-view — base feat/hybrid-search @ ea4c84a
+Branch: feat/web-view in /home/risan/code/context-knowledge/.claude/worktrees/web-view — base main @ 9006203 (rebased from feat/hybrid-search @ ea4c84a after hybrid-search merged as #5)
 Builder: DeepSeek worker
 Tests: `cargo test -j 2 -- --test-threads=2` → 884 passed; 0 failed; 0 ignored across every target (last line verbatim: `test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s`)
 
