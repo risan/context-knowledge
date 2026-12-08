@@ -260,6 +260,7 @@ fn record_entry(
     lookup: &Lookup<'_>,
     reason: String,
     allow_conflict: bool,
+    allow_cut: bool,
     build: impl FnOnce(String) -> Op,
 ) -> Result<Proposal, String> {
     let handle = value
@@ -275,7 +276,7 @@ fn record_entry(
     if item_handle != handle {
         return Err("the record is not the item's input record".to_string());
     }
-    if base.cut {
+    if base.cut && !allow_cut {
         return Err("the record is cut".to_string());
     }
     let record = lookup.record(handle).ok_or("a record is missing")?;
@@ -341,7 +342,9 @@ pub fn parse_review(
             invalid.push("trivial: no reason".to_string());
             continue;
         };
-        match record_entry(entry, &lookup, reason, true, |id| Op::Trivial {
+        // A cut record is never archived as trivial: the model did not see all
+        // of it (D5).
+        match record_entry(entry, &lookup, reason, true, false, |id| Op::Trivial {
             record: id,
         }) {
             Ok(proposal) => proposals.push(proposal),
@@ -364,7 +367,8 @@ pub fn parse_review(
             terms: terms.clone(),
             paths: paths.clone(),
         };
-        match record_entry(entry, &lookup, reason, true, build) {
+        // A check may name a cut record: verify sends the whole claim (D15).
+        match record_entry(entry, &lookup, reason, true, true, build) {
             Ok(proposal) => {
                 let Op::Check { record, .. } = &proposal.op else {
                     unreachable!("built a check proposal");
@@ -924,5 +928,42 @@ mod tests {
             panic!("not durable");
         };
         assert_eq!(content.title, "Two");
+    }
+
+    #[test]
+    fn a_check_may_name_a_cut_record_but_trivial_may_not() {
+        let long = record("aaaaaaaaaa", "Long", "github.com/acme/api", Status::Unverified);
+        let mut handles = BTreeMap::new();
+        handles.insert(
+            "r1".to_string(),
+            Base {
+                id: long.id.clone(),
+                key: super::super::claim_key(&long.state),
+                cut: true,
+            },
+        );
+        let batch = Batch {
+            kind: BatchKind::Review,
+            handles,
+            items: vec![BatchItem {
+                input: ItemInput::Record(long.id.clone()),
+                handles: vec!["r1".to_string()],
+            }],
+            prompt: String::new(),
+            start_record: 0,
+        };
+        let all = reviews(&[long]);
+        let answer = json!({
+            "trivial": [{"record": "r1", "reason": "looks trivial"}],
+            "checks": [{"record": "r1", "terms": ["7878"], "paths": ["config.toml"], "reason": "a config claim"}]
+        })
+        .to_string();
+
+        let (proposals, invalid) = parse_review(&answer, &batch, &all).unwrap();
+
+        assert_eq!(proposals.len(), 1, "{invalid:?}");
+        assert!(matches!(proposals[0].op, Op::Check { .. }));
+        assert_eq!(invalid.len(), 1);
+        assert!(invalid[0].starts_with("trivial:"));
     }
 }
