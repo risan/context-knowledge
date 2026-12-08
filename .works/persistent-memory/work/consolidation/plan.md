@@ -834,6 +834,12 @@ After the rebase onto main (hybrid-search Amendment 1: passages prepared outside
 - C4/D13 candidate search on the server: a run's passage misses name its job (`in_job`), and `job_passages` lists the run's search texts (each record from `next_record`, each query from `next_answer` with its phrasings), so a run's searches are prepared outside the lock instead of failing every claim with "a passage was not prepared".
 - C5 gather (worker): a `preparing` answer to a gather submit resends the same evidence, like a model step's submit, instead of dropping it until the lease expires.
 
+Fixes from the re-check's Codex round 1 (after the rebase):
+- C3 `parse_review`: a durable proposal is invalid when two of its handles resolve to the same record (one record can be reviewed in one item and a candidate in another), so apply never writes a duplicate `derived_from` link.
+- C3 `parse_answer`: each query keeps one decision; repeats of the same decision collapse, and a query given two different decisions (two records, or a record and `null`) gets none, so it becomes a gap.
+- C8/C9: the CLI report and the web run page show a failed check as `failed at <step>: <last_error>`; the web page offers the whole-run revert when the run has changes or any unfinished check (the store cancels those).
+- Tests: `repo_checks_confirm_only_the_default_branch` asserts on the parsed evidence; `apply_error_at_the_last_submit_fails_only_the_run` covers an apply error at the final submit; `export_messages_are_cleaned` covers the `Ok` path.
+
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
 - Private text through grep matches (C5 `gather`, D14). Each file is read whole (at most 1 MiB) and cleaned from line 1 (`clean_lines`). Excerpts and match texts come from cleaned lines; a match in a file that cannot be scanned is dropped. New tests: `clean_lines_scans_the_whole_file`, `matches_come_from_cleaned_lines` (S2), and `gather_keeps_private_blocks_out` (S6, fixture `notes.md`).
