@@ -322,7 +322,7 @@ impl Store {
                 &mut expressions,
                 hints,
             )?;
-            if keyword.len() < FUSED_CANDIDATES && or_terms.len() >= 2 {
+            if keyword.len() < FUSED_CANDIDATES && !or_terms.is_empty() {
                 let or_expression = or_terms.join(" OR ");
                 self.keyword_ids(
                     params,
@@ -1135,6 +1135,7 @@ mod tests {
         assert!(kept.iter().any(|term| term.contains("unique")), "{kept:?}");
 
         let both = create(&mut store, "Both notes", "widget unique", "global");
+        let rare = create(&mut store, "Rare notes", "unique", "global");
         let mut semantic_store = store;
         let semantic = test_hash();
         semantic_store.set_semantic(semantic);
@@ -1144,8 +1145,10 @@ mod tests {
             .search_hybrid_with_max(&search, model::now(), 2, None)
             .unwrap()
             .hits;
-        assert!(hits.iter().any(|hit| hit.id == both.id), "{hits:?}");
-        assert!(hits.iter().all(|hit| hit.id == both.id), "{hits:?}");
+        // The AND tier keeps the common term; the OR tier runs on the rare term
+        // alone, so a record with only the rare term is still a keyword hit.
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.id.as_str()).collect();
+        assert_eq!(ids, vec![both.id.as_str(), rare.id.as_str()], "{hits:?}");
     }
 
     #[test]
