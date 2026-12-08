@@ -2993,3 +2993,75 @@ fn sweep_shares_count_examined_records() {
     apply_now(&store, now, 8);
     assert_eq!(status_of(&store, "xxxxxxxxx3"), Status::Archived);
 }
+
+#[test]
+fn trivial_and_settle_changes_carry_evidence() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let chatter = make_record(
+        &mut store,
+        "Said hello",
+        "The user said hello.",
+        "global",
+        Status::Unverified,
+        Vec::new(),
+        now,
+        None,
+    );
+    seed_input(&mut store, "s1", std::slice::from_ref(&chatter.id));
+    raw_record(
+        &store,
+        "aaaaaaaaaa",
+        "Older side",
+        Status::Conflict,
+        None,
+        at(T0),
+        &[session_source("a", "2026-09-01T00:00:00Z")],
+    );
+    raw_record(
+        &store,
+        "bbbbbbbbbb",
+        "Newer side",
+        Status::Conflict,
+        None,
+        at(T0),
+        &[session_source("b", "2026-09-02T00:00:00Z")],
+    );
+    raw_link(
+        &store,
+        "aaaaaaaaaa",
+        crate::model::CONFLICTS_WITH,
+        "bbbbbbbbbb",
+    );
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => {
+            let handle = handle_of(&step.prompt, "Said hello").expect("the record is reviewed");
+            json!({"trivial": [{"record": handle, "reason": "a greeting"}]}).to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let operation = |op: &str| {
+        report
+            .changes
+            .iter()
+            .flat_map(|change| change.operations.iter())
+            .find(|operation| operation.op == op)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {op} change"))
+    };
+    assert!(!operation("trivial").evidence.is_empty());
+    let settle = operation("settle");
+    assert!(
+        settle
+            .evidence
+            .iter()
+            .any(|line| line.starts_with("aaaaaaaaaa: trust 0, evidence time")),
+        "{:?}",
+        settle.evidence
+    );
+}

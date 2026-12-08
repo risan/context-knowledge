@@ -1497,6 +1497,18 @@ impl<'a> Applier<'a> {
         let Some(winner) = settle(&sides) else {
             return Ok(());
         };
+        let side_evidence: Vec<String> = sides
+            .iter()
+            .map(|side| {
+                format!(
+                    "{}: trust {}, evidence time {}",
+                    side.id,
+                    side.trust,
+                    side.time
+                        .map_or_else(|| "unknown".to_string(), |time| time.to_string())
+                )
+            })
+            .collect();
         let winner_id = sides[winner].id.clone();
         let Some(winner_time) = sides[winner].time else {
             return Ok(());
@@ -1520,10 +1532,12 @@ impl<'a> Applier<'a> {
             let until = loser_cut(&winner_content, winner_time, &loser.state.content);
             loser.state.status = Status::Outdated;
             loser.state.content.valid_until = Some(until);
+            let mut evidence = vec![format!("winner {winner_id}")];
+            evidence.extend(side_evidence.iter().cloned());
             loser.op(
                 "superseded_by",
                 "evidence for the other side is newer",
-                vec![format!("winner {winner_id}")],
+                evidence,
             );
         }
         let loser_ids: Vec<String> = sides
@@ -1542,14 +1556,12 @@ impl<'a> Applier<'a> {
                 winner.state.links.push(link);
             }
         }
-        winner.op(
-            "settle",
-            "this side's evidence is newer",
-            loser_ids
-                .iter()
-                .map(|loser| format!("loser {loser}"))
-                .collect(),
-        );
+        let mut evidence: Vec<String> = loser_ids
+            .iter()
+            .map(|loser| format!("loser {loser}"))
+            .collect();
+        evidence.extend(side_evidence);
+        winner.op("settle", "this side's evidence is newer", evidence);
 
         Ok(())
     }
@@ -2234,7 +2246,11 @@ fn apply_run(
             continue;
         }
         working.state.status = Status::Archived;
-        working.op("trivial", &proposal.reason, Vec::new());
+        let evidence = vec![
+            format!("review proposal for {record}"),
+            format!("status {}", working.original.status.as_str()),
+        ];
+        working.op("trivial", &proposal.reason, evidence);
     }
 
     // 9. Aliases from answered zero-result queries.
