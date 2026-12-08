@@ -1,5 +1,7 @@
 # Build report — dense, easy-to-navigate web pages
 
+Status: complete
+
 Contract: `.works/web-restyle/brief.md`
 Plan: `.works/web-restyle/plan.md`
 
