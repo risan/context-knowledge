@@ -475,6 +475,13 @@ pub fn record_body(session: &WebSession, page: &RecordPage<'_>) -> Markup {
         (lines_table(&view.body))
         @if !showing_old {
             p { a href=(format!("/records/{id}/edit")) { "Edit this record" } }
+            form method="post" action=(format!("/records/{id}/confirm")) {
+                input type="hidden" name="csrf" value=(session.csrf);
+                input type="hidden" name="base_version" value=(page.head.version);
+                input type="hidden" name="base_fingerprint" value=(state_fingerprint(&page.head.state));
+                label { "Confirm with a note (optional)" (textarea("note", "", 2)) }
+                button type="submit" { "Confirm" }
+            }
         }
         section id="sources" {
             h2 { "Sources" }
@@ -692,12 +699,12 @@ impl EditValues {
 
 pub fn edit_body(
     session: &WebSession,
-    record: &StoredRecord,
+    id: &str,
     values: &EditValues,
+    base_version: i64,
+    base_fingerprint: &str,
     message: Option<&str>,
 ) -> Markup {
-    let id = record.id.as_str();
-
     html! {
         p { a href=(format!("/records/{id}")) { "Back to the record" } }
         h1 { "Edit " (values.title) }
@@ -706,8 +713,8 @@ pub fn edit_body(
         }
         form method="post" action=(format!("/records/{id}/edit")) {
             input type="hidden" name="csrf" value=(session.csrf);
-            input type="hidden" name="base_version" value=(record.version);
-            input type="hidden" name="base_fingerprint" value=(state_fingerprint(&record.state));
+            input type="hidden" name="base_version" value=(base_version);
+            input type="hidden" name="base_fingerprint" value=(base_fingerprint);
             label { "Kind" input name="kind" value=(values.kind); }
             label { "Title" input name="title" value=(values.title); }
             label { "Repository" input name="scope" value=(values.scope); }

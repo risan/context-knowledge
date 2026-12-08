@@ -241,3 +241,37 @@ pub fn ensure_owner_password(server: &TestServer) {
             .expect("cannot set the owner password");
     }
 }
+
+fn decode(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub fn input_value(html: &str, name: &str) -> String {
+    let pattern = Regex::new(&format!(
+        r#"<input[^>]*\bname="{}"[^>]*\bvalue="([^"]*)""#,
+        regex::escape(name)
+    ))
+    .unwrap();
+    let captures = pattern
+        .captures(html)
+        .unwrap_or_else(|| panic!("no input named {name}"));
+    decode(captures.get(1).unwrap().as_str())
+}
+
+pub fn textarea_value(html: &str, name: &str) -> String {
+    let marker = format!("<textarea name=\"{name}\"");
+    let start = html
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no textarea named {name}"));
+    let open_end = html[start..].find('>').unwrap() + start + 1;
+    let close = html[open_end..].find("</textarea>").unwrap() + open_end;
+    let raw = &html[open_end..close];
+    // HTML drops the newline that directly follows the start tag.
+    let value = raw.strip_prefix('\n').unwrap_or(raw);
+
+    decode(value)
+}

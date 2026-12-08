@@ -7,7 +7,7 @@ use ck::model::{
     self, Action, Author, Change, Link, Quote, RecordContent, RecordState, Source, Status,
 };
 use ck::store::corrections::CorrectionRequest;
-use common::web::{Web, db_snapshot};
+use common::web::{Web, db_snapshot, input_value, textarea_value};
 use common::{OWNER_PASSWORD, TestServer};
 use regex::Regex;
 use serde_json::Value;
@@ -146,6 +146,21 @@ fn protected_routes(id: &str, _job: i64) -> Vec<Protected> {
         Protected {
             method: "POST",
             path: "/logout".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: format!("/records/{id}/edit"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: format!("/records/{id}/confirm"),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "POST",
+            path: format!("/records/{id}/restore"),
             fields: Vec::new(),
         },
         Protected {
@@ -970,4 +985,390 @@ fn unknown_record_or_version_is_404() {
         let response = web.get(&path);
         assert_eq!(response.status, 404, "{path}: {}", response.body);
     }
+}
+
+fn api_record(server: &TestServer, id: &str) -> Value {
+    let (status, body) = server.api(
+        "GET",
+        &format!("/api/v1/records/{id}"),
+        Some(server.token()),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn post_pairs(web: &Web, path: &str, pairs: &[(&'static str, String)]) -> common::web::WebResponse {
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+
+    web.post(path, &refs)
+}
+
+fn edit_pairs(page: &common::web::WebResponse, body: Option<&str>) -> Vec<(&'static str, String)> {
+    vec![
+        ("kind", input_value(&page.body, "kind")),
+        ("title", input_value(&page.body, "title")),
+        ("scope", input_value(&page.body, "scope")),
+        ("aliases", textarea_value(&page.body, "aliases")),
+        ("valid_from", input_value(&page.body, "valid_from")),
+        ("valid_until", input_value(&page.body, "valid_until")),
+        (
+            "body",
+            body.map(str::to_string)
+                .unwrap_or_else(|| textarea_value(&page.body, "body")),
+        ),
+        ("base_version", input_value(&page.body, "base_version")),
+        (
+            "base_fingerprint",
+            input_value(&page.body, "base_fingerprint"),
+        ),
+        ("csrf", input_value(&page.body, "csrf")),
+    ]
+}
+
+fn confirm_pairs(page: &common::web::WebResponse, note: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("note", note.to_string()),
+        ("base_version", input_value(&page.body, "base_version")),
+        (
+            "base_fingerprint",
+            input_value(&page.body, "base_fingerprint"),
+        ),
+        ("csrf", input_value(&page.body, "csrf")),
+    ]
+}
+
+fn restore_pairs(page: &common::web::WebResponse) -> Vec<(&'static str, String)> {
+    vec![
+        ("version", input_value(&page.body, "version")),
+        (
+            "version_fingerprint",
+            input_value(&page.body, "version_fingerprint"),
+        ),
+        ("base_version", input_value(&page.body, "base_version")),
+        (
+            "base_fingerprint",
+            input_value(&page.body, "base_fingerprint"),
+        ),
+        ("csrf", input_value(&page.body, "csrf")),
+    ]
+}
+
+fn replace_bodies(server: &TestServer, id: &str, bodies: &[&str]) {
+    let mut store = server.store();
+    let mut history = store.record_history(id).unwrap().unwrap();
+    for (version, body) in history.versions.iter_mut().zip(bodies) {
+        version.state.content.body = body.to_string();
+    }
+    store.import_histories(vec![Ok(history)], true).unwrap();
+}
+
+fn version_of(server: &TestServer, id: &str) -> i64 {
+    server.store().get_record(id).unwrap().unwrap().version
+}
+
+#[test]
+fn web_edit_creates_a_confirmed_version_by_the_owner() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "original body", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{id}/edit"));
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/edit"),
+        &edit_pairs(&page, Some("changed by the owner")),
+    );
+
+    assert_eq!(response.status, 303);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/records/{id}?notice=edited").as_str())
+    );
+    let view = api_record(&server, &id);
+    assert_eq!(view["version"], 2);
+    assert_eq!(view["status"], "confirmed");
+    assert_eq!(view["body"], "changed by the owner");
+    assert_eq!(view["updated_by"]["device"], "@web");
+    assert_eq!(view["updated_by"]["action"], "edit");
+    assert!(
+        view["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| { source["type"] == "client" && source["device"] == "seed" })
+    );
+    assert!(
+        view["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source["type"] == "owner")
+    );
+}
+
+#[test]
+fn web_restore_brings_back_the_old_text() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "original body", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+    assert_eq!(
+        post_pairs(
+            &web,
+            &format!("/records/{id}/edit"),
+            &edit_pairs(&edit_page, Some("changed"))
+        )
+        .status,
+        303
+    );
+
+    let old_page = web.get(&format!("/records/{id}?version=1"));
+    assert_eq!(old_page.status, 200);
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/restore"),
+        &restore_pairs(&old_page),
+    );
+
+    assert_eq!(response.status, 303);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/records/{id}?notice=restored").as_str())
+    );
+    let view = api_record(&server, &id);
+    assert_eq!(view["version"], 3);
+    assert_eq!(view["body"], "original body");
+    assert_eq!(view["status"], "confirmed");
+    assert_eq!(view["updated_by"]["action"], "restore");
+    assert_eq!(view["updated_by"]["restored_from"], 1);
+}
+
+#[test]
+fn owner_actions_after_a_replace_import_are_conflicts() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let edit_page = web.get(&format!("/records/{id}/edit"));
+    let record_page = web.get(&format!("/records/{id}"));
+    let edit = edit_pairs(&edit_page, Some("typed text"));
+    let confirm = confirm_pairs(&record_page, "checked");
+
+    replace_bodies(&server, &id, &["ONE"]);
+
+    let response = post_pairs(&web, &format!("/records/{id}/edit"), &edit);
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert!(
+        response.body.contains("changed while you edited"),
+        "{}",
+        response.body
+    );
+    assert_eq!(textarea_value(&response.body, "body"), "typed text");
+    assert_eq!(api_record(&server, &id)["version"], 1);
+    assert_eq!(api_record(&server, &id)["body"], "ONE");
+
+    let response = post_pairs(&web, &format!("/records/{id}/confirm"), &confirm);
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert_eq!(api_record(&server, &id)["version"], 1);
+
+    edit_body(&server, &id, "two", None);
+    let old_page = web.get(&format!("/records/{id}?version=1"));
+    let restore = restore_pairs(&old_page);
+    replace_bodies(&server, &id, &["ONE2", "TWO2"]);
+
+    let response = post_pairs(&web, &format!("/records/{id}/restore"), &restore);
+    assert_eq!(response.status, 409, "{}", response.body);
+    let view = api_record(&server, &id);
+    assert_eq!(view["version"], 2);
+    assert_eq!(view["body"], "TWO2");
+}
+
+#[test]
+fn web_confirm_adds_an_owner_source_with_the_note() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "body", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{id}"));
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/confirm"),
+        &confirm_pairs(&page, "checked it"),
+    );
+
+    assert_eq!(response.status, 303);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/records/{id}?notice=confirmed").as_str())
+    );
+    let view = api_record(&server, &id);
+    assert_eq!(view["status"], "confirmed");
+    assert_eq!(view["updated_by"]["action"], "confirm");
+    assert_eq!(view["updated_by"]["device"], "@web");
+    assert!(
+        view["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| { source["type"] == "owner" && source["note"] == "checked it" })
+    );
+}
+
+#[test]
+fn stale_edit_is_a_conflict_and_keeps_the_typed_text() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{id}/edit"));
+    edit_body(&server, &id, "two", None);
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/edit"),
+        &edit_pairs(&page, Some("my typed text")),
+    );
+
+    assert_eq!(response.status, 409, "{}", response.body);
+    assert!(
+        response.body.contains("changed while you edited"),
+        "{}",
+        response.body
+    );
+    assert_eq!(textarea_value(&response.body, "body"), "my typed text");
+    assert_eq!(api_record(&server, &id)["body"], "two");
+}
+
+#[test]
+fn stale_confirm_or_restore_is_a_conflict() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "one", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{id}"));
+    let confirm = confirm_pairs(&page, "checked");
+    edit_body(&server, &id, "two", None);
+
+    let response = post_pairs(&web, &format!("/records/{id}/confirm"), &confirm);
+    assert_eq!(response.status, 409);
+    assert_eq!(api_record(&server, &id)["version"], 2);
+
+    let old_page = web.get(&format!("/records/{id}?version=1"));
+    let restore = restore_pairs(&old_page);
+    edit_body(&server, &id, "three", None);
+    let response = post_pairs(&web, &format!("/records/{id}/restore"), &restore);
+    assert_eq!(response.status, 409);
+    assert_eq!(api_record(&server, &id)["version"], 3);
+}
+
+#[test]
+fn edit_without_changes_creates_no_version() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "body\nsecond", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{id}/edit"));
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/edit"),
+        &edit_pairs(&page, None),
+    );
+
+    assert_eq!(response.status, 303);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/records/{id}?notice=unchanged").as_str())
+    );
+    assert_eq!(api_record(&server, &id)["version"], 1);
+}
+
+#[test]
+fn edit_form_keeps_leading_newlines_of_the_body() {
+    let server = TestServer::start();
+    let one = create(&server, "fact", "One", "\nfirst", "global");
+    let two = create(&server, "fact", "Two", "\n\nfirst", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    let page = web.get(&format!("/records/{one}/edit"));
+    assert!(page.body.contains(">\n\nfirst</textarea>"), "{}", page.body);
+    assert_eq!(textarea_value(&page.body, "body"), "\nfirst");
+    let response = post_pairs(
+        &web,
+        &format!("/records/{one}/edit"),
+        &edit_pairs(&page, None),
+    );
+    assert_eq!(response.status, 303);
+    assert_eq!(
+        response.location.as_deref(),
+        Some(format!("/records/{one}?notice=unchanged").as_str())
+    );
+    assert_eq!(api_record(&server, &one)["version"], 1);
+
+    let page = web.get(&format!("/records/{two}/edit"));
+    assert!(
+        page.body.contains(">\n\n\nfirst</textarea>"),
+        "{}",
+        page.body
+    );
+    assert_eq!(textarea_value(&page.body, "body"), "\n\nfirst");
+
+    let mut pairs = edit_pairs(&page, Some("\nx"));
+    for (name, value) in &mut pairs {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+    let response = post_pairs(&web, &format!("/records/{two}/edit"), &pairs);
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(textarea_value(&response.body, "body"), "\nx");
+}
+
+#[test]
+fn edit_saves_lf_line_endings() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "body", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{id}/edit"));
+
+    let response = post_pairs(
+        &web,
+        &format!("/records/{id}/edit"),
+        &edit_pairs(&page, Some("a\r\nb")),
+    );
+
+    assert_eq!(response.status, 303);
+    assert_eq!(api_record(&server, &id)["body"], "a\nb");
+}
+
+#[test]
+fn invalid_edit_is_refused_with_the_form_kept() {
+    let server = TestServer::start();
+    let id = create(&server, "fact", "Title", "body", "global");
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+    let page = web.get(&format!("/records/{id}/edit"));
+    let mut pairs = edit_pairs(&page, Some("typed body"));
+    for (name, value) in &mut pairs {
+        if *name == "scope" {
+            *value = "not a repo".to_string();
+        }
+    }
+
+    let response = post_pairs(&web, &format!("/records/{id}/edit"), &pairs);
+
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(response.body.contains("not a repo"), "{}", response.body);
+    assert!(response.body.contains("repo identity"), "{}", response.body);
+    assert_eq!(textarea_value(&response.body, "body"), "typed body");
+    assert_eq!(version_of(&server, &id), 1);
 }

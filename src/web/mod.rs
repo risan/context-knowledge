@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod auth;
 pub mod diff;
 pub mod records;
@@ -172,7 +173,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/records", get(records::list))
         .route("/records/{id}", get(records::record))
         .route("/records/{id}/diff", get(records::diff))
-        .route("/records/{id}/edit", get(records::edit_form))
+        .route(
+            "/records/{id}/edit",
+            get(records::edit_form).post(actions::edit),
+        )
+        .route("/records/{id}/confirm", post(actions::confirm))
+        .route("/records/{id}/restore", post(actions::restore))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,

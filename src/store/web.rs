@@ -1,9 +1,10 @@
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 
+use crate::correct::state_fingerprint;
 use crate::ids;
-use crate::model::{Action, Status};
-use crate::store::records::{parse_optional_time, parse_time};
+use crate::model::{Action, Change, RecordContent, Status};
+use crate::store::records::{load_record, parse_optional_time, parse_time, write_version_tx};
 use crate::store::{Store, StoreError};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -242,10 +243,101 @@ impl Store {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerChange {
+    Edit(RecordContent),
+    Confirm(Option<String>),
+    Restore {
+        version: i64,
+        version_fingerprint: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerOutcome {
+    Unchanged,
+    Written { version: i64 },
+}
+
+impl Store {
+    pub fn owner_change(
+        &mut self,
+        id: &str,
+        base_version: i64,
+        base_fingerprint: &str,
+        change: OwnerChange,
+        device: &str,
+        now: Timestamp,
+    ) -> Result<OwnerOutcome, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let head = load_record(&transaction, id, None)?
+            .ok_or_else(|| StoreError::NotFound(format!("no record {id}")))?;
+        if head.version != base_version || state_fingerprint(&head.state) != base_fingerprint {
+            return Err(StoreError::VersionConflict {
+                id: id.to_string(),
+                current_version: head.version,
+            });
+        }
+
+        let (state, action, restored_from) = match change {
+            OwnerChange::Edit(content) => {
+                if content == head.state.content {
+                    return Ok(OwnerOutcome::Unchanged);
+                }
+                (head.state.owner_edit(content, now), Action::Edit, None)
+            }
+            OwnerChange::Confirm(note) => {
+                (head.state.owner_confirm(note, now), Action::Confirm, None)
+            }
+            OwnerChange::Restore {
+                version,
+                version_fingerprint,
+            } => {
+                let old = load_record(&transaction, id, Some(version))?.ok_or_else(|| {
+                    StoreError::NotFound(format!("record {id} has no version {version}"))
+                })?;
+                if old.state == head.state {
+                    return Err(StoreError::Invalid(format!(
+                        "version {version} is the current version of {id}"
+                    )));
+                }
+                if state_fingerprint(&old.state) != version_fingerprint {
+                    return Err(StoreError::VersionConflict {
+                        id: id.to_string(),
+                        current_version: head.version,
+                    });
+                }
+                (
+                    old.state.owner_confirm(None, now),
+                    Action::Restore,
+                    Some(version),
+                )
+            }
+        };
+        write_version_tx(
+            &transaction,
+            id,
+            base_version,
+            state,
+            &Change {
+                action,
+                device: Some(device.to_string()),
+                restored_from,
+            },
+            now,
+        )?;
+        transaction.commit()?;
+
+        Ok(OwnerOutcome::Written {
+            version: base_version + 1,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{self, Change, RecordContent, RecordState};
+    use crate::model::{self, Change, RecordContent, RecordState, Source};
     use crate::store::StoredRecord;
     use jiff::SignedDuration;
 
@@ -559,6 +651,176 @@ mod tests {
         );
     }
 
+    #[test]
+    fn owner_change_checks_version_and_fingerprints_in_one_transaction() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed(&mut store, "Title", "global", "fact");
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        let fingerprint = state_fingerprint(&head.state);
+        let now = model::now();
+
+        assert_eq!(
+            store
+                .owner_change(
+                    &record.id,
+                    1,
+                    &fingerprint,
+                    OwnerChange::Edit(head.state.content.clone()),
+                    "@web",
+                    now,
+                )
+                .unwrap(),
+            OwnerOutcome::Unchanged
+        );
+        assert_eq!(version_rows(&store, &record.id), 1);
+
+        let mut changed = head.state.content.clone();
+        changed.body = "two".to_string();
+        assert_eq!(
+            store
+                .owner_change(
+                    &record.id,
+                    1,
+                    &fingerprint,
+                    OwnerChange::Edit(changed),
+                    "@web",
+                    now,
+                )
+                .unwrap(),
+            OwnerOutcome::Written { version: 2 }
+        );
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(head.change.action, Action::Edit);
+        assert_eq!(head.change.device.as_deref(), Some("@web"));
+        assert_eq!(head.state.status, Status::Confirmed);
+        assert!(
+            head.state
+                .sources
+                .iter()
+                .any(|source| matches!(source, Source::Owner { note: None, .. }))
+        );
+
+        let fingerprint = state_fingerprint(&head.state);
+        assert_eq!(
+            store
+                .owner_change(
+                    &record.id,
+                    2,
+                    &fingerprint,
+                    OwnerChange::Confirm(Some("checked".to_string())),
+                    "@web",
+                    now,
+                )
+                .unwrap(),
+            OwnerOutcome::Written { version: 3 }
+        );
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(head.change.action, Action::Confirm);
+        assert_eq!(head.state.status, Status::Confirmed);
+
+        let first = store.get_version(&record.id, 1).unwrap().unwrap();
+        let first_fingerprint = state_fingerprint(&first.state);
+        let fingerprint = state_fingerprint(&head.state);
+        assert_eq!(
+            store
+                .owner_change(
+                    &record.id,
+                    3,
+                    &fingerprint,
+                    OwnerChange::Restore {
+                        version: 1,
+                        version_fingerprint: first_fingerprint.clone(),
+                    },
+                    "@web",
+                    now,
+                )
+                .unwrap(),
+            OwnerOutcome::Written { version: 4 }
+        );
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(head.change.action, Action::Restore);
+        assert_eq!(head.change.restored_from, Some(1));
+        assert_eq!(head.state.status, Status::Confirmed);
+        assert_eq!(head.state.content.body, "body of Title");
+
+        let fingerprint = state_fingerprint(&head.state);
+        assert!(matches!(
+            store.owner_change(
+                &record.id,
+                1,
+                &fingerprint,
+                OwnerChange::Confirm(None),
+                "@web",
+                now,
+            ),
+            Err(StoreError::VersionConflict { .. })
+        ));
+        assert!(matches!(
+            store.owner_change(
+                &record.id,
+                4,
+                &"0".repeat(64),
+                OwnerChange::Confirm(None),
+                "@web",
+                now,
+            ),
+            Err(StoreError::VersionConflict { .. })
+        ));
+        assert!(matches!(
+            store.owner_change(
+                &record.id,
+                4,
+                &fingerprint,
+                OwnerChange::Restore {
+                    version: 1,
+                    version_fingerprint: "0".repeat(64),
+                },
+                "@web",
+                now,
+            ),
+            Err(StoreError::VersionConflict { .. })
+        ));
+        assert!(matches!(
+            store.owner_change(
+                &record.id,
+                4,
+                &fingerprint,
+                OwnerChange::Restore {
+                    version: 9,
+                    version_fingerprint: first_fingerprint,
+                },
+                "@web",
+                now,
+            ),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.owner_change(
+                &record.id,
+                4,
+                &fingerprint,
+                OwnerChange::Restore {
+                    version: 4,
+                    version_fingerprint: fingerprint.clone(),
+                },
+                "@web",
+                now,
+            ),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(version_rows(&store, &record.id), 4);
+    }
+
+    fn version_rows(store: &Store, id: &str) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM record_versions WHERE record_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
     #[test]
     fn version_list_is_newest_first_with_actions() {
         let mut store = Store::open_in_memory().unwrap();

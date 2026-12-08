@@ -316,6 +316,7 @@ pub async fn edit_form(
     };
     let values = view::EditValues::of(&head);
     let title = format!("Edit {}", head.state.content.title);
+    let fingerprint = crate::correct::state_fingerprint(&head.state);
 
     Ok(html_response(
         StatusCode::OK,
@@ -323,7 +324,7 @@ pub async fn edit_form(
             &title,
             Some(&session),
             None,
-            view::edit_body(&session, &head, &values, None),
+            view::edit_body(&session, &id, &values, head.version, &fingerprint, None),
         ),
     ))
 }
