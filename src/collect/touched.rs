@@ -249,12 +249,8 @@ fn command_candidates(command: &str) -> Vec<String> {
     for token in tokens {
         let is_cd = token == "cd";
         let candidate = token.starts_with('/') || token.starts_with("~/");
-        if !forbidden(&token) {
-            if candidate {
-                candidates.push(token.clone());
-            } else if after_cd && !token.starts_with('-') {
-                candidates.push(token.clone());
-            }
+        if !forbidden(&token) && (candidate || (after_cd && !token.starts_with('-'))) {
+            candidates.push(token.clone());
         }
         after_cd = is_cd;
     }

@@ -88,10 +88,6 @@ struct JobSession {
 }
 
 impl JobSession {
-    fn scope(&self) -> String {
-        self.repo.clone().unwrap_or_else(|| "global".to_string())
-    }
-
     /// The repositories offered to the model: the session repository first,
     /// then the stored touched set in first-accepted order (D8).
     fn offered(&self) -> Option<Vec<String>> {
@@ -6073,11 +6069,9 @@ mod tests {
             )
             .unwrap();
         assert_ne!(outcome.state, JobState::Failed, "{}", outcome.message);
-        loop {
-            let Some(next) = claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), at(T4))
-            else {
-                break;
-            };
+        while let Some(next) =
+            claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), at(T4))
+        {
             if next.step != "judge" {
                 break;
             }
@@ -6243,7 +6237,7 @@ mod tests {
             .unwrap();
         let mut now = at(T3);
         while outcome.state != JobState::Done {
-            now = now + jiff::SignedDuration::from_secs(1);
+            now += jiff::SignedDuration::from_secs(1);
             let Some(next) = claim_at(&mut store, &settings, &offers(&[("fake", 200_000)]), now)
             else {
                 break;

@@ -688,7 +688,7 @@ fn appended_turns_update_one_summary_without_duplicate_findings() {
 
 #[test]
 fn retention_deletes_old_turns_and_keeps_quotes() {
-    let mut server = TestServer::start_with_config("[jobs]\nsettle_minutes = 0\npoll_secs = 1\n");
+    let server = TestServer::start_with_config("[jobs]\nsettle_minutes = 0\npoll_secs = 1\n");
     seed_session(
         &mut server.store(),
         Harness::Claude,
@@ -798,32 +798,6 @@ fn home_get(server: &TestServer, id: &str) -> String {
     assert_eq!(output.status.code(), Some(0));
 
     String::from_utf8_lossy(&output.stdout).to_string()
-}
-
-fn three_scope_answer() -> String {
-    extract_json(
-        "Deploys.",
-        json!([
-            finding_json(
-                "decision",
-                "Widgets deploys run on Mondays",
-                "Widgets deploys run on Mondays.",
-                json!([quote_json(0, "widgets deploys run on mondays", true)])
-            ),
-            finding_json(
-                "decision",
-                "Billing deploys run on Tuesdays",
-                "Billing deploys run on Tuesdays.",
-                json!([quote_json(0, "billing deploys run on tuesdays", true)])
-            ),
-            finding_json(
-                "preference",
-                "Deploys use the shared tool",
-                "Everyone deploys with the shared tool.",
-                json!([quote_json(0, "everyone deploys with the shared tool", true)])
-            ),
-        ]),
-    )
 }
 
 fn two_repo_session(home: &CollectHome) -> (std::path::PathBuf, std::path::PathBuf) {
