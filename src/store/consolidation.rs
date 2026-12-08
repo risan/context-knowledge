@@ -230,9 +230,58 @@ impl Store {
         Ok(summaries)
     }
 
+    pub fn consolidation_run_summary(&self, run: i64) -> Result<Option<RunSummary>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT cr.job_id, cr.trigger, cr.created_at, cr.applied_at, cr.report,
+                    j.state, j.last_error, j.finished_at
+             FROM consolidation_runs cr JOIN jobs j ON j.id = cr.job_id
+             WHERE cr.job_id = ?1",
+        )?;
+        let row = statement
+            .query_row([run], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })
+            .optional()?;
+        let Some((run, trigger, created, applied, report, state, error, finished)) = row else {
+            return Ok(None);
+        };
+        let state =
+            JobState::parse(&state).ok_or_else(|| StoreError::Data("bad job state".to_string()))?;
+        let report = report
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<StoredReport>(text).ok())
+            .unwrap_or_default();
+        let changes = change_count(&self.conn, run)?;
+        let reverted = reverted_count(&self.conn, run)?;
+        let checks = check_count(&self.conn, run)?;
+
+        Ok(Some(RunSummary {
+            run,
+            trigger,
+            state,
+            created_at: parse_time(&created, "created_at")?,
+            applied_at: optional_time(applied, "applied_at")?,
+            finished_at: optional_time(finished, "finished_at")?,
+            changes,
+            reverted,
+            gaps: report.gaps.len() as i64,
+            checks,
+            conflicts: report.conflicts.len() as i64,
+            last_error: error,
+        }))
+    }
+
     pub fn consolidation_report(&self, run: i64) -> Result<Option<RunReportView>, StoreError> {
-        let summaries = self.consolidation_runs(usize::MAX)?;
-        let Some(summary) = summaries.into_iter().find(|summary| summary.run == run) else {
+        let Some(summary) = self.consolidation_run_summary(run)? else {
             return Ok(None);
         };
         let (report, _) = self.conn.query_row(
