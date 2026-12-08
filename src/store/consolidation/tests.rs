@@ -2930,3 +2930,66 @@ fn a_later_phrasing_finds_an_answer_behind_a_long_query() {
     let head = load_record(&store.conn, &record.id, None).unwrap().unwrap();
     assert!(head.state.content.aliases.contains(&query.to_string()));
 }
+
+#[test]
+fn superseded_needs_a_superseder_current_after_the_run() {
+    let store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    // A is unused, so this run archives it before the superseded sweep.
+    raw_record(&store, "aaaaaaaaaa", "New A", Status::Unverified, None, at(T0), &[]);
+    raw_record(&store, "bbbbbbbbbb", "Old B", Status::Outdated, None, at(T0), &[]);
+    raw_link(&store, "aaaaaaaaaa", crate::model::SUPERSEDES, "bbbbbbbbbb");
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+
+    apply_now(&store, now, 1_000);
+
+    assert_eq!(status_of(&store, "aaaaaaaaaa"), Status::Archived);
+    assert_eq!(status_of(&store, "bbbbbbbbbb"), Status::Outdated);
+}
+
+#[test]
+fn sweep_shares_count_examined_records() {
+    let store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    // X1 and X2 expire in this run; the unused sweep examines them first and
+    // skips them, which uses its share of 2.
+    for (id, title) in [("xxxxxxxxx1", "Expiring X1"), ("xxxxxxxxx2", "Expiring X2")] {
+        raw_record(
+            &store,
+            id,
+            title,
+            Status::Unverified,
+            Some(at("2026-11-01T00:00:00Z")),
+            at(T0),
+            &[],
+        );
+    }
+    raw_record(&store, "xxxxxxxxx3", "Unused X3", Status::Unverified, None, at(T0), &[]);
+    store
+        .conn
+        .execute(
+            "UPDATE consolidation_state SET usage_since = ?1 WHERE id = 1",
+            [T0],
+        )
+        .unwrap();
+
+    let run = apply_now(&store, now, 8);
+
+    assert_eq!(status_of(&store, "xxxxxxxxx1"), Status::Outdated);
+    assert_eq!(status_of(&store, "xxxxxxxxx2"), Status::Outdated);
+    assert_eq!(status_of(&store, "xxxxxxxxx3"), Status::Unverified);
+    assert!(
+        report_of(&store, run)
+            .sweeps_unfinished
+            .contains(&"unused".to_string())
+    );
+
+    apply_now(&store, now, 8);
+    assert_eq!(status_of(&store, "xxxxxxxxx3"), Status::Archived);
+}

@@ -1731,12 +1731,13 @@ impl<'a> Applier<'a> {
                                  AND c.reverted_at > ?3)
              ORDER BY r.id LIMIT ?4",
         )?;
+        // The share counts examined records, changed or not (C4 bounded sweeps).
         let rows = statement.query_map(
             params![
                 cutoff_timestamp.to_string(),
                 cursor,
                 self.frozen_cutoff(),
-                MAX_SWEEP_RECORDS as i64
+                share as i64
             ],
             |row| {
                 Ok((
@@ -1747,9 +1748,9 @@ impl<'a> Applier<'a> {
             },
         )?;
         let entries: Vec<(String, String, bool)> = rows.collect::<Result<_, _>>()?;
-        let mut handled = 0usize;
+        drop(statement);
         let mut last_examined = cursor.to_string();
-        let mut exhausted = entries.len() < MAX_SWEEP_RECORDS;
+        let exhausted = entries.len() < share;
         for (id, last_used, never) in &entries {
             last_examined = id.clone();
             if !self.load(id)? || self.has_ops(id) {
@@ -1770,11 +1771,6 @@ impl<'a> Applier<'a> {
                 "the record was not used for a long time",
                 vec![used, format!("cutoff {cutoff_timestamp}")],
             );
-            handled += 1;
-            if handled >= share {
-                exhausted = false;
-                break;
-            }
         }
         if !exhausted {
             return Ok((last_examined, false));
@@ -1785,47 +1781,56 @@ impl<'a> Applier<'a> {
 
     fn superseded(&mut self, cursor: &str, share: usize) -> Result<(String, bool), StoreError> {
         let mut statement = self.conn.prepare(
-            "SELECT r.id, l.from_id FROM records r
+            "SELECT DISTINCT r.id FROM records r
              JOIN links l ON l.to_id = r.id AND l.link_type = 'supersedes'
              JOIN records f ON f.id = l.from_id
                 AND f.status IN ('unverified', 'confirmed', 'conflict')
              WHERE r.status = 'outdated' AND r.id > ?1
              ORDER BY r.id LIMIT ?2",
         )?;
-        let rows = statement.query_map(params![cursor, MAX_SWEEP_RECORDS as i64], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        // The share counts examined records, changed or not (C4 bounded sweeps).
+        let rows = statement.query_map(params![cursor, share as i64], |row| {
+            row.get::<_, String>(0)
         })?;
-        let mut entries: Vec<(String, String)> = Vec::new();
-        let mut seen = HashSet::new();
-        for row in rows {
-            let (id, from) = row?;
-            if seen.insert(id.clone()) {
-                entries.push((id, from));
-            }
-        }
-        let mut handled = 0usize;
+        let ids: Vec<String> = rows.collect::<Result<_, _>>()?;
+        drop(statement);
         let mut last_examined = cursor.to_string();
-        let mut exhausted = entries.len() < MAX_SWEEP_RECORDS;
-        for (id, from) in &entries {
+        let exhausted = ids.len() < share;
+        for id in &ids {
             last_examined = id.clone();
             if !self.load(id)? || self.has_ops(id) {
                 continue;
             }
-            let working = self.works.get_mut(id).expect("loaded");
-            if working.state.status != Status::Outdated {
+            if self.works[id].state.status != Status::Outdated {
                 continue;
             }
+            // The superseder must still be current after this run's earlier
+            // steps, not only in the database.
+            let mut froms = self.conn.prepare(
+                "SELECT l.from_id FROM links l JOIN records f ON f.id = l.from_id
+                 WHERE l.to_id = ?1 AND l.link_type = 'supersedes'
+                   AND f.status IN ('unverified', 'confirmed', 'conflict')
+                 ORDER BY l.from_id",
+            )?;
+            let superseders: Vec<String> = froms
+                .query_map([id], |row| row.get::<_, String>(0))?
+                .collect::<Result<_, _>>()?;
+            drop(froms);
+            let superseder = superseders.into_iter().find(|from| {
+                self.works
+                    .get(from)
+                    .is_none_or(|working| is_current(working.state.status))
+            });
+            let Some(from) = superseder else {
+                continue;
+            };
+            let working = self.works.get_mut(id).expect("loaded");
             working.state.status = Status::Archived;
             working.op(
                 "superseded",
                 "a current record supersedes this one",
                 vec![format!("superseded by {from}")],
             );
-            handled += 1;
-            if handled >= share {
-                exhausted = false;
-                break;
-            }
         }
         if !exhausted {
             return Ok((last_examined, false));
