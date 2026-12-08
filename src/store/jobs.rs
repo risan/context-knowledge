@@ -4196,15 +4196,23 @@ mod tests {
             crate::embedding::Preparation::Done
         );
         let counted = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let (_dir, mut copy) = store_copy(&store);
+        copy.set_semantic(counting_semantic().0);
         let outcome = {
             let _guard = embedder.strict(&[1]);
             store
                 .submit_step(1, &step.lease, &output, &settings, at(T3))
                 .unwrap()
         };
+        let unguarded = copy
+            .submit_step(1, &step.lease, &output, &settings, at(T3))
+            .unwrap();
 
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), counted);
         assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(outcome, unguarded);
+        assert_eq!(job_columns(&store, 1), job_columns(&copy, 1));
+        assert_eq!(record_titles(&store), record_titles(&copy));
     }
 
     #[test]
@@ -4221,13 +4229,114 @@ mod tests {
             crate::embedding::Preparation::Done
         );
         let counted = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let (_dir, mut copy) = store_copy(&store);
+        copy.set_semantic(counting_semantic().0);
         let step = {
             let _guard = embedder.strict(&[1]);
             claim_at(&mut store, &settings, &offers, at(T3)).unwrap()
         };
+        let unguarded = claim_at(&mut copy, &settings, &offers, at(T3)).unwrap();
 
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), counted);
         assert_eq!(step.step, "judge");
+        assert_eq!(
+            (step.job, &step.step, &step.prompt),
+            (unguarded.job, &unguarded.step, &unguarded.prompt)
+        );
+        assert_eq!(job_columns(&store, 1), job_columns(&copy, 1));
+    }
+
+    #[test]
+    fn job_passages_cover_the_extract_again_path() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        seed_record(
+            &mut store,
+            "Deploy day",
+            "monday",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("we deploy on monday")],
+        );
+        store.job_tick(&settings, at(T2)).unwrap();
+        // Every turn is extracted, but Decide has not run: the claim finishes
+        // the extract step (`Again`) and then hands out the judge step.
+        let row = load_job(&store.conn, 1).unwrap().unwrap();
+        assert_eq!(row.step, "extract");
+        let mut progress = Progress::start(0);
+        progress.next_turn = row.to_turn.unwrap();
+        push_finding(&mut progress, "Deploy day", "deploys run on monday");
+        push_finding(&mut progress, "Release day", "we release on monday");
+        progress.align_snapshots();
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = ?1 WHERE id = 1",
+                params![serde_json::to_string(&progress).unwrap()],
+            )
+            .unwrap();
+        let (embedder, calls) = counting_semantic();
+        store.set_semantic(std::sync::Arc::clone(&embedder));
+        let offers = offers(&[("fake", 100_000)]);
+        let texts = store.job_passages(1).unwrap();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(
+            embedder.prepare(1, &texts, None),
+            crate::embedding::Preparation::Done
+        );
+        let counted = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let (_dir, mut copy) = store_copy(&store);
+        copy.set_semantic(counting_semantic().0);
+        let step = {
+            let _guard = embedder.strict(&[1]);
+            claim_at(&mut store, &settings, &offers, at(T3)).unwrap()
+        };
+        let unguarded = claim_at(&mut copy, &settings, &offers, at(T3)).unwrap();
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), counted);
+        assert_eq!(step.step, "judge");
+        assert_eq!(
+            (step.job, &step.step, &step.prompt),
+            (unguarded.job, &unguarded.step, &unguarded.prompt)
+        );
+        assert_eq!(job_columns(&store, 1), job_columns(&copy, 1));
+    }
+
+    /// The database copied into a temp dir and opened as its own store.
+    fn store_copy(store: &Store) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.db");
+        store
+            .conn
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let copy = Store::open(&path).unwrap();
+
+        (dir, copy)
+    }
+
+    /// A job's state, step and progress; the lease differs between copies.
+    fn job_columns(store: &Store, id: i64) -> (JobState, String, String) {
+        let row = load_job(&store.conn, id).unwrap().unwrap();
+
+        (row.state, row.step, row.progress)
+    }
+
+    fn record_titles(store: &Store) -> Vec<String> {
+        let mut titles: Vec<String> = all_records(store)
+            .into_iter()
+            .map(|record| record.state.content.title)
+            .collect();
+        titles.sort();
+
+        titles
     }
 
     #[test]
