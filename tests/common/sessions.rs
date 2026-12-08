@@ -52,7 +52,11 @@ impl CollectHome {
         let mut command = ck_command(self.home());
         command
             .current_dir(self.home())
-            .env("PATH", self.path_env());
+            .env("PATH", self.path_env())
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                self.home().parent().unwrap_or(Path::new("/")),
+            );
 
         command
     }

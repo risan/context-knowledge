@@ -5,6 +5,7 @@ use common::sessions::{
     claude_session, claude_subagent, codex_session, omp_child, omp_session, opencode_db,
     opencode_session,
 };
+use common::proxy::RecordingProxy;
 use common::{TEST_DEVICE, TestServer, free_port_url};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -2119,4 +2120,408 @@ fn narrow_terminal_keeps_one_line() {
         run.output
     );
     final_clear(&run.output);
+}
+
+fn ck_via(home: &CollectHome, url: &str, token: &str, args: &[&str]) -> std::process::Output {
+    let mut command = home.command();
+    command
+        .args(args)
+        .env("CK_SERVER", url)
+        .env("CK_TOKEN", token);
+    let finished = common::run_with_timeout_stdin(&mut command, 60, None);
+    assert!(!finished.timed_out, "ck collect timed out");
+
+    finished.output
+}
+
+fn identity(name: &str) -> String {
+    format!("github.com/acme/{name}")
+}
+
+fn init_repo(home: &CollectHome, name: &str) -> std::path::PathBuf {
+    let path = home.home().join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    let mut git = common::base_command(home.home(), "git");
+    git.args(["init", "-q"]).current_dir(&path);
+    assert!(git.status().unwrap().success(), "git init {name}");
+
+    path
+}
+
+fn codex_function_call(path: &std::path::Path, arguments: serde_json::Value) {
+    append_raw(
+        path,
+        json!({
+            "timestamp":"2026-12-01T10:00:01Z","type":"response_item",
+            "payload":{"type":"function_call","name":"shell","arguments":arguments.to_string()}
+        }),
+    );
+}
+
+#[test]
+fn touched_repos_per_harness() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    home.repo("code/c", "git@github.com:acme/c.git");
+    home.repo("code/d", "git@github.com:acme/d.git");
+    home.repo("code/g", "git@github.com:acme/g.git");
+    home.repo("code/my repo", "git@github.com:acme/spaced.git");
+    home.repo("code/q repo", "git@github.com:acme/q.git");
+    home.repo("code/patch", "git@github.com:acme/patch.git");
+    home.repo("code/x", "git@github.com:acme/x.git");
+    init_repo(&home, "code/noremote");
+    std::fs::create_dir_all(home.home().join("notes")).unwrap();
+    let root = home.home().display().to_string();
+    let cwd = a.to_str().unwrap().to_string();
+    let spaced = format!("{root}/code/my repo/README.md");
+    let q = format!("{root}/code/\"q repo\"/src");
+    let calls = [
+        json!({"file_path": format!("{root}/code/a/src/x.rs")}),
+        json!({"file_path": "~/code/b/y.rs"}),
+        json!({"command": "cd ../c && make"}),
+        json!({"command": format!("cat \"{spaced}\"")}),
+        json!({"command": format!("ls {q}")}),
+        json!({"command": "cd ../d/sub && cd ../g"}),
+        json!({"command": "cat $HOME/code/x/f"}),
+        json!({"command": "ls code/x/*.rs"}),
+        json!({"command": format!("ls {root}/code/x/*.rs")}),
+        json!({"file_path": format!("{root}/code/x/*.rs")}),
+        json!({"command": format!("cat {root}/code/x/$(whoami)")}),
+        json!({"file_path": format!("{root}/notes/f.txt")}),
+        json!({"file_path": format!("{root}/code/noremote/f")}),
+    ];
+
+    let mut claude_turns: Vec<FixtureTurn> = vec![FixtureTurn::User("start")];
+    for input in &calls {
+        claude_turns.push(FixtureTurn::ToolCall("Read", input.clone()));
+    }
+    claude_turns.push(FixtureTurn::ToolResult("{\"file_path\": \"/abs/x\"}"));
+    claude_session(home.home(), &cwd, "claude-1", start, &claude_turns);
+    let user_text = format!("see {root}/code/x/f");
+    let claude_path = home
+        .home()
+        .join(".claude/projects")
+        .join(cwd.replace(['/', '.'], "-"))
+        .join("claude-1.jsonl");
+    append_raw(
+        &claude_path,
+        json!({"type":"user","sessionId":"claude-1","cwd":cwd,
+            "timestamp":"2026-12-01T10:00:20Z","version":"2.1.337","uuid":"u20",
+            "message":{"role":"user","content":user_text}}),
+    );
+    append_raw(
+        &claude_path,
+        json!({"type":"assistant","sessionId":"claude-1","cwd":cwd,
+            "timestamp":"2026-12-01T10:00:21Z","version":"2.1.337","uuid":"a21",
+            "message":{"id":"m21","role":"assistant",
+                "content":[{"type":"text","text":user_text}]}}),
+    );
+
+    let codex = codex_session(home.home(), &cwd, "codex-1", start, &[], None, None);
+    codex_function_call(&codex, json!({"path": format!("{root}/code/a/src/x.rs")}));
+    codex_function_call(&codex, json!({"path": "~/code/b/y.rs"}));
+    codex_function_call(&codex, json!({"command": ["bash", "-lc", "cd ../c && make"]}));
+    codex_function_call(
+        &codex,
+        json!({"command": ["bash", "-lc", format!("cat \"{spaced}\"")]}),
+    );
+    codex_function_call(
+        &codex,
+        json!({"command": ["bash", "-lc", format!("ls {q}")]}),
+    );
+    codex_function_call(
+        &codex,
+        json!({"command": ["bash", "-lc", "cd ../d/sub && cd ../g"]}),
+    );
+    append_raw(
+        &codex,
+        json!({
+            "timestamp":"2026-12-01T10:00:01Z","type":"response_item",
+            "payload":{"type":"custom_tool_call","name":"apply_patch",
+                "input":format!("*** Begin Patch\n*** Update File: ../patch/src/lib.rs\n+*** Update File: {root}/code/x/evil.rs\n*** End Patch\n")}
+        }),
+    );
+    append_raw(
+        &codex,
+        json!({
+            "timestamp":"2026-12-01T10:00:01Z","type":"response_item",
+            "payload":{"type":"function_call","name":"shell",
+                "arguments":format!("{{\"path\":\"{root}/code/x\"")}
+        }),
+    );
+    append_raw(
+        &codex,
+        json!({
+            "timestamp":"2026-12-01T10:00:01Z","type":"response_item",
+            "payload":{"type":"function_call_output",
+                "output":format!("{{\"file_path\":\"{root}/code/x/f\"}}")}
+        }),
+    );
+
+    let mut omp_turns: Vec<FixtureTurn> = vec![FixtureTurn::User("start")];
+    for input in &calls {
+        omp_turns.push(FixtureTurn::ToolCall("Read", input.clone()));
+    }
+    omp_turns.push(FixtureTurn::ToolResult("{\"file_path\": \"/abs/x\"}"));
+    omp_session(home.home(), &cwd, "omp-1", start, &omp_turns);
+
+    let conn = opencode_db(home.home());
+    let mut opencode_turns: Vec<FixtureTurn> = vec![FixtureTurn::User("start")];
+    for input in &calls {
+        opencode_turns.push(FixtureTurn::ToolCall("Read", input.clone()));
+    }
+    opencode_turns.push(FixtureTurn::ToolResult("{\"file_path\": \"/abs/x\"}"));
+    opencode_session(&conn, "opencode-1", None, &cwd, start, &opencode_turns);
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
+    let mut expected = vec![
+        identity("a"),
+        identity("b"),
+        identity("c"),
+        identity("d"),
+        identity("g"),
+        identity("spaced"),
+        identity("q"),
+    ];
+    expected.sort();
+    for (harness, session, extra) in [
+        (ck::model::Harness::Claude, "claude-1", None),
+        (ck::model::Harness::Omp, "omp-1", None),
+        (ck::model::Harness::Opencode, "opencode-1", None),
+        (ck::model::Harness::Codex, "codex-1", Some(identity("patch"))),
+    ] {
+        let stored = server.store().touched_repos(harness, session).unwrap();
+        assert_eq!(stored.first(), Some(&identity("a")), "{harness:?}");
+        let mut sorted = stored.clone();
+        sorted.sort();
+        let mut want = expected.clone();
+        if let Some(extra) = extra {
+            want.push(extra);
+            want.sort();
+        }
+        assert_eq!(sorted, want, "{harness:?}");
+    }
+}
+
+#[test]
+fn touched_repos_respect_exclusions_and_privacy() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    home.write_config(
+        "[collect]\nexclude = [\"github.com/acme/secret\", \"github.com/other/*\", \"~/scratch\"]\n",
+    );
+    let start = ts("2026-12-01T10:00:00Z");
+    let a = home.repo("code/a", "git@github.com:acme/a.git");
+    home.repo("code/b", "git@github.com:acme/b.git");
+    home.repo("code/secret", "git@github.com:acme/secret.git");
+    home.repo("code/o", "git@github.com:other/thing.git");
+    let scratch = home.repo("scratch/s", "git@github.com:acme/s.git");
+    home.repo("code/k", "git@github.com:acme/k.git");
+    home.repo("code/k2", "git@github.com:acme/k2.git");
+    home.repo("code/p", "git@github.com:acme/p.git");
+    std::os::unix::fs::symlink(&scratch, a.join("link")).unwrap();
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let mut git = common::base_command(home.home(), "git");
+    git.args(["init", "-q"]).current_dir(tmp.path());
+    assert!(git.status().unwrap().success());
+    let mut remote = common::base_command(home.home(), "git");
+    remote
+        .args(["remote", "add", "origin", "git@github.com:acme/tmp.git"])
+        .current_dir(tmp.path());
+    assert!(remote.status().unwrap().success());
+    let root = home.home().display().to_string();
+    let cwd = a.to_str().unwrap().to_string();
+    let secret_text = format!("{root}/code/secret/f");
+    let turns = vec![
+        FixtureTurn::User("start"),
+        FixtureTurn::ToolCall("Read", json!({"file_path": secret_text})),
+        FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/o/f")})),
+        FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/scratch/s/f")})),
+        FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/a/link/f")})),
+        FixtureTurn::ToolCall(
+            "Read",
+            json!({"file_path": tmp.path().join("f").display().to_string()}),
+        ),
+        FixtureTurn::ToolCall("Read", json!({"api_token": format!("{root}/code/k/f")})),
+        FixtureTurn::ToolCall(
+            "Read",
+            json!({
+                "api_token": format!("{root}/code/k2/f"),
+                "description": format!("see {root}/code/k2/f")
+            }),
+        ),
+        FixtureTurn::ToolCall("Read", json!({"file_path": format!("{root}/code/b/f")})),
+    ];
+    let path = claude_session(home.home(), &cwd, "claude-1", start, &turns);
+    append_raw(
+        &path,
+        json!({"type":"assistant","sessionId":"claude-1","cwd":cwd,
+            "timestamp":"2026-12-01T10:00:10Z","version":"2.1.337","uuid":"a10",
+            "message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"before <private>alpha"}]}}),
+    );
+    append_raw(
+        &path,
+        json!({"type":"assistant","sessionId":"claude-1","cwd":cwd,
+            "timestamp":"2026-12-01T10:00:11Z","version":"2.1.337","uuid":"a11",
+            "message":{"id":"m1","role":"assistant","content":[
+                {"type":"tool_use","id":"t11","name":"Read",
+                 "input":{"file_path":format!("{root}/code/p/f")}}]}}),
+    );
+    append_raw(
+        &path,
+        json!({"type":"assistant","sessionId":"claude-1","cwd":cwd,
+            "timestamp":"2026-12-01T10:00:12Z","version":"2.1.337","uuid":"a12",
+            "message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"beta</private> after"}]}}),
+    );
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
+    let want = vec![identity("a"), identity("b")];
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert!(!bodies.is_empty());
+    for body in &bodies {
+        assert_eq!(body["touched_repos"], json!(want), "{body}");
+        let repos = body["touched_repos"].as_array().unwrap();
+        assert!(repos.iter().all(|repo| !repo.as_str().unwrap().starts_with('/')));
+    }
+    let stored = server.store().touched_repos(ck::model::Harness::Claude, "claude-1").unwrap();
+    assert_eq!(stored, want);
+    let texts = all_turn_texts(&server);
+    assert!(texts.iter().any(|text| text.contains(&secret_text)), "{texts:?}");
+    assert!(
+        texts.iter().all(|text| !text.contains("alpha") && !text.contains("beta")),
+        "{texts:?}"
+    );
+    assert_eq!(
+        session_row(&server, ck::model::Harness::Claude, "claude-1").cwd,
+        cwd
+    );
+}
+
+#[test]
+fn touched_list_is_bounded_and_ranked() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let own = home.repo("code/r00", "git@github.com:acme/r00.git");
+    for index in 1..25 {
+        home.repo(&format!("code/r{index:02}"), &format!("git@github.com:acme/r{index:02}.git"));
+    }
+    let root = home.home().display().to_string();
+    let cwd = own.to_str().unwrap().to_string();
+    let call = |index: usize| {
+        FixtureTurn::ToolCall(
+            "Read",
+            json!({"file_path": format!("{root}/code/r{index:02}/f")}),
+        )
+    };
+    let mut turns = vec![FixtureTurn::User("start")];
+    for index in 1..25 {
+        turns.push(call(index));
+    }
+    for _ in 0..3 {
+        turns.push(call(24));
+    }
+    for _ in 0..2 {
+        turns.push(call(23));
+    }
+    turns.push(call(1));
+    turns.push(FixtureTurn::ToolCall(
+        "Bash",
+        json!({"command": format!("ls {root}/code/r22/f {root}/code/r22/g {root}/code/r22/h")}),
+    ));
+    claude_session(home.home(), &cwd, "claude-1", start, &turns);
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
+    let mut want = vec![identity("r00"), identity("r24"), identity("r23"), identity("r01"), identity("r22")];
+    for index in 2..17 {
+        want.push(identity(&format!("r{index:02}")));
+    }
+    assert_eq!(want.len(), 20);
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert!(!bodies.is_empty());
+    for body in &bodies {
+        assert_eq!(body["touched_repos"], json!(want), "{body}");
+    }
+}
+
+#[test]
+fn ranking_counts_the_whole_source_before_the_first_upload() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let own = home.repo("code/r00", "git@github.com:acme/r00.git");
+    for index in 1..22 {
+        home.repo(&format!("code/r{index:02}"), &format!("git@github.com:acme/r{index:02}.git"));
+    }
+    let root = home.home().display().to_string();
+    let cwd = own.to_str().unwrap().to_string();
+    let call = |index: usize| {
+        FixtureTurn::ToolCall(
+            "Read",
+            json!({"file_path": format!("{root}/code/r{index:02}/f")}),
+        )
+    };
+    let mut turns = vec![FixtureTurn::User("start")];
+    for index in 1..21 {
+        turns.push(call(index));
+    }
+    turns.extend((0..1979).map(|_| FixtureTurn::User("filler")));
+    for _ in 0..5 {
+        turns.push(call(21));
+    }
+    claude_session(home.home(), &cwd, "claude-1", start, &turns);
+
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let wanted = proxy.bodies("/api/v1/sessions").first().cloned().unwrap();
+    let list = wanted["touched_repos"].as_array().unwrap();
+    assert_eq!(list[0], identity("r00"));
+    assert_eq!(list[1], identity("r21"));
+
+    let home = CollectHome::new();
+    home.repo("code/r00", "git@github.com:acme/r00.git");
+    for index in 1..22 {
+        home.repo(&format!("code/r{index:02}"), &format!("git@github.com:acme/r{index:02}.git"));
+    }
+    let root = home.home().display().to_string();
+    let cwd = home.home().join("code/r00").to_str().unwrap().to_string();
+    let call = |index: usize| {
+        FixtureTurn::ToolCall(
+            "Read",
+            json!({"file_path": format!("{root}/code/r{index:02}/f")}),
+        )
+    };
+    let mut turns = vec![FixtureTurn::User("start")];
+    for index in 1..21 {
+        turns.push(call(index));
+    }
+    turns.extend((0..1979).map(|_| FixtureTurn::User("filler")));
+    for _ in 0..5 {
+        turns.push(call(21));
+    }
+    claude_session(home.home(), &cwd, "claude-1", start, &turns);
+
+    let proxy = RecordingProxy::start(server.url());
+    proxy.fail_sessions(true);
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_ne!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
+    proxy.fail_sessions(false);
+    let output = ck_via(&home, &proxy.url(), server.token(), &["collect", "--history"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let retried = proxy.bodies("/api/v1/sessions").last().cloned().unwrap();
+    assert_eq!(retried["touched_repos"], wanted["touched_repos"]);
 }
