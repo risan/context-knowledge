@@ -398,6 +398,8 @@ pub struct SessionUpload {
     pub started_at: Timestamp,
     pub first_turn: i64,
     pub turns: Vec<Turn>,
+    #[serde(default)]
+    pub touched_repos: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

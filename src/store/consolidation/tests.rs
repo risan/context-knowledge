@@ -2604,7 +2604,7 @@ fn previous_schema_upgrades_with_consolidation_tables() {
     let path = temp.path().join("ck.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        run_migrations(&conn, &schema::MIGRATIONS[..schema::MIGRATIONS.len() - 1]).unwrap();
+        run_migrations(&conn, &schema::MIGRATIONS[..5]).unwrap();
         conn.execute(
             "INSERT INTO jobs (job_type, state, order_at, step, progress, created_at, updated_at)
              VALUES ('extraction', 'done', '2026-12-01T00:00:00Z', 'extract',

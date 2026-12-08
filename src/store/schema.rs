@@ -5,6 +5,7 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_4,
     MIGRATION_5,
     MIGRATION_6,
+    MIGRATION_7,
 ];
 
 const MIGRATION_1: &str = r#"
@@ -282,4 +283,13 @@ CREATE UNIQUE INDEX jobs_open_consolidation ON jobs (job_type)
     WHERE job_type = 'consolidation' AND state <> 'done';
 CREATE UNIQUE INDEX jobs_open_repo_check ON jobs (record_id)
     WHERE job_type = 'repo_check' AND state <> 'done';
+"#;
+
+const MIGRATION_7: &str = r#"
+CREATE TABLE session_repos (
+    session_seq INTEGER NOT NULL REFERENCES sessions (seq),
+    repo TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    PRIMARY KEY (session_seq, repo)
+) STRICT;
 "#;

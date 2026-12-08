@@ -67,6 +67,26 @@ fn insert_turns(
     Ok(accepted)
 }
 
+fn merge_touched(
+    conn: &Connection,
+    session_seq: i64,
+    touched: &[String],
+) -> Result<(), StoreError> {
+    for repo in touched {
+        let ord: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(ord) + 1, 0) FROM session_repos WHERE session_seq = ?1",
+            [session_seq],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO session_repos (session_seq, repo, ord) VALUES (?1, ?2, ?3)",
+            params![session_seq, repo, ord],
+        )?;
+    }
+
+    Ok(())
+}
+
 impl Store {
     pub fn append_turns(
         &mut self,
@@ -74,6 +94,19 @@ impl Store {
         meta: &SessionMeta,
         first_turn: i64,
         turns: &[Turn],
+        now: Timestamp,
+    ) -> Result<UploadResponse, StoreError> {
+        self.append_upload(device, meta, first_turn, turns, &[], now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_upload(
+        &mut self,
+        device: &str,
+        meta: &SessionMeta,
+        first_turn: i64,
+        turns: &[Turn],
+        touched: &[String],
         now: Timestamp,
     ) -> Result<UploadResponse, StoreError> {
         let transaction = self.conn.unchecked_transaction()?;
@@ -110,6 +143,7 @@ impl Store {
                 ],
             )?;
             let session_seq = transaction.last_insert_rowid();
+            merge_touched(&transaction, session_seq, touched)?;
             let accepted = insert_turns(&transaction, session_seq, 0, first_turn, turns, now)?;
             let turn_count = first_turn + turns.len() as i64;
             transaction.execute(
@@ -131,6 +165,7 @@ impl Store {
             });
         }
 
+        merge_touched(&transaction, session_seq, touched)?;
         let accepted = insert_turns(
             &transaction,
             session_seq,
@@ -152,6 +187,30 @@ impl Store {
             turn_count,
             accepted,
         })
+    }
+
+    pub fn touched_repos(
+        &self,
+        harness: Harness,
+        native_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let session_seq: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM sessions WHERE harness = ?1 AND native_id = ?2",
+                params![harness.as_str(), native_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(session_seq) = session_seq else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self.conn.prepare(
+            "SELECT repo FROM session_repos WHERE session_seq = ?1 ORDER BY ord",
+        )?;
+        let rows = statement.query_map([session_seq], |row| row.get::<_, String>(0))?;
+
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn list_sessions(
@@ -843,4 +902,251 @@ mod tests {
         )
         .unwrap();
     }
+
+    fn list(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn touched_repos_are_a_union_in_first_accepted_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session = meta(Harness::Claude, "s1");
+        store
+            .append_upload(
+                "laptop",
+                &session,
+                0,
+                &turns(&["one", "two"]),
+                &list(&["a", "b"]),
+                at("2026-12-01T10:02:00Z"),
+            )
+            .unwrap();
+        store
+            .append_upload(
+                "laptop",
+                &session,
+                2,
+                &turns(&["three"]),
+                &list(&["c", "a"]),
+                at("2026-12-01T10:03:00Z"),
+            )
+            .unwrap();
+        store
+            .append_upload(
+                "laptop",
+                &session,
+                3,
+                &[],
+                &list(&["d"]),
+                at("2026-12-01T10:04:00Z"),
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.touched_repos(Harness::Claude, "s1").unwrap(),
+            list(&["a", "b", "c", "d"])
+        );
+
+        let wide = meta(Harness::Claude, "s2");
+        let first: Vec<String> = (0..20).map(|index| format!("github.com/acme/r{index:02}")).collect();
+        let second: Vec<String> = (20..40)
+            .map(|index| format!("github.com/acme/r{index:02}"))
+            .collect();
+        store
+            .append_upload(
+                "laptop",
+                &wide,
+                0,
+                &turns(&["one"]),
+                &first,
+                at("2026-12-01T10:05:00Z"),
+            )
+            .unwrap();
+        store
+            .append_upload(
+                "laptop",
+                &wide,
+                1,
+                &turns(&["two"]),
+                &second,
+                at("2026-12-01T10:06:00Z"),
+            )
+            .unwrap();
+        assert_eq!(
+            store.touched_repos(Harness::Claude, "s2").unwrap().len(),
+            40
+        );
+    }
+
+    #[test]
+    fn metadata_only_upload_keeps_updated_at() {
+        let mut store = Store::open_in_memory().unwrap();
+        let meta = meta(Harness::Claude, "s1");
+        store
+            .append_upload(
+                "laptop",
+                &meta,
+                0,
+                &turns(&["one"]),
+                &[],
+                at("2026-12-01T10:02:00Z"),
+            )
+            .unwrap();
+        let before = store.list_sessions(false, 10).unwrap()[0].updated_at;
+
+        let response = store
+            .append_upload(
+                "laptop",
+                &meta,
+                1,
+                &[],
+                &list(&["x"]),
+                at("2026-12-01T10:03:00Z"),
+            )
+            .unwrap();
+
+        assert_eq!(
+            response,
+            UploadResponse {
+                turn_count: 1,
+                accepted: 0
+            }
+        );
+        assert_eq!(store.list_sessions(false, 10).unwrap()[0].updated_at, before);
+        assert_eq!(
+            store.touched_repos(Harness::Claude, "s1").unwrap(),
+            list(&["x"])
+        );
+
+        store
+            .append_upload(
+                "laptop",
+                &meta,
+                1,
+                &turns(&["two"]),
+                &[],
+                at("2026-12-01T10:04:00Z"),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_sessions(false, 10).unwrap()[0].updated_at,
+            at("2026-12-01T10:04:00Z")
+        );
+    }
+
+    #[test]
+    fn gap_and_unknown_uploads_store_no_touched_repos() {
+        let mut store = Store::open_in_memory().unwrap();
+        let unknown = meta(Harness::Codex, "c1");
+        let response = store
+            .append_upload(
+                "laptop",
+                &unknown,
+                0,
+                &[],
+                &list(&["x"]),
+                at("2026-12-01T10:02:00Z"),
+            )
+            .unwrap();
+
+        assert_eq!(
+            response,
+            UploadResponse {
+                turn_count: 0,
+                accepted: 0
+            }
+        );
+        assert!(
+            store
+                .touched_repos(Harness::Codex, "c1")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.list_sessions(false, 10).unwrap().is_empty());
+
+        let meta = meta(Harness::Claude, "s1");
+        store
+            .append_upload(
+                "laptop",
+                &meta,
+                0,
+                &turns(&["one"]),
+                &[],
+                at("2026-12-01T10:02:00Z"),
+            )
+            .unwrap();
+        let response = store
+            .append_upload(
+                "laptop",
+                &meta,
+                5,
+                &turns(&["far"]),
+                &list(&["x"]),
+                at("2026-12-01T10:03:00Z"),
+            )
+            .unwrap();
+
+        assert_eq!(
+            response,
+            UploadResponse {
+                turn_count: 1,
+                accepted: 0
+            }
+        );
+        assert!(
+            store
+                .touched_repos(Harness::Claude, "s1")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn version_6_database_gains_session_repos() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        raw_version_6(&path);
+
+        let mut store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), schema::MIGRATIONS.len() as i64);
+        let response = store
+            .append_upload(
+                "laptop",
+                &meta(Harness::Claude, "s1"),
+                0,
+                &[],
+                &list(&["github.com/acme/x"]),
+                at("2026-12-01T10:02:00Z"),
+            )
+            .unwrap();
+        assert_eq!(
+            response,
+            UploadResponse {
+                turn_count: 0,
+                accepted: 0
+            }
+        );
+        assert_eq!(
+            store.touched_repos(Harness::Claude, "s1").unwrap(),
+            list(&["github.com/acme/x"])
+        );
+    }
+
+    fn raw_version_6(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(&schema::MIGRATIONS[..6].join("\n")).unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.execute(
+            "INSERT INTO sessions
+             (harness, native_id, parent_native_id, device, cwd, repo, started_at,
+              turn_count, extracted_turns, created_at, updated_at)
+             VALUES ('claude', 's1', NULL, 'laptop', '/work/widgets',
+                     'github.com/acme/widgets', '2026-12-01T10:00:00Z', 0, 0,
+                     '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
 }
+

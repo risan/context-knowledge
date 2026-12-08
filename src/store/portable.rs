@@ -1145,6 +1145,7 @@ mod tests {
             "jobs",
             "owner",
             "schedules",
+            "session_repos",
             "session_summaries",
             "session_turns",
             "sessions",

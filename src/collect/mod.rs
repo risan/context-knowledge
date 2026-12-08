@@ -784,6 +784,7 @@ pub fn run(
                     started_at: found.header.started_at,
                     first_turn,
                     turns: batch,
+                    touched_repos: Vec::new(),
                 };
                 match client.upload_session(&upload) {
                     Ok(response) => {
