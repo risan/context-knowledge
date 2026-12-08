@@ -554,6 +554,7 @@ Each handler: ID valid (else `404`); `Extension<FormPairs>`; integers parsed fro
 - check: D19's field table compares aliases as a JSON list, so `["a", "b"]` → `["a, b"]` shows as a change (a comma-joined text hid it). Test: `alias_change_is_listed_even_when_the_joined_text_is_equal`.
 - check: C8's search form carries the repository chosen in the filter form as a hidden `scope`, so a search from the page can be scoped (before, the form never sent `scope`, which forced `all_repos`). `records_list_filters_by_repo_kind_and_status` asserts the hidden field.
 - check: C8 item 9 shows a job's `last_error` only while the job is failed; a retried job that was applied no longer shows its old error beside the outcome. `failed_correction_leaves_the_record_and_offers_retry` asserts both pages.
+- check (rebase re-check): C9 restore step 4 refuses only the head's own version number (`version == head.version`, as `routes::restore`), not an old version whose state equals the head. After `ck restore 1` (v3 holds v1's state) the web restore of v1 answered 400 "version 1 is the current version" and could not make it a confirmed owner version. Test: `web_restore_of_an_old_version_equal_to_the_head_is_written`.
 
 ## Review round 1 — 2026-12-08
 Codex `sol`, high. Findings: 2 Major, 1 Minor. All accepted.

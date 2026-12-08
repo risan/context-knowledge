@@ -296,7 +296,7 @@ impl Store {
                 let old = load_record(&transaction, id, Some(version))?.ok_or_else(|| {
                     StoreError::NotFound(format!("record {id} has no version {version}"))
                 })?;
-                if old.state == head.state {
+                if version == head.version {
                     return Err(StoreError::Invalid(format!(
                         "version {version} is the current version of {id}"
                     )));
@@ -809,6 +809,55 @@ mod tests {
             Err(StoreError::Invalid(_))
         ));
         assert_eq!(version_rows(&store, &record.id), 4);
+    }
+
+    #[test]
+    fn web_restore_of_an_old_version_equal_to_the_head_is_written() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed(&mut store, "Title", "global", "fact");
+        let first = store.get_version(&record.id, 1).unwrap().unwrap();
+        let mut edited = first.state.clone();
+        edited.content.body = "two".to_string();
+        let change = |action, restored_from| Change {
+            action,
+            device: Some("dev".to_string()),
+            restored_from,
+        };
+        store
+            .write_version(&record.id, 1, edited, &change(Action::Edit, None))
+            .unwrap();
+        // `ck restore 1` writes v1's state unchanged, so v3 equals v1.
+        store
+            .write_version(
+                &record.id,
+                2,
+                first.state.clone(),
+                &change(Action::Restore, Some(1)),
+            )
+            .unwrap();
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(head.state, first.state);
+
+        let outcome = store
+            .owner_change(
+                &record.id,
+                3,
+                &state_fingerprint(&head.state),
+                OwnerChange::Restore {
+                    version: 1,
+                    version_fingerprint: state_fingerprint(&first.state),
+                },
+                "@web",
+                model::now(),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, OwnerOutcome::Written { version: 4 });
+        let head = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(head.change.action, Action::Restore);
+        assert_eq!(head.change.restored_from, Some(1));
+        assert_eq!(head.state.status, Status::Confirmed);
+        assert_eq!(head.state.content, first.state.content);
     }
 
     fn version_rows(store: &Store, id: &str) -> i64 {
