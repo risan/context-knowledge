@@ -524,7 +524,7 @@ pub struct Verdict {
 
 pub fn parse_verify(text: &str) -> Result<Verdict, String> {
     let root = Value::Object(json_object_of(text)?);
-    let result = match root.get("result").and_then(Value::as_str) {
+    let mut result = match root.get("result").and_then(Value::as_str) {
         Some("supported") => VerdictResult::Supported,
         Some("contradicted") => VerdictResult::Contradicted,
         Some("unknown") => VerdictResult::Unknown,
@@ -560,7 +560,12 @@ pub fn parse_verify(text: &str) -> Result<Verdict, String> {
         .unwrap_or("")
         .chars()
         .take(REASON_CHARS)
-        .collect();
+        .collect::<String>();
+    // R4: every change carries a reason. A deciding verdict without one is
+    // unusable, exactly like one whose quotes do not appear in the evidence.
+    if result != VerdictResult::Unknown && reason.trim().is_empty() {
+        result = VerdictResult::Unknown;
+    }
 
     Ok(Verdict {
         result,
@@ -909,6 +914,29 @@ mod tests {
             check_quotes(&wrong, &evidence).result,
             VerdictResult::Unknown
         );
+    }
+
+    #[test]
+    fn verify_without_a_reason_changes_nothing() {
+        let quote = json!({"path": "config.toml", "line": 1, "text": "port = 7878"});
+        for result in ["supported", "contradicted"] {
+            let missing =
+                parse_verify(&json!({"result": result, "quotes": [quote]}).to_string()).unwrap();
+            assert_eq!(
+                missing.result,
+                VerdictResult::Unknown,
+                "a {result} verdict without a reason can change a record"
+            );
+
+            let blank = parse_verify(
+                &json!({"result": result, "quotes": [quote], "reason": "   "}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(blank.result, VerdictResult::Unknown);
+        }
+        let unknown =
+            parse_verify(&json!({"result": "unknown", "quotes": [quote]}).to_string()).unwrap();
+        assert_eq!(unknown.result, VerdictResult::Unknown);
     }
 
     #[test]
