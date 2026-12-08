@@ -112,7 +112,7 @@ pub fn link(client: &Client, id: &str, link_type: &str, target: &str) -> Result<
     Ok(())
 }
 
-fn prompt_owner_password(command: &str) -> Result<String, Failure> {
+pub(crate) fn prompt_owner_password(command: &str) -> Result<String, Failure> {
     prompt_password("owner password: ").map_err(|message| {
         Failure::error(format!(
             "{command} needs the owner password typed at a terminal, and {message}; nothing changed"

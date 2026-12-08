@@ -10,6 +10,7 @@ pub struct ServerConfig {
     pub jobs: JobSettings,
     pub providers: Vec<ProviderConfig>,
     pub embedding: EmbeddingConfig,
+    pub schedules: ScheduleSettings,
 }
 
 pub struct ServerConfigInput<'a> {
@@ -322,6 +323,10 @@ struct FileConfig {
     jobs: Option<toml::Table>,
     #[serde(default)]
     embedding: Option<toml::Table>,
+    #[serde(default)]
+    consolidation: Option<toml::Table>,
+    #[serde(default)]
+    export: Option<toml::Table>,
 }
 
 pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, String> {
@@ -351,6 +356,11 @@ pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, 
         input.xdg_data_home,
         input.home,
     )?;
+    let schedules = parse_schedules(
+        file.consolidation.as_ref(),
+        file.export.as_ref(),
+        &config_path,
+    )?;
 
     Ok(ServerConfig {
         listen,
@@ -358,6 +368,7 @@ pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, 
         jobs,
         providers,
         embedding,
+        schedules,
     })
 }
 
@@ -1052,6 +1063,124 @@ pub fn load_embedding_config(
     let file = read_file(&path, config_path.is_some())?;
 
     parse_embedding(file.embedding.as_ref(), &path, xdg_data_home, home)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Every {
+    pub secs: u64,
+    pub text: String,
+}
+
+pub fn parse_every(text: &str) -> Result<Option<Every>, String> {
+    let text = text.trim();
+    if text == "off" {
+        return Ok(None);
+    }
+    let Some(unit) = text.chars().last() else {
+        return Err("every must be a positive number and s, m, h or d".to_string());
+    };
+    let (number, seconds) = match unit {
+        's' => (&text[..text.len() - 1], 1u64),
+        'm' => (&text[..text.len() - 1], 60),
+        'h' => (&text[..text.len() - 1], 3_600),
+        'd' => (&text[..text.len() - 1], 86_400),
+        _ => return Err(format!("every {text:?} must end in s, m, h or d")),
+    };
+    let count: u64 = number
+        .parse()
+        .map_err(|_| format!("every {text:?} is not a positive number"))?;
+    if count == 0 {
+        return Err(format!("every {text:?} must be positive"));
+    }
+    let secs = count
+        .checked_mul(seconds)
+        .ok_or_else(|| format!("every {text:?} is too large"))?;
+    if secs > 365 * 86_400 {
+        return Err(format!("every {text:?} is longer than 365 days"));
+    }
+
+    Ok(Some(Every {
+        secs,
+        text: text.to_string(),
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleSettings {
+    pub consolidation: Option<Every>,
+    pub unused_days: i64,
+    pub export: Option<Every>,
+    pub export_dir: Option<PathBuf>,
+    pub export_push: bool,
+}
+
+impl Default for ScheduleSettings {
+    fn default() -> Self {
+        ScheduleSettings {
+            consolidation: parse_every("24h").ok().flatten(),
+            unused_days: 90,
+            export: parse_every("24h").ok().flatten(),
+            export_dir: None,
+            export_push: true,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsolidation {
+    every: Option<String>,
+    unused_days: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawExport {
+    every: Option<String>,
+    dir: Option<String>,
+    push: Option<bool>,
+}
+
+fn parse_schedules(
+    consolidation: Option<&toml::Table>,
+    export: Option<&toml::Table>,
+    path: &Path,
+) -> Result<ScheduleSettings, String> {
+    let mut settings = ScheduleSettings::default();
+    if let Some(table) = consolidation {
+        let raw = RawConsolidation::deserialize(toml::Value::Table(table.clone()))
+            .map_err(|error| format!("invalid [consolidation] in {}: {error}", path.display()))?;
+        if let Some(every) = raw.every {
+            settings.consolidation = parse_every(&every).map_err(|error| {
+                format!("invalid [consolidation] in {}: {error}", path.display())
+            })?;
+        }
+        if let Some(days) = raw.unused_days {
+            if !(1..=3650).contains(&days) {
+                return Err(format!(
+                    "invalid [consolidation] unused_days in {}: must be 1 to 3650",
+                    path.display()
+                ));
+            }
+            settings.unused_days = days;
+        }
+    }
+    if let Some(table) = export {
+        let raw = RawExport::deserialize(toml::Value::Table(table.clone()))
+            .map_err(|error| format!("invalid [export] in {}: {error}", path.display()))?;
+        if let Some(every) = raw.every {
+            settings.export = parse_every(&every)
+                .map_err(|error| format!("invalid [export] in {}: {error}", path.display()))?;
+        }
+        if let Some(dir) = raw.dir {
+            settings.export_dir = Some(PathBuf::from(dir));
+        }
+        if let Some(push) = raw.push {
+            settings.export_push = push;
+        }
+    }
+
+    Ok(settings)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

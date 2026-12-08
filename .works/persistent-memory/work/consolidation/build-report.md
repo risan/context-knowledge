@@ -11,7 +11,8 @@ Builder: deepseek (implementer)
 - S3 — 3ba02a2 — A run in the queue: bind, review, expand, answer, apply
 - S4 — 9004182 — Revert
 - S5 — e9f96e1 — Repo check jobs on the server
-- S6 — pending — Worker-side gather and the claim API
+- S6 — 5d735cc — Worker-side gather and the claim API
+- S7 — pending — API, CLI report and revert, status
 
 ## Deviations
 

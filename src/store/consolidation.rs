@@ -294,6 +294,233 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn prepare_schedules(
+        &mut self,
+        settings: &crate::config::ScheduleSettings,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        for (name, every, configured) in [
+            ("consolidation", settings.consolidation.as_ref(), true),
+            (
+                "export",
+                settings.export.as_ref(),
+                settings.export_dir.is_some(),
+            ),
+        ] {
+            let next = if configured {
+                every.map(|every| (now + SignedDuration::from_secs(every.secs as i64)).to_string())
+            } else {
+                None
+            };
+            transaction.execute(
+                "INSERT OR IGNORE INTO schedules (name, next_at) VALUES (?1, ?2)",
+                params![name, next],
+            )?;
+            if let Some(every) = every.filter(|_| configured) {
+                let latest = (now + SignedDuration::from_secs(every.secs as i64)).to_string();
+                transaction.execute(
+                    "UPDATE schedules SET next_at = ?2
+                     WHERE name = ?1 AND next_at IS NOT NULL AND next_at > ?2",
+                    params![name, latest],
+                )?;
+            } else {
+                transaction.execute(
+                    "UPDATE schedules SET next_at = NULL WHERE name = ?1",
+                    [name],
+                )?;
+            }
+        }
+        transaction.commit()?;
+
+        Ok(())
+    }
+
+    pub fn due_schedules(&mut self, now: Timestamp) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT name FROM schedules WHERE next_at IS NOT NULL AND next_at <= ?1
+             ORDER BY name",
+        )?;
+        let rows = statement.query_map([now.to_string()], |row| row.get::<_, String>(0))?;
+
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn schedule_ran(
+        &mut self,
+        name: &str,
+        now: Timestamp,
+        every: Option<&crate::config::Every>,
+        run: Option<i64>,
+        message: &str,
+    ) -> Result<(), StoreError> {
+        let next = every
+            .map(|every| (now + SignedDuration::from_secs(every.secs as i64)).to_string())
+            .unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO schedules (name, next_at, last_run, last_started_at, last_finished_at,
+                                    last_message)
+             VALUES (?1, NULLIF(?2, ''), ?3, ?4, ?4, ?5)
+             ON CONFLICT (name) DO UPDATE SET
+                 next_at = NULLIF(excluded.next_at, ''),
+                 last_run = excluded.last_run,
+                 last_started_at = excluded.last_started_at,
+                 last_finished_at = excluded.last_finished_at,
+                 last_message = excluded.last_message",
+            params![
+                name,
+                next,
+                run,
+                now.to_string(),
+                message.chars().take(500).collect::<String>()
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn schedule_started(
+        &mut self,
+        name: &str,
+        now: Timestamp,
+        every: Option<&crate::config::Every>,
+    ) -> Result<(), StoreError> {
+        let next = every
+            .map(|every| (now + SignedDuration::from_secs(every.secs as i64)).to_string())
+            .unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO schedules (name, next_at, last_started_at)
+             VALUES (?1, NULLIF(?2, ''), ?3)
+             ON CONFLICT (name) DO UPDATE SET
+                 next_at = NULLIF(excluded.next_at, ''),
+                 last_started_at = excluded.last_started_at",
+            params![name, next, now.to_string()],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn schedule_finished(
+        &mut self,
+        name: &str,
+        now: Timestamp,
+        every: Option<&crate::config::Every>,
+        result: &str,
+        message: &str,
+    ) -> Result<(), StoreError> {
+        let next = every
+            .map(|every| (now + SignedDuration::from_secs(every.secs as i64)).to_string())
+            .unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO schedules (name, next_at, last_finished_at, last_result, last_message)
+             VALUES (?1, NULLIF(?2, ''), ?3, ?4, ?5)
+             ON CONFLICT (name) DO UPDATE SET
+                 next_at = NULLIF(excluded.next_at, ''),
+                 last_finished_at = excluded.last_finished_at,
+                 last_result = excluded.last_result,
+                 last_message = excluded.last_message",
+            params![
+                name,
+                next,
+                now.to_string(),
+                result,
+                message.chars().take(500).collect::<String>()
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn schedule_status(
+        &self,
+        settings: &crate::config::ScheduleSettings,
+        _now: Timestamp,
+    ) -> Result<Vec<crate::api::ScheduleStatus>, StoreError> {
+        let mut statuses = Vec::new();
+        for (name, every, configured) in [
+            ("consolidation", settings.consolidation.as_ref(), true),
+            (
+                "export",
+                settings.export.as_ref(),
+                settings.export_dir.is_some(),
+            ),
+        ] {
+            type ScheduleRow = (
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            );
+            let row: Option<ScheduleRow> = self
+                .conn
+                .query_row(
+                    "SELECT next_at, last_run, last_started_at, last_finished_at,
+                            last_result, last_message FROM schedules WHERE name = ?1",
+                    [name],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let (next_at, last_run, started, finished, result, message) = row.unwrap_or_default();
+            let state = if every.is_none() {
+                "off"
+            } else if !configured {
+                "not_configured"
+            } else {
+                "on"
+            };
+            let mut result = result;
+            let mut message = message;
+            if name == "consolidation"
+                && let Some(run) = last_run
+            {
+                let job: Option<(String, Option<String>)> = self
+                    .conn
+                    .query_row(
+                        "SELECT state, last_error FROM jobs WHERE id = ?1",
+                        [run],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((state, error)) = job {
+                    result = Some(match state.as_str() {
+                        "done" => "ok".to_string(),
+                        "failed" => "failed".to_string(),
+                        _ => "running".to_string(),
+                    });
+                    if state == "failed" {
+                        message = error;
+                    }
+                }
+            }
+            statuses.push(crate::api::ScheduleStatus {
+                name: name.to_string(),
+                every: every.map(|every| every.text.clone()),
+                state: state.to_string(),
+                last_run,
+                last_started_at: optional_time(started, "last_started_at")?,
+                last_finished_at: optional_time(finished, "last_finished_at")?,
+                last_result: result,
+                last_message: message,
+                next_at: optional_time(next_at, "next_at")?,
+            });
+        }
+
+        Ok(statuses)
+    }
+}
+
 fn parse_time(text: &str, field: &str) -> Result<Timestamp, StoreError> {
     text.parse()
         .map_err(|_| StoreError::Data(format!("invalid {field} timestamp {text:?}")))

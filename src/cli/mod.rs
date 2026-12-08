@@ -1,4 +1,5 @@
 pub mod collect_commands;
+pub mod consolidate_commands;
 pub mod edit;
 pub mod eval_commands;
 pub mod output;
@@ -127,6 +128,10 @@ pub enum Command {
         #[command(subcommand)]
         command: JobsCommand,
     },
+    Consolidate {
+        #[command(subcommand)]
+        command: Option<ConsolidateCommand>,
+    },
     Export {
         dir: PathBuf,
         #[arg(long)]
@@ -194,6 +199,20 @@ pub enum ModelCommand {
 #[derive(Subcommand)]
 pub enum JobsCommand {
     Retry { id: i64 },
+}
+
+#[derive(Subcommand)]
+pub enum ConsolidateCommand {
+    Report {
+        run: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    Revert {
+        run: i64,
+        #[arg(long)]
+        change: Option<i64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -378,6 +397,15 @@ pub fn run() -> ExitCode {
         Command::Worker { follow } => worker_commands::worker(follow),
         Command::Jobs { command } => match command {
             JobsCommand::Retry { id } => worker_commands::jobs_retry(id),
+        },
+        Command::Consolidate { command } => match command {
+            None => with_client(consolidate_commands::start),
+            Some(ConsolidateCommand::Report { run, json }) => {
+                with_client(|client| consolidate_commands::report(client, run, json))
+            }
+            Some(ConsolidateCommand::Revert { run, change }) => {
+                with_client(|client| consolidate_commands::revert(client, run, change))
+            }
         },
         Command::Export {
             dir,

@@ -85,6 +85,15 @@ A refused HTTP request answers with:
     `repo`, `all_repos`, `history`, `device` and `at`.
 - `process` — the server process's memory: `rss_bytes` resident and
   `peak_rss_bytes` since it started, or `null` when `/proc` is unavailable.
+- `schedules` — the server's schedules, one entry per name (`consolidation`
+  and `export`): `name`, `every` (or `null`), `state` (`on`, `off` or
+  `not_configured`), `last_run` (the run job id or `null`), `last_started_at`,
+  `last_finished_at`, `last_result` (`ok`, `failed`, `running` or `null`),
+  `last_message` and `next_at`.
+- `consolidation` — the last consolidation run: `last_run` (a `RunSummary` or
+  `null`), `changes` (up to 50 `ChangeView` entries), `more_changes` (whether
+  more exist), `gaps` (up to 20 `GapView` entries) and `waiting_checks` (up to
+  20 `CheckView` entries waiting for a worker with their repository).
 
 ## `ck search --json`
 
@@ -257,3 +266,52 @@ web view. It sits behind the same device-token check as every other route.
 - The job marks the whole record, title and every body line. Its corrected
   version is always `unverified` and gains a `client` source for the calling
   device.
+
+## Consolidation
+
+`ck status --json` and `ck consolidate report --json` share these shapes.
+
+A run summary (`RunSummary`) has `run` (the job id), `trigger` (`schedule` or
+`manual`), `state` (`pending`, `running`, `done` or `failed`), `created_at`,
+`applied_at`, `finished_at`, `changes`, `reverted`, `gaps`, `checks`,
+`conflicts` and `last_error`.
+
+A report (`RunReportView`) has `summary`, `inputs` (`jobs`, `sessions`,
+`records`, `jobs_left`, `queries`, `queries_left`), `changes`, `gaps`,
+`checks`, `conflicts`, `notes` and `invalid` (the number of dropped model
+entries).
+
+A change (`ChangeView`) has `seq`, `record`, `title`, `from_version` (`null`
+for a created record), `to_version`, `operations`, `created_at` and `reverted`
+(`null`, or `at`, `by` and `version`). An operation has `op` (`expire`,
+`settle`, `superseded_by`, `merge`, `merged_into`, `contradiction`, `durable`,
+`trivial`, `alias`, `unused`, `superseded` or `repo_check`), `reason` and
+`evidence`.
+
+A gap (`GapView`) has `query`, `repo`, `all_repos`, `count` (how often it was
+asked) and `last_at`.
+
+A check (`CheckView`) has `job`, `record`, `repo`, `state`, `step` (`gather` or
+`verify`), `outcome` (`supported`, `contradicted`, `unknown`, `stale`,
+`cancelled` or `null`), `commit`, `reason` and `last_error`.
+
+### API
+
+- `POST /api/v1/consolidation/runs` queues or retries a run. It answers `201`
+  with `outcome: "queued"`, or `200` with `outcome: "retried"` or `"open"`, and
+  a `run` summary.
+- `GET /api/v1/consolidation/runs` lists the newest 50 runs as `runs`.
+- `GET /api/v1/consolidation/runs/{id}` returns the report, or `404`.
+- `POST /api/v1/consolidation/runs/{id}/revert` takes `owner_password` and an
+  optional `change` (a change `seq`) and returns `reverted` (`seq`, `record`,
+  `version`) and `refused` (`seq`, `record`, `reason`).
+
+### Jobs
+
+The job API's claim request takes `providers` and `repos` (repo identities a
+client can read); at least one of them must be non-empty. A repo check job has
+the steps `gather` (claimed with provider `@repo`, an empty `system` and a
+`prompt` that is the check spec) and `verify`. A consolidation job has the
+steps `review`, `expand` and `answer`. Record actions include `consolidate`,
+`check` and `revert`; a repo check source's `result` is `supported` or
+`contradicted`.

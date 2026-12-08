@@ -2,8 +2,9 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::api::{
-    CollectionStatus, Direction, EmbeddingStatus, JobsStatus, ProcessStatus, RecordView,
-    RelatedItem, SearchHit, StatusResponse, UsageStatus,
+    ChangeView, CollectionStatus, ConsolidationStatus, Direction, EmbeddingStatus, GapView,
+    JobsStatus, ProcessStatus, RecordView, RelatedItem, RunReportView, ScheduleStatus, SearchHit,
+    StatusResponse, UsageStatus,
 };
 use crate::model::{Author, Source, Status};
 
@@ -488,6 +489,182 @@ pub fn collection_text(status: &CollectionStatus, now: Timestamp) -> String {
     text
 }
 
+pub fn schedule_line(schedule: &ScheduleStatus) -> String {
+    if schedule.state == "not_configured" {
+        return format!(
+            "schedule {}: not configured (set [export] dir in server.toml)",
+            schedule.name
+        );
+    }
+    if schedule.state == "off" || schedule.every.is_none() {
+        return format!("schedule {}: off", schedule.name);
+    }
+    let every = schedule.every.clone().unwrap_or_default();
+    let last = match (
+        schedule.last_run,
+        schedule.last_finished_at.or(schedule.last_started_at),
+    ) {
+        (Some(run), Some(at)) => format!(
+            "last run {run} {} at {at}",
+            schedule
+                .last_result
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string())
+        ),
+        (Some(run), None) => format!(
+            "last run {run} {}",
+            schedule
+                .last_result
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string())
+        ),
+        (None, Some(at)) => format!(
+            "last run {} at {at}",
+            schedule
+                .last_result
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string())
+        ),
+        (None, None) => "last run none".to_string(),
+    };
+    let message = schedule
+        .last_message
+        .as_ref()
+        .map(|message| format!(" ({message})"))
+        .unwrap_or_default();
+    let next = schedule
+        .next_at
+        .map(|next| format!("; next at {next}"))
+        .unwrap_or_default();
+
+    format!(
+        "schedule {}: every {every}; {last}{message}{next}",
+        schedule.name
+    )
+}
+
+pub fn schedules_text(schedules: &[ScheduleStatus]) -> String {
+    let mut text = String::new();
+    for schedule in schedules {
+        text.push_str(&schedule_line(schedule));
+        text.push('\n');
+    }
+
+    text
+}
+
+pub fn change_line(change: &ChangeView) -> String {
+    let version = match change.from_version {
+        Some(from) => format!("v{from}→v{}", change.to_version),
+        None => format!("new v{}", change.to_version),
+    };
+    let operations: Vec<String> = change
+        .operations
+        .iter()
+        .map(|operation| {
+            let evidence = if operation.evidence.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", operation.evidence.join("; "))
+            };
+            format!("{}: {}{evidence}", operation.op, operation.reason)
+        })
+        .collect();
+    let mut line = format!(
+        "change {} {} {:?} {version}: {}",
+        change.seq,
+        change.record,
+        change.title,
+        operations.join(", ")
+    );
+    if let Some(reverted) = &change.reverted {
+        line.push_str(&format!(" (reverted at {})", reverted.at));
+    }
+
+    line
+}
+
+pub fn gap_scope(gap: &GapView) -> String {
+    if gap.all_repos {
+        return "all repos".to_string();
+    }
+
+    gap.repo.clone().unwrap_or_else(|| "global".to_string())
+}
+
+pub fn consolidation_text(status: &ConsolidationStatus) -> String {
+    let Some(run) = &status.last_run else {
+        return "consolidation: no runs yet\n".to_string();
+    };
+    let mut text = format!(
+        "consolidation: run {} {} at {}: {} changes, {} gaps, {} checks\n",
+        run.run,
+        run.state.as_str(),
+        run.created_at,
+        run.changes,
+        run.gaps,
+        run.checks
+    );
+    for change in &status.changes {
+        text.push_str("  ");
+        text.push_str(&change_line(change));
+        text.push('\n');
+    }
+    if status.more_changes {
+        text.push_str("  … more changes in ck consolidate report\n");
+    }
+    for gap in &status.gaps {
+        text.push_str(&format!("  gap {:?} ({})\n", gap.query, gap_scope(gap)));
+    }
+    for check in &status.waiting_checks {
+        text.push_str(&format!(
+            "  check job {} record {} waiting for a worker with {}\n",
+            check.job, check.record, check.repo
+        ));
+    }
+
+    text
+}
+
+pub fn report_text(report: &RunReportView) -> String {
+    let mut text = format!(
+        "run {} {} at {}: {} changes, {} gaps, {} checks, {} conflicts\n",
+        report.summary.run,
+        report.summary.state.as_str(),
+        report.summary.created_at,
+        report.summary.changes,
+        report.summary.gaps,
+        report.summary.checks,
+        report.summary.conflicts
+    );
+    for change in &report.changes {
+        text.push_str(&change_line(change));
+        text.push('\n');
+    }
+    for gap in &report.gaps {
+        text.push_str(&format!("gap {:?} ({})\n", gap.query, gap_scope(gap)));
+    }
+    for check in &report.checks {
+        text.push_str(&format!(
+            "check job {} record {} {}\n",
+            check.job,
+            check.record,
+            check.outcome.clone().unwrap_or_else(|| check.step.clone())
+        ));
+    }
+    for conflict in &report.conflicts {
+        text.push_str(&format!("conflict: {conflict}\n"));
+    }
+    for note in &report.notes {
+        text.push_str(&format!("note: {note}\n"));
+    }
+    if report.invalid > 0 {
+        text.push_str(&format!("invalid: {} answers\n", report.invalid));
+    }
+
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::Timestamp;
@@ -790,6 +967,8 @@ mod tests {
             embedding: None,
             usage: None,
             process: None,
+            schedules: Vec::new(),
+            consolidation: None,
         };
 
         let text = status_text("http://127.0.0.1:7878", &response, "0.1.0");

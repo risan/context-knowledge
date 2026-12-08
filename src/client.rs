@@ -3,8 +3,9 @@ use std::time::Duration;
 use crate::api::{
     ClaimRequest, ClaimResponse, CollectRunReport, CollectRunView, ConfirmRequest, EditRequest,
     ErrorBody, FlagRequest, FlagResponse, JobView, LinkRequest, RecordView, RelatedResponse,
-    RestoreRequest, SearchQuery, SearchResponse, SessionListResponse, SessionUpload,
-    StatusResponse, StepFailure, StepOutcome, StepResult, UploadResponse, WriteResponse,
+    RestoreRequest, RevertRequest, RevertResponse, RunList, RunReportView, SearchQuery,
+    SearchResponse, SessionListResponse, SessionUpload, StartRunResponse, StatusResponse,
+    StepFailure, StepOutcome, StepResult, UploadResponse, WriteResponse,
 };
 use crate::model::RecordContent;
 
@@ -187,6 +188,26 @@ impl Client {
 
     pub fn retry_job(&self, job: i64) -> Result<JobView, ClientError> {
         self.read_json(self.post(&format!("/api/v1/jobs/{job}/retry"), &serde_json::json!({}))?)
+    }
+
+    pub fn start_consolidation(&self) -> Result<StartRunResponse, ClientError> {
+        self.read_json(self.post("/api/v1/consolidation/runs", &serde_json::json!({}))?)
+    }
+
+    pub fn consolidation_runs(&self) -> Result<RunList, ClientError> {
+        self.read_json(self.get("/api/v1/consolidation/runs", &[])?)
+    }
+
+    pub fn consolidation_run(&self, id: i64) -> Result<RunReportView, ClientError> {
+        self.read_json(self.get(&format!("/api/v1/consolidation/runs/{id}"), &[])?)
+    }
+
+    pub fn revert_consolidation(
+        &self,
+        id: i64,
+        request: &RevertRequest,
+    ) -> Result<RevertResponse, ClientError> {
+        self.read_json(self.post(&format!("/api/v1/consolidation/runs/{id}/revert"), request)?)
     }
 
     fn get(&self, path: &str, query: &[(&str, String)]) -> Result<String, ClientError> {

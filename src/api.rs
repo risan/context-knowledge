@@ -177,6 +177,10 @@ pub struct StatusResponse {
     pub usage: Option<UsageStatus>,
     #[serde(default)]
     pub process: Option<ProcessStatus>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleStatus>,
+    #[serde(default)]
+    pub consolidation: Option<ConsolidationStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -604,6 +608,59 @@ pub struct RunReportView {
     pub conflicts: Vec<String>,
     pub notes: Vec<String>,
     pub invalid: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRunResponse {
+    pub run: RunSummary,
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunList {
+    pub runs: Vec<RunSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertRequest {
+    #[serde(default)]
+    pub owner_password: Option<String>,
+    #[serde(default)]
+    pub change: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertEntry {
+    pub seq: i64,
+    pub record: String,
+    pub version: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedEntry {
+    pub seq: i64,
+    pub record: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertResponse {
+    pub reverted: Vec<RevertEntry>,
+    pub refused: Vec<RefusedEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleStatus {
+    pub name: String,
+    pub every: Option<String>,
+    /// `on`, `off` or `not_configured`.
+    pub state: String,
+    pub last_run: Option<i64>,
+    pub last_started_at: Option<Timestamp>,
+    pub last_finished_at: Option<Timestamp>,
+    pub last_result: Option<String>,
+    pub last_message: Option<String>,
+    pub next_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
