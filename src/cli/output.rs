@@ -338,9 +338,10 @@ pub fn usage_text(status: &UsageStatus) -> String {
     } else {
         text.push_str("zero-result searches:\n");
         for entry in &status.zero_result_queries {
+            // An all-repos search from inside a repo still carries that repo.
             let mut scope = match &entry.repo {
+                _ if entry.all_repos => "all repos".to_string(),
                 Some(repo) => format!("in {repo}"),
-                None if entry.all_repos => "all repos".to_string(),
                 None => "global only".to_string(),
             };
             if entry.history {
@@ -498,6 +499,46 @@ mod tests {
 
     fn ts(text: &str) -> Timestamp {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn zero_result_scope_names_all_repos_first() {
+        let entry =
+            |repo: Option<&str>, all_repos: bool, history: bool| crate::api::ZeroResultQuery {
+                query: "zzqqxx".to_string(),
+                repo: repo.map(str::to_string),
+                all_repos,
+                history,
+                device: "laptop".to_string(),
+                at: ts("2026-12-08T00:00:00Z"),
+            };
+        let status = UsageStatus {
+            most_used: Vec::new(),
+            unused: Vec::new(),
+            zero_result_queries: vec![
+                entry(Some("github.com/acme/widgets"), false, false),
+                entry(Some("github.com/acme/widgets"), true, false),
+                entry(None, true, true),
+                entry(None, false, false),
+            ],
+        };
+
+        let text = usage_text(&status);
+
+        assert!(
+            text.contains("\"zzqqxx\" in github.com/acme/widgets by laptop"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("\"zzqqxx\" all repos by laptop").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("\"zzqqxx\" all repos with history by laptop"),
+            "{text}"
+        );
+        assert!(text.contains("\"zzqqxx\" global only by laptop"), "{text}");
     }
 
     fn hit() -> SearchHit {
