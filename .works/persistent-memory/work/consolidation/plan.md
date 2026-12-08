@@ -819,6 +819,10 @@ Fixes made at check:
 - D13: each separate search keeps at most `QUERY_CANDIDATES * 2` records across all scopes.
 - C4 settle: frozen conflict records are left out before the scan's limit, and a full scan moves the cursor past its last id; after the run's first group, a group is explored only up to the share left, so at most one large group is loaded.
 - C4 settle: a loaded group counts against the share even when it is skipped because its representative is behind the cursor.
+- D18: a failed run put back to `pending`, by `ck consolidate` or by `ck jobs retry`, starts with `redos` 0, so the retry gets the full redo budget.
+- D16: a per-change revert cancels a record's open checks only when that record was reverted; a refused revert leaves them open (a whole-run revert still cancels all the run's open checks).
+- C4 replay: a claimed batch replayed after a lost lease is checked against the claiming provider's `max_input_chars`; one that does not fit is dropped and its cursor rewound, so the work is packed again for that provider.
+- D13 test seam: `query_candidate_lists` returns each search's bounded list, so the test asserts the per-search `QUERY_CANDIDATES * 2` bound; `query_candidates` interleaves them as before.
 
 ## Review round 1 — 2026-12-08
 Codex `sol` high: 8 Major. All 8 accepted after checking the cited code; no push-back, no escalation. Changes:
