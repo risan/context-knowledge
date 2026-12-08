@@ -1631,34 +1631,39 @@ impl<'a> Applier<'a> {
     }
 
     fn settle(&mut self, cursor: &str, share: usize) -> Result<(String, bool), StoreError> {
+        // Frozen records are left out before the limit, so a run of them
+        // cannot fill the scan and hold the cursor in place.
         let mut statement = self.conn.prepare(
-            "SELECT id FROM records WHERE status = 'conflict' AND id > ?1 ORDER BY id LIMIT 1000",
+            "SELECT r.id FROM records r
+             WHERE r.status = 'conflict' AND r.id > ?1
+               AND NOT EXISTS (SELECT 1 FROM consolidation_changes c
+                               WHERE c.record_id = r.id AND c.reverted_at IS NOT NULL
+                                 AND c.reverted_at > ?2)
+             ORDER BY r.id LIMIT 1000",
         )?;
-        let rows = statement.query_map([cursor], |row| row.get::<_, String>(0))?;
+        let rows = statement.query_map(params![cursor, self.frozen_cutoff()], |row| {
+            row.get::<_, String>(0)
+        })?;
         let ids: Vec<String> = rows.collect::<Result<_, _>>()?;
         drop(statement);
         let mut visited: HashSet<String> = HashSet::new();
         let mut used = 0usize;
         let mut handled_any = false;
-        let mut last_handled: Option<String> = None;
         let mut deferred: Option<String> = None;
         let mut defer_cursor = String::new();
         for id in &ids {
             if visited.contains(id) {
                 continue;
             }
-            let group = self.group_of(id)?;
-            for member in &group {
-                visited.insert(member.clone());
-            }
-            let representative = match self.representative(&group) {
-                Some(representative) => representative,
-                None => continue,
+            // Only the run's first group may exceed the share; a later one is
+            // explored only up to what is left of it, so at most one large
+            // group is held in memory.
+            let room = if handled_any {
+                Some(share.saturating_sub(used))
+            } else {
+                None
             };
-            if &representative != id {
-                continue;
-            }
-            if handled_any && used + group.len() > share {
+            let Some(group) = self.group_of(id, room)? else {
                 deferred = Some(id.clone());
                 defer_cursor = ids
                     .iter()
@@ -1667,23 +1672,39 @@ impl<'a> Applier<'a> {
                     .cloned()
                     .unwrap_or_default();
                 break;
+            };
+            for member in &group {
+                visited.insert(member.clone());
+            }
+            if self.representative(&group).as_ref() != Some(id) {
+                continue;
             }
             used += group.len();
             self.settle_group(&group)?;
             handled_any = true;
-            last_handled = Some(id.clone());
         }
         if deferred.is_some() {
             return Ok((defer_cursor, false));
         }
+        // Every scanned id was examined: its group was settled, or it
+        // belongs to a group whose representative was examined before.
         if ids.len() >= 1000 {
-            return Ok((last_handled.unwrap_or_default(), false));
+            return Ok((ids.last().cloned().unwrap_or_default(), false));
         }
 
         Ok((String::new(), true))
     }
 
-    fn group_of(&mut self, id: &str) -> Result<Vec<String>, StoreError> {
+    /// The current records linked to `id` by conflicts, or None once the
+    /// group grows past `room`.
+    fn group_of(
+        &mut self,
+        id: &str,
+        room: Option<usize>,
+    ) -> Result<Option<Vec<String>>, StoreError> {
+        if room == Some(0) {
+            return Ok(None);
+        }
         self.load(id)?;
         let mut group = vec![id.to_string()];
         let mut queue = vec![id.to_string()];
@@ -1708,11 +1729,17 @@ impl<'a> Applier<'a> {
                 }
                 group.push(neighbour.clone());
                 queue.push(neighbour);
+                if room.is_some_and(|room| group.len() > room) {
+                    return Ok(None);
+                }
             }
+        }
+        if room.is_some_and(|room| group.len() > room) {
+            return Ok(None);
         }
         group.sort();
 
-        Ok(group)
+        Ok(Some(group))
     }
 
     fn representative(&self, group: &[String]) -> Option<String> {

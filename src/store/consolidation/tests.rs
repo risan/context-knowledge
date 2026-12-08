@@ -3227,7 +3227,10 @@ fn queries_left_out_of_a_full_answer_batch_are_asked_later() {
     let now = t_run();
     // Long candidates, so a 32 000-char answer prompt holds only a few queries.
     for index in 0..8 {
-        let body = format!("topicword {index} {}", "lorem ipsum dolor sit amet ".repeat(80));
+        let body = format!(
+            "topicword {index} {}",
+            "lorem ipsum dolor sit amet ".repeat(80)
+        );
         make_record(
             &mut store,
             &format!("Topic {index}"),
@@ -3319,4 +3322,99 @@ fn all_repos_query_candidates_stay_bounded_across_scopes() {
     let ids: std::collections::BTreeSet<&str> =
         found.iter().map(|record| record.id.as_str()).collect();
     assert_eq!(ids.len(), found.len(), "a candidate is listed twice");
+}
+
+fn bare_applier(store: &Store, now: Timestamp) -> super::Applier<'_> {
+    super::Applier {
+        conn: &store.conn,
+        run: 0,
+        now,
+        unused_days: 90,
+        works: BTreeMap::new(),
+        created: Vec::new(),
+        merged: BTreeMap::new(),
+        notes: Vec::new(),
+        conflicts: Vec::new(),
+        gaps: Vec::new(),
+        seq: 0,
+        changes: 0,
+        checks: 0,
+        sweeps_unfinished: std::collections::BTreeSet::new(),
+    }
+}
+
+fn conflict_chain(store: &Store, ids: &[&str]) {
+    for (index, id) in ids.iter().enumerate() {
+        let source = session_source(
+            &format!("claim {id}"),
+            &format!("2026-09-0{}T00:00:00Z", index + 1),
+        );
+        raw_record(
+            store,
+            id,
+            &format!("Side {id}"),
+            Status::Conflict,
+            None,
+            at(T0),
+            std::slice::from_ref(&source),
+        );
+    }
+    for pair in ids.windows(2) {
+        raw_link(store, pair[0], crate::model::CONFLICTS_WITH, pair[1]);
+    }
+}
+
+#[test]
+fn a_second_large_conflict_group_is_deferred_before_it_is_loaded() {
+    let store = Store::open_in_memory().unwrap();
+    conflict_chain(&store, &["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc"]);
+    conflict_chain(&store, &["dddddddddd", "eeeeeeeeee", "ffffffffff"]);
+    let mut applier = bare_applier(&store, t_run());
+
+    let (cursor, done) = applier.settle("", 2).unwrap();
+
+    assert!(!done);
+    assert!(cursor.as_str() < "dddddddddd", "{cursor}");
+    assert!(
+        applier.works.contains_key("cccccccccc"),
+        "the first group is taken whole"
+    );
+    for id in ["dddddddddd", "eeeeeeeeee", "ffffffffff"] {
+        assert!(!applier.works.contains_key(id), "{id} was loaded");
+    }
+}
+
+#[test]
+fn frozen_conflict_records_do_not_hold_the_settle_cursor() {
+    let store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let reverted = (now - Duration::from_secs(24 * 60 * 60)).to_string();
+    for index in 0..1_000 {
+        let id = format!("a{index:09}");
+        raw_record(
+            &store,
+            &id,
+            &format!("Frozen {index}"),
+            Status::Conflict,
+            None,
+            at(T0),
+            &[],
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO consolidation_changes (run_job, seq, record_id, from_version,
+                     from_fingerprint, to_version, to_fingerprint, operations, created_at,
+                     reverted_at, reverted_version, reverted_by)
+                 VALUES (1, ?1, ?2, 1, 'x', 2, 'y', '[]', ?3, ?3, 3, 'owner')",
+                params![index, id, reverted],
+            )
+            .unwrap();
+    }
+    conflict_chain(&store, &["bbbbbbbbbb", "cccccccccc"]);
+    let mut applier = bare_applier(&store, now);
+
+    applier.settle("", 2).unwrap();
+
+    assert_eq!(applier.works["bbbbbbbbbb"].state.status, Status::Outdated);
 }
