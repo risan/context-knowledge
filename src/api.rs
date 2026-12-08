@@ -528,6 +528,15 @@ pub struct JobView {
     pub finished_at: Option<Timestamp>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapView {
+    pub query: String,
+    pub repo: Option<String>,
+    pub all_repos: bool,
+    pub count: i64,
+    pub last_at: Timestamp,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobCounts {
     pub pending: i64,

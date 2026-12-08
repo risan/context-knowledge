@@ -32,7 +32,7 @@ pub struct Store {
     semantic: Option<Arc<Semantic>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct StoredRecord {
     pub id: String,
     pub version: i64,
