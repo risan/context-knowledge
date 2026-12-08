@@ -1,6 +1,6 @@
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Output;
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,8 @@ use common::consolidation::{item_handles, review_answer};
 use common::embedding::{test_hash_config, wait_embedded};
 use common::provider::{FakeProvider, extract_json, finding_json};
 use common::sessions::{
-    CollectHome, FixtureTurn, claude_session, codex_session, omp_session, opencode_db,
-    opencode_session,
+    CollectHome, FixtureTurn, append_claude, append_codex, append_omp, append_opencode,
+    claude_session, codex_session, omp_session, opencode_db, opencode_session,
 };
 use common::{TestServer, ck_bin};
 use jiff::{SignedDuration, Timestamp};
@@ -183,6 +183,39 @@ fn record_by_title(server: &TestServer, title: &str) -> String {
     panic!("no record titled {title:?}");
 }
 
+fn version_total(server: &TestServer, ids: &[String]) -> i64 {
+    let store = server.store();
+    ids.iter()
+        .map(|id| {
+            store
+                .record_history(id)
+                .unwrap()
+                .expect("a listed record history")
+                .versions
+                .len() as i64
+        })
+        .sum()
+}
+
+fn quote_counts(server: &TestServer, ids: &[String]) -> BTreeMap<String, usize> {
+    let store = server.store();
+    ids.iter()
+        .map(|id| {
+            let record = store.get_record(id).unwrap().expect("a listed record");
+            let quotes: usize = record
+                .state
+                .sources
+                .iter()
+                .map(|source| match source {
+                    ck::model::Source::Session { quotes, .. } => quotes.len(),
+                    _ => 0,
+                })
+                .sum();
+            (id.clone(), quotes)
+        })
+        .collect()
+}
+
 fn record_titles(server: &TestServer) -> BTreeSet<String> {
     let store = server.store();
     store
@@ -331,7 +364,7 @@ fn row_for<'a>(
 fn session_to_restored_export() {
     let fake = FakeProvider::start();
     fixture_provider(&fake);
-    let server = TestServer::start_with_config(&server_config(off_schedules()));
+    let mut server = TestServer::start_with_config(&server_config(off_schedules()));
     let home = CollectHome::new();
     seed_harness_dirs(&home);
     home.write_config(&format!(
@@ -377,7 +410,7 @@ fn session_to_restored_export() {
     let repo = home.repo("widgets", "git@github.com:acme/widgets.git");
     let cwd = repo.to_str().unwrap().to_string();
     let start = first_setup_at + SignedDuration::from_secs(1);
-    let _claude = claude_session(
+    let claude = claude_session(
         home.home(),
         &cwd,
         "claude-1",
@@ -391,7 +424,7 @@ fn session_to_restored_export() {
             )),
         ],
     );
-    let _codex = codex_session(
+    let codex = codex_session(
         home.home(),
         &cwd,
         "codex-1",
@@ -402,7 +435,7 @@ fn session_to_restored_export() {
         None,
         None,
     );
-    let _omp = omp_session(
+    let omp = omp_session(
         home.home(),
         &cwd,
         "omp-1",
@@ -509,4 +542,163 @@ fn session_to_restored_export() {
             );
         }
     }
+
+    // D8 (AC2): a collection while the server is down loses and duplicates nothing.
+    let tracked = [
+        (Harness::Claude, "claude-1"),
+        (Harness::Codex, "codex-1"),
+        (Harness::Omp, "omp-1"),
+        (Harness::Opencode, "opencode-1"),
+    ];
+    let rows_before = session_rows(&server);
+    let before: Vec<(Option<Position>, i64)> = tracked
+        .iter()
+        .map(|(harness, session)| {
+            let row = row_for(&rows_before, *harness, session);
+            (checkpoint(&home, *harness, session), row.turn_count)
+        })
+        .collect();
+    let appended_at = start + SignedDuration::from_secs(120);
+    let claude_appended = format!("{CLAUDE_APPENDED} a follow-up turn from the fixture");
+    let codex_appended = format!("{CODEX_APPENDED} a follow-up turn from the fixture");
+    let omp_appended = format!("{OMP_APPENDED} a follow-up turn from the fixture");
+    let opencode_appended = format!("{OPENCODE_APPENDED} a follow-up turn from the fixture");
+    append_claude(
+        &claude,
+        &cwd,
+        "claude-1",
+        appended_at,
+        &[FixtureTurn::User(&claude_appended)],
+    );
+    append_codex(
+        &codex,
+        &cwd,
+        appended_at,
+        &[FixtureTurn::User(&codex_appended)],
+    );
+    append_omp(
+        &omp,
+        "omp-1",
+        appended_at,
+        &[FixtureTurn::User(&omp_appended)],
+    );
+    append_opencode(
+        &conn,
+        "opencode-1",
+        appended_at,
+        &[FixtureTurn::User(&opencode_appended)],
+    );
+
+    let old_url = server.url().to_string();
+    server.stop();
+    let output = home.run_unit(&[]);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout_of(&output));
+    let error = stderr_of(&output);
+    assert!(error.contains(&old_url), "{error}");
+    assert!(error.contains("cannot reach"), "{error}");
+    for (index, (harness, session)) in tracked.iter().enumerate() {
+        assert_eq!(
+            checkpoint(&home, *harness, session),
+            before[index].0,
+            "{harness:?} advanced its checkpoint while the server was down"
+        );
+    }
+
+    server.restart();
+    assert_ne!(server.url(), old_url);
+    let output = setup(&home, &server);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("(kept)"),
+        "{}",
+        stdout_of(&output)
+    );
+    assert_eq!(setup_at(&home), first_setup_at);
+    let output = home.run_unit(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("uploaded 4 sessions, 4 turns"),
+        "{}",
+        stdout_of(&output)
+    );
+    wait_embedded(&server);
+    drain_jobs(&home, &server);
+
+    let rows = session_rows(&server);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    let expected = [
+        (
+            Harness::Claude,
+            "claude-1",
+            &[CLAUDE_FACT, SCRATCH_MARKER, CLAUDE_APPENDED][..],
+        ),
+        (Harness::Codex, "codex-1", &[CODEX_FACT, CODEX_APPENDED][..]),
+        (Harness::Omp, "omp-1", &[OMP_FACT, OMP_APPENDED][..]),
+        (
+            Harness::Opencode,
+            "opencode-1",
+            &[OPENCODE_FACT, OPENCODE_APPENDED][..],
+        ),
+    ];
+    for (index, (harness, session, markers)) in expected.iter().enumerate() {
+        let row = row_for(&rows, *harness, session);
+        assert_eq!(row.turn_count, before[index].1 + 1, "{harness:?}");
+        assert_eq!(row.extracted_turns, row.turn_count, "{harness:?}");
+        let stored = server
+            .store()
+            .session_turns(*harness, session, 0)
+            .unwrap()
+            .unwrap();
+        let seqs: Vec<i64> = stored.iter().map(|stored| stored.seq).collect();
+        assert_eq!(seqs, (0..row.turn_count).collect::<Vec<_>>(), "{harness:?}");
+        assert_eq!(stored.len(), markers.len(), "{harness:?}");
+        for (stored, marker) in stored.iter().zip(markers.iter()) {
+            assert!(
+                stored.turn.text.contains(marker),
+                "{harness:?} turn {:?} does not hold {marker}",
+                stored.seq
+            );
+        }
+    }
+    for (title, marker) in [
+        (CLAUDE_TITLE, CLAUDE_FACT),
+        (CODEX_TITLE, CODEX_FACT),
+        (OMP_TITLE, OMP_FACT),
+        (OPENCODE_TITLE, OPENCODE_FACT),
+        (SCRATCH_TITLE, SCRATCH_MARKER),
+    ] {
+        let id = record_by_title(&server, title);
+        let record = server.store().get_record(&id).unwrap().unwrap();
+        let quoted = record.state.sources.iter().any(|source| match source {
+            ck::model::Source::Session { quotes, .. } => {
+                quotes.iter().any(|quote| quote.text.contains(marker))
+            }
+            _ => false,
+        });
+        assert!(quoted, "{title} lost its evidence from {marker}");
+    }
+
+    let titles_before = record_titles(&server);
+    let ids_before = server.store().record_ids().unwrap();
+    let versions_before = version_total(&server, &ids_before);
+    let quotes_before = quote_counts(&server, &ids_before);
+    let output = home.run_unit(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("uploaded 0 sessions, 0 turns"),
+        "{}",
+        stdout_of(&output)
+    );
+    let output = home.ck(&server, &["worker"], None);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("worker: 0 steps, 0 jobs done, 0 failed"),
+        "{}",
+        stdout_of(&output)
+    );
+    let ids_after = server.store().record_ids().unwrap();
+    assert_eq!(ids_after, ids_before);
+    assert_eq!(version_total(&server, &ids_after), versions_before);
+    assert_eq!(quote_counts(&server, &ids_after), quotes_before);
+    assert_eq!(record_titles(&server), titles_before);
 }
