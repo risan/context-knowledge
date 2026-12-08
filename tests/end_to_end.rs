@@ -164,6 +164,11 @@ fn jobs(server: &TestServer) -> ck::api::JobsStatus {
 fn drain_jobs(home: &CollectHome, server: &TestServer) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
+        assert!(
+            Instant::now() < deadline,
+            "the jobs did not settle within 60 s: {}",
+            serde_json::to_string(&jobs(server)).unwrap()
+        );
         let output = home.ck(server, &["worker"], None);
         assert!(
             output.status.success(),
@@ -179,13 +184,13 @@ fn drain_jobs(home: &CollectHome, server: &TestServer) {
         );
         if status.counts.pending == 0 && status.counts.running == 0 && status.waiting_sessions == 0
         {
+            assert!(
+                Instant::now() <= deadline,
+                "the jobs settled after the 60 s deadline: {}",
+                serde_json::to_string(&status).unwrap()
+            );
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the jobs did not settle within 60 s: {}",
-            serde_json::to_string(&status).unwrap()
-        );
         std::thread::sleep(Duration::from_millis(100));
     }
 }
