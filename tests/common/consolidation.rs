@@ -34,6 +34,23 @@ pub fn handles(prompt: &str) -> BTreeMap<String, String> {
     handles
 }
 
+/// Maps each item's own input record title to its handle. Unlike `handles`, a
+/// candidate repeating a title cannot shadow the item's record.
+pub fn item_handles(prompt: &str) -> BTreeMap<String, String> {
+    let message: Value = serde_json::from_str(prompt).unwrap_or(Value::Null);
+    let mut handles = BTreeMap::new();
+    for item in message["items"].as_array().cloned().unwrap_or_default() {
+        if let (Some(title), Some(handle)) = (
+            item["record"]["title"].as_str(),
+            item["record"]["handle"].as_str(),
+        ) {
+            handles.insert(title.to_string(), handle.to_string());
+        }
+    }
+
+    handles
+}
+
 pub fn review_answer(merges: &[(&str, &str)], contradictions: &[(&str, &str)]) -> String {
     let merges: Vec<Value> = merges
         .iter()

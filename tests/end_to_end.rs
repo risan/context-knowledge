@@ -1,0 +1,471 @@
+mod common;
+
+use std::collections::BTreeSet;
+use std::process::Output;
+use std::time::{Duration, Instant};
+
+use ck::collect::state::Position;
+use ck::config::JobSettings;
+use ck::consolidate::prompt::REVIEW_MARKER;
+use ck::correct::CORRECT_MARKER;
+use ck::model::Harness;
+use common::consolidation::{item_handles, review_answer};
+use common::embedding::test_hash_config;
+use common::provider::{FakeProvider, extract_json, finding_json};
+use common::sessions::{
+    CollectHome, FixtureTurn, claude_session, codex_session, omp_session, opencode_db,
+    opencode_session,
+};
+use common::{TestServer, ck_bin};
+use jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+
+const KEY: &str = "sk-test-0123456789abcdefghij";
+const REPO: &str = "github.com/acme/widgets";
+
+// One fact per harness; the query words below are absent from every stored
+// title, body and alias and only reach the fact through the concept groups.
+const CLAUDE_TITLE: &str = "Quartz cache flush";
+const CLAUDE_BODY: &str = "Quartz cache flush hourly.";
+const CLAUDE_QUERY: &str = "gizmo hoard purge periodic";
+const CODEX_TITLE: &str = "Amber ledger rotate";
+const CODEX_BODY: &str = "Amber ledger rotate weekly.";
+const CODEX_QUERY: &str = "sienna bookkeeper twirl hebdomadal";
+const OMP_TITLE: &str = "Cobalt ingress quota";
+const OMP_BODY: &str = "Cobalt ingress quota doubles nightly.";
+const OMP_QUERY: &str = "azure entry allowance nocturnal";
+const OPENCODE_TITLE: &str = "Ember shard retention";
+const OPENCODE_BODY: &str = "Ember shard retention lasts fortnightly.";
+const OPENCODE_QUERY: &str = "crimson fragment keep biweekly";
+
+const SCRATCH_TITLE: &str = "Scratch note";
+const SCRATCH_BODY: &str = "Scratch note for the fixture run.";
+
+const CLAUDE_FACT: &str = "E2INIT-CLAUDE-FACT";
+const SCRATCH_MARKER: &str = "E2INIT-CLAUDE-SCRATCH";
+const CODEX_FACT: &str = "E2INIT-CODEX-FACT";
+const OMP_FACT: &str = "E2INIT-OMP-FACT";
+const OPENCODE_FACT: &str = "E2INIT-OPENCODE-FACT";
+const CLAUDE_APPENDED: &str = "E2APPEND-CLAUDE";
+const CODEX_APPENDED: &str = "E2APPEND-CODEX";
+const OMP_APPENDED: &str = "E2APPEND-OMP";
+const OPENCODE_APPENDED: &str = "E2APPEND-OPENCODE";
+
+const CODEX_CORRECTED: &str = "Amber ledger rotate monthly.";
+const OMP_CORRECTED: &str = "Cobalt ingress quota triples nightly.";
+
+const CONCEPTS: &[&[&str]] = &[
+    &["quartz", "gizmo"],
+    &["cache", "hoard"],
+    &["flush", "purge"],
+    &["hourly", "periodic"],
+    &["amber", "sienna"],
+    &["ledger", "bookkeeper"],
+    &["rotate", "twirl"],
+    &["weekly", "hebdomadal"],
+    &["cobalt", "azure"],
+    &["ingress", "entry"],
+    &["quota", "allowance"],
+    &["nightly", "nocturnal"],
+    &["ember", "crimson"],
+    &["shard", "fragment"],
+    &["retention", "keep"],
+    &["fortnightly", "biweekly"],
+];
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn off_schedules() -> &'static str {
+    "[consolidation]\nevery = \"off\"\n[export]\nevery = \"off\"\n"
+}
+
+fn server_config(schedules: &str) -> String {
+    format!(
+        "[jobs]\nsettle_minutes = 0\npoll_secs = 1\n{}{schedules}",
+        test_hash_config(CONCEPTS)
+    )
+}
+
+fn write_server_config(server: &TestServer, schedules: &str) {
+    let path = server.root().join("config/ck/server.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, server_config(schedules)).unwrap();
+}
+
+fn seed_harness_dirs(home: &CollectHome) {
+    for directory in [".claude", ".codex", ".omp/agent", "config/opencode"] {
+        std::fs::create_dir_all(home.home().join(directory)).unwrap();
+    }
+}
+
+fn setup(home: &CollectHome, server: &TestServer) -> Output {
+    home.ck(
+        server,
+        &["setup", "--server", server.url()],
+        Some(&format!("{}\n", server.token())),
+    )
+}
+
+fn setup_at(home: &CollectHome) -> Timestamp {
+    let state =
+        ck::collect::state::CollectState::open(&home.home().join(".local/state/ck/collect.db"))
+            .expect("cannot open the collect state");
+
+    state.setup_at().expect("a recorded setup time")
+}
+
+fn checkpoint(home: &CollectHome, harness: Harness, session: &str) -> Option<Position> {
+    let state =
+        ck::collect::state::CollectState::open(&home.home().join(".local/state/ck/collect.db"))
+            .expect("cannot open the collect state");
+
+    state.position(harness, session)
+}
+
+fn job_settings() -> JobSettings {
+    JobSettings {
+        settle_minutes: 0,
+        poll_secs: 1,
+        ..JobSettings::default()
+    }
+}
+
+fn jobs(server: &TestServer) -> ck::api::JobsStatus {
+    server
+        .store()
+        .jobs_status(&job_settings(), ck::model::now())
+        .expect("cannot read the job status")
+}
+
+fn drain_jobs(home: &CollectHome, server: &TestServer) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let output = home.ck(server, &["worker"], None);
+        assert!(
+            output.status.success(),
+            "ck worker failed: {}",
+            stderr_of(&output)
+        );
+        let status = jobs(server);
+        assert_eq!(
+            status.counts.failed,
+            0,
+            "a job failed: {}",
+            serde_json::to_string(&status).unwrap()
+        );
+        if status.counts.pending == 0 && status.counts.running == 0 && status.waiting_sessions == 0
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the jobs did not settle within 60 s: {}",
+            serde_json::to_string(&status).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn record_by_title(server: &TestServer, title: &str) -> String {
+    let store = server.store();
+    for id in store.record_ids().expect("cannot read the record ids") {
+        let record = store.get_record(&id).unwrap().expect("a listed record");
+        if record.state.content.title == title {
+            return id;
+        }
+    }
+    panic!("no record titled {title:?}");
+}
+
+fn record_titles(server: &TestServer) -> BTreeSet<String> {
+    let store = server.store();
+    store
+        .record_ids()
+        .unwrap()
+        .into_iter()
+        .map(|id| {
+            store
+                .get_record(&id)
+                .unwrap()
+                .expect("a listed record")
+                .state
+                .content
+                .title
+        })
+        .collect()
+}
+
+fn turn_quote(user: &Value, marker: &str) -> Value {
+    let turns = user["turns"].as_array().expect("an extraction prompt");
+    let turn = turns
+        .iter()
+        .find(|turn| {
+            turn["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(marker))
+        })
+        .unwrap_or_else(|| panic!("no uploaded turn holds {marker}"));
+
+    json!({"turn": turn["turn"], "text": turn["text"], "states_fact": true})
+}
+
+fn one_finding(user: &Value, marker: &str, title: &str, body: &str) -> String {
+    extract_json(
+        "fixture session",
+        json!([finding_json(
+            "fact",
+            title,
+            body,
+            json!([turn_quote(user, marker)])
+        )]),
+    )
+}
+
+fn fixture_provider(fake: &FakeProvider) {
+    fake.on_with(CLAUDE_FACT, |user| {
+        extract_json(
+            "the fixture session mentions a cache flush and a scratch note",
+            json!([
+                finding_json(
+                    "fact",
+                    CLAUDE_TITLE,
+                    CLAUDE_BODY,
+                    json!([turn_quote(user, CLAUDE_FACT)])
+                ),
+                finding_json(
+                    "fact",
+                    SCRATCH_TITLE,
+                    SCRATCH_BODY,
+                    json!([turn_quote(user, SCRATCH_MARKER)])
+                ),
+            ]),
+        )
+    });
+    fake.on_with(CODEX_FACT, |user| {
+        one_finding(user, CODEX_FACT, CODEX_TITLE, CODEX_BODY)
+    });
+    fake.on_with(OMP_FACT, |user| {
+        one_finding(user, OMP_FACT, OMP_TITLE, OMP_BODY)
+    });
+    fake.on_with(OPENCODE_FACT, |user| {
+        one_finding(user, OPENCODE_FACT, OPENCODE_TITLE, OPENCODE_BODY)
+    });
+    for marker in [
+        CLAUDE_APPENDED,
+        CODEX_APPENDED,
+        OMP_APPENDED,
+        OPENCODE_APPENDED,
+    ] {
+        fake.on(
+            marker,
+            &extract_json("appended fixture turns hold no new finding", json!([])),
+        );
+    }
+    fake.on_judge_all_new();
+    fake.on_with(CORRECT_MARKER, |user| {
+        let title = user["record"]["title"].as_str().unwrap_or("");
+        let body = match title {
+            CODEX_TITLE => CODEX_CORRECTED,
+            OMP_TITLE => OMP_CORRECTED,
+            _ => "changed by the fixture",
+        };
+        let agent = user["note_by"] == json!("agent");
+        let note = user["note"].as_str().unwrap_or("");
+        let runs = user["marked"]["runs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let replacements: Vec<Value> = runs
+            .iter()
+            .map(|run| json!({"from": run["from"], "to": run["to"], "text": body}))
+            .collect();
+
+        json!({
+            "title": Value::Null,
+            "replacements": replacements,
+            "note_states_change": agent,
+            "note_quote": if agent { json!(note) } else { Value::Null },
+        })
+        .to_string()
+    });
+    fake.on_with(REVIEW_MARKER, |user| {
+        let handles = item_handles(&user.to_string());
+        match handles.get(SCRATCH_TITLE) {
+            Some(handle) => json!({
+                "merges": [],
+                "contradictions": [],
+                "durable": [],
+                "trivial": [{
+                    "record": handle,
+                    "reason": "a one-off scratch note has no lasting value",
+                }],
+                "checks": [],
+            })
+            .to_string(),
+            None => review_answer(&[], &[]),
+        }
+    });
+}
+
+fn session_rows(server: &TestServer) -> Vec<ck::api::SessionSummary> {
+    server.store().list_sessions(false, 500).unwrap()
+}
+
+fn row_for<'a>(
+    rows: &'a [ck::api::SessionSummary],
+    harness: Harness,
+    session: &str,
+) -> &'a ck::api::SessionSummary {
+    rows.iter()
+        .find(|row| row.harness == harness && row.session == session)
+        .unwrap_or_else(|| panic!("no {harness:?} session {session}"))
+}
+
+#[test]
+fn session_to_restored_export() {
+    let fake = FakeProvider::start();
+    fixture_provider(&fake);
+    let server = TestServer::start_with_config(&server_config(off_schedules()));
+    let home = CollectHome::new();
+    seed_harness_dirs(&home);
+    home.write_config(&format!(
+        "[providers.fake]\nkind = \"deepseek\"\nbase_url = \"{}\"\napi_key = \"{KEY}\"\n",
+        fake.url()
+    ));
+
+    // D1: setup installs the timer and the service, and keeps the provider table.
+    let output = setup(&home, &server);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let first_setup_at = setup_at(&home);
+    let config_text = std::fs::read_to_string(home.home().join("config/ck/config.toml")).unwrap();
+    assert!(config_text.contains("[providers.fake]"), "{config_text}");
+    assert!(
+        config_text.contains(&format!("server = \"{}\"", server.url())),
+        "{config_text}"
+    );
+    let service =
+        std::fs::read_to_string(home.home().join("config/systemd/user/ck-collect.service"))
+            .unwrap();
+    assert!(
+        service.contains(&format!("ExecStart=\"{}\" collect", ck_bin())),
+        "{service}"
+    );
+    assert!(
+        service.contains("UnsetEnvironment=CK_SERVER CK_TOKEN"),
+        "{service}"
+    );
+    assert!(service.contains("Environment=\"CK_CONFIG="), "{service}");
+    assert!(
+        home.home()
+            .join("config/systemd/user/ck-collect.timer")
+            .is_file()
+    );
+    assert_eq!(
+        home.systemctl_calls(),
+        [
+            "--user daemon-reload",
+            "--user enable --now ck-collect.timer"
+        ]
+    );
+
+    let repo = home.repo("widgets", "git@github.com:acme/widgets.git");
+    let cwd = repo.to_str().unwrap().to_string();
+    let start = first_setup_at + SignedDuration::from_secs(1);
+    let _claude = claude_session(
+        home.home(),
+        &cwd,
+        "claude-1",
+        start,
+        &[
+            FixtureTurn::User(&format!(
+                "{CLAUDE_FACT} the quartz cache flush runs hourly in the fixture"
+            )),
+            FixtureTurn::User(&format!(
+                "{SCRATCH_MARKER} scratch note for the fixture run"
+            )),
+        ],
+    );
+    let _codex = codex_session(
+        home.home(),
+        &cwd,
+        "codex-1",
+        start,
+        &[FixtureTurn::User(&format!(
+            "{CODEX_FACT} the amber ledger rotate weekly in the fixture"
+        ))],
+        None,
+        None,
+    );
+    let _omp = omp_session(
+        home.home(),
+        &cwd,
+        "omp-1",
+        start,
+        &[FixtureTurn::User(&format!(
+            "{OMP_FACT} the cobalt ingress quota doubles nightly in the fixture"
+        ))],
+    );
+    let conn = opencode_db(home.home());
+    opencode_session(
+        &conn,
+        "opencode-1",
+        None,
+        &cwd,
+        start,
+        &[FixtureTurn::User(&format!(
+            "{OPENCODE_FACT} the ember shard retention lasts fortnightly in the fixture"
+        ))],
+    );
+
+    let output = home.run_unit(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("uploaded 4 sessions, 5 turns"),
+        "{}",
+        stdout_of(&output)
+    );
+    let sessions = session_rows(&server);
+    assert_eq!(sessions.len(), 4, "{sessions:?}");
+    assert_eq!(
+        row_for(&sessions, Harness::Claude, "claude-1").turn_count,
+        2
+    );
+    for (harness, session) in [
+        (Harness::Codex, "codex-1"),
+        (Harness::Omp, "omp-1"),
+        (Harness::Opencode, "opencode-1"),
+    ] {
+        assert_eq!(row_for(&sessions, harness, session).turn_count, 1);
+    }
+    for row in &sessions {
+        assert_eq!(row.repo.as_deref(), Some(REPO), "{:?}", row.harness);
+        assert_eq!(row.cwd, cwd);
+    }
+
+    // D2: the client worker runs the recorded extraction responses.
+    drain_jobs(&home, &server);
+    let status = jobs(&server);
+    assert_eq!(status.counts.failed, 0);
+    assert_eq!(
+        status.counts.done,
+        4,
+        "{}",
+        serde_json::to_string(&status).unwrap()
+    );
+    assert_eq!(
+        record_titles(&server),
+        BTreeSet::from([
+            CLAUDE_TITLE.to_string(),
+            CODEX_TITLE.to_string(),
+            OMP_TITLE.to_string(),
+            OPENCODE_TITLE.to_string(),
+            SCRATCH_TITLE.to_string(),
+        ])
+    );
+}
