@@ -7,6 +7,7 @@ pub mod privacy;
 pub mod progress;
 pub mod scope;
 pub mod state;
+pub mod touched;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
