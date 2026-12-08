@@ -2273,8 +2273,12 @@ fn apply_run(
             continue;
         }
         let working = applier.works.get(&target).expect("loaded");
-        if !is_current(working.state.status) || working.state.status == Status::Conflict {
+        if !is_current(working.state.status) {
             applier.gaps.push(answer.query);
+            applier.note(format!(
+                "query {:?} became a gap: its record is no longer current",
+                progress.queries[answer.query].text
+            ));
             continue;
         }
         let query = &progress.queries[answer.query];

@@ -3065,3 +3065,53 @@ fn trivial_and_settle_changes_carry_evidence() {
         settle.evidence
     );
 }
+
+#[test]
+fn an_answer_may_alias_a_conflict_record() {
+    let mut store = Store::open_in_memory().unwrap();
+    let now = t_run();
+    let record = make_record(
+        &mut store,
+        "Deploy cadence",
+        "Production deploys happen every Thursday.",
+        "global",
+        Status::Conflict,
+        Vec::new(),
+        now,
+        None,
+    );
+    store
+        .conn
+        .execute(
+            "INSERT INTO zero_result_queries (query, repo, all_repos, history, device, at)
+             VALUES ('shipping frequency', NULL, 0, 0, 'laptop', ?1)",
+            [T0],
+        )
+        .unwrap();
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(&mut store, now, &|step| match step.step.as_str() {
+        "review" => "{}".to_string(),
+        "expand" => {
+            json!({"queries": [{"query": "q1", "searches": ["deploy cadence"]}]}).to_string()
+        }
+        "answer" => {
+            let message: Value = serde_json::from_str(&step.prompt).unwrap();
+            let query = &message["queries"][0];
+            let candidates = query["candidates"].as_array().cloned().unwrap();
+            json!({"answers": [{"query": query["handle"], "record": candidates[0]["handle"], "reason": "same topic"}]})
+                .to_string()
+        }
+        other => panic!("unexpected step {other}"),
+    });
+
+    let head = load_record(&store.conn, &record.id, None).unwrap().unwrap();
+    assert!(
+        head.state
+            .content
+            .aliases
+            .contains(&"shipping frequency".to_string())
+    );
+    assert!(store.consolidation_report(run).unwrap().unwrap().gaps.is_empty());
+}
