@@ -4519,10 +4519,7 @@ fn a_query_too_large_alone_is_reported_with_its_left_out_candidates() {
         max_input_chars: 6_000,
     }];
     let mut asked = None;
-    loop {
-        let Some(step) = store.claim_step("worker", &small, &settings, now).unwrap() else {
-            break;
-        };
+    while let Some(step) = store.claim_step("worker", &small, &settings, now).unwrap() {
         let output = match step.step.as_str() {
             "review" | "expand" => "{}".to_string(),
             "answer" => {
