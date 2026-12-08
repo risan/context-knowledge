@@ -1,4 +1,4 @@
-use crate::api::{ConfirmRequest, LinkRequest, RestoreRequest};
+use crate::api::{ConfirmRequest, FlagRequest, LinkRequest, RestoreRequest};
 use crate::cli::output;
 use crate::cli::password::prompt_password;
 use crate::cli::{Failure, client_failure};
@@ -170,6 +170,27 @@ pub fn restore(client: &Client, id: &str, version: i64) -> Result<(), Failure> {
     println!(
         "{}",
         output::record_line(&response.record, response.changed)
+    );
+
+    Ok(())
+}
+
+pub fn flag(client: &Client, id: &str, note: &str) -> Result<(), Failure> {
+    require_id(id)?;
+    let head = client
+        .get_record(id, None)
+        .map_err(|error| client_failure(error, client.base_url()))?;
+    let request = FlagRequest {
+        base_version: head.version,
+        note: note.to_string(),
+    };
+
+    let response = client
+        .flag(id, &request)
+        .map_err(|error| client_failure(error, client.base_url()))?;
+    println!(
+        "job {} queued: correction of {id} v{}; a worker applies it (ck status shows it)",
+        response.job.id, head.version
     );
 
     Ok(())

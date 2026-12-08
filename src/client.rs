@@ -2,9 +2,9 @@ use std::time::Duration;
 
 use crate::api::{
     ClaimRequest, ClaimResponse, CollectRunReport, CollectRunView, ConfirmRequest, EditRequest,
-    ErrorBody, JobView, LinkRequest, RecordView, RelatedResponse, RestoreRequest, SearchQuery,
-    SearchResponse, SessionListResponse, SessionUpload, StatusResponse, StepFailure, StepOutcome,
-    StepResult, UploadResponse, WriteResponse,
+    ErrorBody, FlagRequest, FlagResponse, JobView, LinkRequest, RecordView, RelatedResponse,
+    RestoreRequest, SearchQuery, SearchResponse, SessionListResponse, SessionUpload,
+    StatusResponse, StepFailure, StepOutcome, StepResult, UploadResponse, WriteResponse,
 };
 use crate::model::RecordContent;
 
@@ -139,6 +139,10 @@ impl Client {
 
     pub fn link(&self, id: &str, request: &LinkRequest) -> Result<WriteResponse, ClientError> {
         self.read_json(self.post(&format!("/api/v1/records/{id}/links"), request)?)
+    }
+
+    pub fn flag(&self, id: &str, request: &FlagRequest) -> Result<FlagResponse, ClientError> {
+        self.read_json(self.post(&format!("/api/v1/records/{id}/flag"), request)?)
     }
 
     pub fn upload_session(&self, upload: &SessionUpload) -> Result<UploadResponse, ClientError> {

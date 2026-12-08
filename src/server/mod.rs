@@ -1,3 +1,4 @@
+pub mod flag;
 pub mod jobs;
 pub mod memory;
 pub mod owner;
@@ -195,6 +196,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/records/{id}/related", get(routes::related))
         .route("/api/v1/records/{id}/confirm", post(routes::confirm))
         .route("/api/v1/records/{id}/restore", post(routes::restore))
+        .route("/api/v1/records/{id}/flag", post(flag::flag))
         .route(
             "/api/v1/sessions",
             post(routes::upload_session)

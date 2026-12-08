@@ -130,6 +130,17 @@ pub struct RestoreRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlagRequest {
+    pub base_version: i64,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FlagResponse {
+    pub job: JobView,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LinkRequest {
     pub base_version: i64,
     #[serde(rename = "type")]
