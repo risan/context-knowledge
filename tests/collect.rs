@@ -1873,7 +1873,7 @@ fn terminal_stderr_shows_progress_and_stdout_is_unchanged() {
     one_session(&home);
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty(&env, "$CK collect --history >out </dev/null");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history >out </dev/null");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(0), "{}", run.output);
@@ -1897,7 +1897,7 @@ fn stderr_to_a_file_gets_no_progress() {
     one_session(&home);
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty(&env, "$CK collect --history 2>err");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history 2>err");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(0), "{}", run.output);
@@ -1921,7 +1921,7 @@ fn dry_run_shows_scanning_but_no_upload() {
     one_session(&home);
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty(&env, "$CK collect --history --dry-run");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history --dry-run");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(0), "{}", run.output);
@@ -1942,7 +1942,7 @@ fn failed_upload_clears_the_line_before_the_error() {
     let url = free_port_url();
     let env = [("CK_SERVER", url.as_str()), ("CK_TOKEN", "x")];
 
-    let run = home.ck_tty(&env, "$CK collect --history");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(2), "{}", run.output);
@@ -1962,7 +1962,7 @@ fn zero_candidates_show_no_upload_phase_and_still_report() {
     let home = CollectHome::new();
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty(&env, "$CK collect --history");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(0), "{}", run.output);
@@ -1992,7 +1992,7 @@ fn outside_root_worktree_shows_the_repository_walk() {
     );
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty(&env, "$CK collect --history");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(0), "{}", run.output);
@@ -2026,7 +2026,7 @@ fn owner_only_include_never_shows_the_repository_walk() {
     );
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty(&env, "$CK collect --history");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(0), "{}", run.output);
@@ -2049,7 +2049,7 @@ fn upload_counts_cover_cleaned_unchanged_and_refused_sessions() {
     mixed_outcomes(&home, &server);
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty(&env, "$CK collect --history >out </dev/null");
+    let run = home.ck_tty(&env, "\"$CK\" collect --history >out </dev/null");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(2), "{}", run.output);
@@ -2092,7 +2092,7 @@ fn narrow_terminal_keeps_one_line() {
     );
     let env = [("CK_SERVER", server.url()), ("CK_TOKEN", server.token())];
 
-    let run = home.ck_tty_cols(30, &env, "$CK collect --history >out </dev/null");
+    let run = home.ck_tty_cols(30, &env, "\"$CK\" collect --history >out </dev/null");
 
     assert!(!run.timed_out, "{}", run.output);
     assert_eq!(run.exit_code, Some(0), "{}", run.output);
