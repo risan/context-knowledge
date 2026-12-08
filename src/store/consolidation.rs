@@ -456,7 +456,11 @@ fn bind(
             let Some(status) = Status::parse(&status) else {
                 continue;
             };
-            if !is_current(status) || is_frozen(conn, &id, now, progress.unused_days)? {
+            if !is_current(status) {
+                continue;
+            }
+            if is_frozen(conn, &id, now, progress.unused_days)? {
+                progress.note(format!("record {id} was reverted recently; skipped"));
                 continue;
             }
             seen.insert(id.clone());
@@ -1546,7 +1550,7 @@ fn apply_run(
         works: BTreeMap::new(),
         created: Vec::new(),
         merged: BTreeMap::new(),
-        notes: Vec::new(),
+        notes: progress.notes.clone(),
         conflicts: progress.conflicts.clone(),
         gaps: progress.gaps.clone(),
         seq: 0,
@@ -2177,6 +2181,234 @@ fn find_same_claim(
     }
 
     Ok(None)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevertOutcome {
+    /// (change seq, record, new head version)
+    pub reverted: Vec<(i64, String, i64)>,
+    /// (change seq, record, reason)
+    pub refused: Vec<(i64, String, String)>,
+}
+
+struct ChangeRow {
+    seq: i64,
+    record: String,
+    from_version: Option<i64>,
+    from_fingerprint: Option<String>,
+    to_fingerprint: String,
+    reverted_at: Option<String>,
+}
+
+fn change_rows_of(conn: &Connection, run: i64) -> Result<Vec<ChangeRow>, StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT seq, record_id, from_version, from_fingerprint, to_fingerprint, reverted_at
+         FROM consolidation_changes WHERE run_job = ?1 ORDER BY seq",
+    )?;
+    let rows = statement.query_map([run], |row| {
+        Ok(ChangeRow {
+            seq: row.get(0)?,
+            record: row.get(1)?,
+            from_version: row.get(2)?,
+            from_fingerprint: row.get(3)?,
+            to_fingerprint: row.get(4)?,
+            reverted_at: row.get(5)?,
+        })
+    })?;
+
+    rows.collect::<Result<_, _>>().map_err(StoreError::from)
+}
+
+impl Store {
+    pub fn revert_consolidation(
+        &mut self,
+        run: i64,
+        change: Option<i64>,
+        device: &str,
+        now: Timestamp,
+    ) -> Result<RevertOutcome, StoreError> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM consolidation_runs WHERE job_id = ?1)",
+            [run],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::NotFound(format!("no consolidation run {run}")));
+        }
+        let all = change_rows_of(&transaction, run)?;
+        let mut outcome = RevertOutcome::default();
+
+        let mut selected: Vec<&ChangeRow> = Vec::new();
+        if let Some(seq) = change {
+            let Some(row) = all.iter().find(|row| row.seq == seq) else {
+                return Err(StoreError::NotFound(format!(
+                    "no change {seq} in consolidation run {run}"
+                )));
+            };
+            if row.reverted_at.is_some() {
+                return Err(StoreError::Invalid(format!(
+                    "change {seq} is already reverted"
+                )));
+            }
+            if let Some(later) = all.iter().find(|other| {
+                other.record == row.record && other.seq > row.seq && other.reverted_at.is_none()
+            }) {
+                return Err(StoreError::Invalid(format!(
+                    "revert change {} first",
+                    later.seq
+                )));
+            }
+            selected.push(row);
+        } else {
+            selected.extend(all.iter().filter(|row| row.reverted_at.is_none()));
+        }
+
+        if change.is_none() && selected.is_empty() && !all.is_empty() {
+            for row in &all {
+                outcome.refused.push((
+                    row.seq,
+                    row.record.clone(),
+                    format!("change {} is already reverted", row.seq),
+                ));
+            }
+        }
+        let mut by_record: BTreeMap<String, Vec<&ChangeRow>> = BTreeMap::new();
+        for row in selected {
+            by_record.entry(row.record.clone()).or_default().push(row);
+        }
+        let reverted_records: Vec<String> = if change.is_none() {
+            all.iter().map(|row| row.record.clone()).collect()
+        } else {
+            by_record.keys().cloned().collect()
+        };
+
+        for (record, rows) in &by_record {
+            let mut rows = rows.clone();
+            rows.sort_by_key(|row| row.seq);
+            let last = rows.last().expect("a group has changes");
+            let Some(head) = load_record(&transaction, record, None)? else {
+                for row in &rows {
+                    outcome.refused.push((
+                        row.seq,
+                        record.clone(),
+                        "record no longer exists".to_string(),
+                    ));
+                }
+                continue;
+            };
+            if state_fingerprint(&head.state) != last.to_fingerprint {
+                for row in &rows {
+                    outcome.refused.push((
+                        row.seq,
+                        record.clone(),
+                        format!(
+                            "{record} changed since the run (now version {}); use ck restore",
+                            head.version
+                        ),
+                    ));
+                }
+                continue;
+            }
+
+            let mut first = rows.len() - 1;
+            while first > 0
+                && rows[first].from_fingerprint.as_deref()
+                    == Some(rows[first - 1].to_fingerprint.as_str())
+            {
+                first -= 1;
+            }
+            for row in &rows[..first] {
+                let version = rows[first].from_version.unwrap_or_default();
+                outcome.refused.push((
+                    row.seq,
+                    record.clone(),
+                    format!(
+                        "version {version} was written between change {} and change {}; use ck restore",
+                        row.seq, rows[first].seq
+                    ),
+                ));
+            }
+            let tail = &rows[first..];
+            let base = tail[0];
+            let restore = match base.from_version {
+                Some(version) => {
+                    let Some(previous) = load_record(&transaction, record, Some(version))? else {
+                        outcome.refused.push((
+                            base.seq,
+                            record.clone(),
+                            format!("version {version} of {record} was replaced"),
+                        ));
+                        continue;
+                    };
+                    let previous_fingerprint = state_fingerprint(&previous.state);
+                    if base.from_fingerprint.as_deref() != Some(previous_fingerprint.as_str()) {
+                        outcome.refused.push((
+                            base.seq,
+                            record.clone(),
+                            format!("version {version} of {record} was replaced"),
+                        ));
+                        continue;
+                    }
+                    previous.state
+                }
+                None => {
+                    let mut state = head.state.clone();
+                    state.status = Status::Archived;
+                    state
+                }
+            };
+            let head_version = head.version;
+            let written = write_version_tx(
+                &transaction,
+                record,
+                head_version,
+                restore,
+                &Change {
+                    action: Action::Revert,
+                    device: Some(device.to_string()),
+                    restored_from: base.from_version,
+                },
+                now,
+            )?;
+            if !written {
+                outcome.refused.push((
+                    base.seq,
+                    record.clone(),
+                    format!("{record} is already in the reverted state; use ck restore"),
+                ));
+                continue;
+            }
+            let new_version = head_version + 1;
+            for row in tail {
+                transaction.execute(
+                    "UPDATE consolidation_changes SET reverted_at = ?3, reverted_version = ?4,
+                     reverted_by = ?5 WHERE run_job = ?1 AND seq = ?2",
+                    params![run, row.seq, now.to_string(), new_version, device],
+                )?;
+                outcome
+                    .reverted
+                    .push((row.seq, record.clone(), new_version));
+            }
+        }
+
+        // Open checks that this run queued for a reverted record are cancelled,
+        // so a worker still holding one gets `lease_lost` (D16).
+        for record in &reverted_records {
+            transaction.execute(
+                "UPDATE jobs SET state = 'done', lease = NULL, lease_expires_at = NULL,
+                 worker = NULL, finished_at = ?2, updated_at = ?2,
+                 stats = json_object('run', ?3, 'outcome', 'cancelled')
+                 WHERE job_type = 'repo_check' AND state <> 'done' AND record_id = ?1
+                   AND json_extract(progress, '$.run') = ?3",
+                params![record, now.to_string(), run],
+            )?;
+        }
+
+        transaction.commit()?;
+
+        Ok(outcome)
+    }
 }
 
 pub(crate) fn submit_consolidation(

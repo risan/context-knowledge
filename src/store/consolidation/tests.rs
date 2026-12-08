@@ -2283,3 +2283,302 @@ fn open_consolidation_and_repo_checks_are_unique() {
     assert!(second.is_err());
     insert_job(&store, "repo_check", "done", Some("0123456789"));
 }
+
+fn run_ac1(store: &mut Store, now: Timestamp) -> i64 {
+    let (run, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, now)
+        .unwrap();
+    drive(store, now, &|step| match step.step.as_str() {
+        "review" => ac1_review(&step.prompt),
+        "expand" | "answer" => "{}".to_string(),
+        other => panic!("unexpected step {other}"),
+    });
+
+    run
+}
+
+fn all_titles() -> Vec<&'static str> {
+    vec![
+        "Deploy cadence",
+        "Deploy cadence weekly",
+        "API port is 8080",
+        "API port is 7878",
+        "Q3 freeze",
+        "Old build flag",
+        "Release notes go to the wiki",
+        "Release process",
+    ]
+}
+
+#[test]
+fn revert_run_restores_every_prior_version() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let before: BTreeMap<String, (RecordState, i64)> = all_titles()
+        .into_iter()
+        .filter_map(|title| {
+            store
+                .conn
+                .query_row("SELECT id FROM records WHERE title = ?1", [title], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+                .unwrap()
+                .and_then(|id| load_record(&store.conn, &id, None).unwrap())
+                .map(|record| (record.id.clone(), (record.state.clone(), record.version)))
+        })
+        .collect();
+    let run = run_ac1(&mut store, now);
+    let created = record_by_title(&store, "Release process");
+    assert!(!before.contains_key(&created.id));
+
+    let outcome = store
+        .revert_consolidation(run, None, "laptop", now)
+        .unwrap();
+    assert_eq!(outcome.refused, Vec::new());
+
+    let changed: Vec<String> = store
+        .consolidation_report(run)
+        .unwrap()
+        .unwrap()
+        .changes
+        .into_iter()
+        .map(|change| change.record)
+        .collect();
+    for (id, (state, _version)) in &before {
+        let head = load_record(&store.conn, id, None).unwrap().unwrap();
+        assert_eq!(&head.state, state, "record {id} was not restored");
+        if changed.contains(id) {
+            let history = versions(&store, id);
+            assert_eq!(history.last().unwrap().1, "revert");
+        }
+    }
+    let created = load_record(&store.conn, &created.id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(created.state.status, Status::Archived);
+    assert_eq!(created.change.action, Action::Revert);
+    assert_eq!(created.change.device.as_deref(), Some("laptop"));
+
+    for change in store.consolidation_report(run).unwrap().unwrap().changes {
+        assert!(
+            change.reverted.is_some(),
+            "change {} is not reverted",
+            change.seq
+        );
+    }
+}
+
+#[test]
+fn revert_one_change() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let run = run_ac1(&mut store, now);
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let freeze = record_by_title(&store, "Q3 freeze");
+    let change = report
+        .changes
+        .iter()
+        .find(|change| change.record == freeze.id)
+        .expect("a change for the expired record");
+    let port = record_by_title(&store, "API port is 8080");
+    let port_before = port.state.clone();
+
+    let outcome = store
+        .revert_consolidation(run, Some(change.seq), "laptop", now)
+        .unwrap();
+
+    assert_eq!(outcome.reverted.len(), 1);
+    let freeze = load_record(&store.conn, &freeze.id, None).unwrap().unwrap();
+    assert_eq!(freeze.state.status, Status::Unverified);
+    let port = load_record(&store.conn, &port.id, None).unwrap().unwrap();
+    assert_eq!(port.state, port_before);
+}
+
+#[test]
+fn revert_refuses_a_record_changed_since_the_run() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let run = run_ac1(&mut store, now);
+    let a = record_by_title(&store, "Deploy cadence");
+    let mut content = a.state.content.clone();
+    content.body = "changed after the run".to_string();
+    store
+        .write_version(
+            &a.id,
+            a.version,
+            RecordState {
+                content,
+                ..a.state.clone()
+            },
+            &Change {
+                action: Action::Edit,
+                device: Some("laptop".to_string()),
+                restored_from: None,
+            },
+        )
+        .unwrap();
+
+    let outcome = store
+        .revert_consolidation(run, None, "laptop", now)
+        .unwrap();
+
+    assert!(outcome.refused.iter().any(|(_, record, reason)| {
+        *record == a.id && reason.contains("changed since the run")
+    }));
+    assert!(
+        !outcome.reverted.is_empty(),
+        "the other records are still reverted"
+    );
+    let a = load_record(&store.conn, &a.id, None).unwrap().unwrap();
+    assert_eq!(a.state.content.body, "changed after the run");
+    let b = record_by_title(&store, "API port is 8080");
+    assert_eq!(
+        b.state.status,
+        Status::Unverified,
+        "an untouched change was reverted"
+    );
+}
+
+#[test]
+fn revert_after_a_replace_import_is_refused() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let run = run_ac1(&mut store, now);
+    let a = record_by_title(&store, "Deploy cadence");
+    let mut history = store.record_history(&a.id).unwrap().unwrap();
+    let last = history.versions.last_mut().unwrap();
+    let mut content = last.state.content.clone();
+    content.body = "imported replacement".to_string();
+    last.state.content = content;
+    store.import_histories(vec![Ok(history)], true).unwrap();
+    let head = load_record(&store.conn, &a.id, None).unwrap().unwrap();
+
+    let outcome = store
+        .revert_consolidation(run, None, "laptop", now)
+        .unwrap();
+
+    assert!(
+        outcome
+            .refused
+            .iter()
+            .any(|(_, record, reason)| *record == a.id
+                && (reason.contains("was replaced") || reason.contains("changed since the run")))
+    );
+    let after = load_record(&store.conn, &a.id, None).unwrap().unwrap();
+    assert_eq!(after.state, head.state, "a refused revert wrote");
+}
+
+#[test]
+fn revert_twice_is_refused() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let run = run_ac1(&mut store, now);
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let seq = report.changes[0].seq;
+    store
+        .revert_consolidation(run, None, "laptop", now)
+        .unwrap();
+
+    let error = store
+        .revert_consolidation(run, Some(seq), "laptop", now)
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Invalid(_)), "{error:?}");
+
+    let outcome = store
+        .revert_consolidation(run, None, "laptop", now)
+        .unwrap();
+    assert!(
+        !outcome.refused.is_empty(),
+        "a second whole-run revert was accepted"
+    );
+}
+
+#[test]
+fn archived_by_a_run_stays_in_history_search() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    run_ac1(&mut store, now);
+    let d = record_by_title(&store, "Old build flag");
+    assert_eq!(d.state.status, Status::Archived);
+    let current = store
+        .search(&SearchParams {
+            query: "Old build flag".to_string(),
+            repo: None,
+            all_repos: false,
+            history: false,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(current.iter().all(|hit| hit.id != d.id));
+    let history = store
+        .search(&SearchParams {
+            query: "Old build flag".to_string(),
+            repo: None,
+            all_repos: false,
+            history: true,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(history.iter().any(|hit| hit.id == d.id));
+    assert!(versions(&store, &d.id).len() >= 2);
+}
+
+#[test]
+fn a_record_reverted_recently_is_left_alone() {
+    let mut store = Store::open_in_memory().unwrap();
+    ac1_fixture(&mut store);
+    let now = t_run();
+    let run = run_ac1(&mut store, now);
+    let d = record_by_title(&store, "Old build flag");
+    let report = store.consolidation_report(run).unwrap().unwrap();
+    let change = report
+        .changes
+        .iter()
+        .find(|change| change.record == d.id)
+        .unwrap()
+        .seq;
+    store
+        .revert_consolidation(run, Some(change), "laptop", now)
+        .unwrap();
+    assert_eq!(
+        record_by_title(&store, "Old build flag").state.status,
+        Status::Unverified
+    );
+
+    seed_input(&mut store, "again", std::slice::from_ref(&d.id));
+    let sooner = now + Duration::from_secs(24 * 60 * 60);
+    let (second, _) = store
+        .start_consolidation(super::Trigger::Manual, 90, sooner)
+        .unwrap();
+    drive(&mut store, sooner, &|_| "{}".to_string());
+    assert_eq!(
+        record_by_title(&store, "Old build flag").state.status,
+        Status::Unverified
+    );
+    let report = report_of(&store, second);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("reverted recently")),
+        "{:?}",
+        report.notes
+    );
+
+    let later = now + Duration::from_secs(91 * 24 * 60 * 60);
+    store
+        .start_consolidation(super::Trigger::Manual, 90, later)
+        .unwrap();
+    drive(&mut store, later, &|_| "{}".to_string());
+    assert_eq!(
+        record_by_title(&store, "Old build flag").state.status,
+        Status::Archived
+    );
+}
