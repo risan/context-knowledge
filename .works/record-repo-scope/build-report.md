@@ -1,5 +1,7 @@
 # Build report — file each extracted record under the repository it is about
 
+Status: complete
+
 Branch `feat/record-repo-scope`, built from `main @ 06d2154` per the plan.
 Contract: `brief.md`; build order: `plan.md`.
 
@@ -121,10 +123,7 @@ worktree was touched.
   asserts the final lists (equal, contain repo B) but not the extraction
   prompt's `session.repos`; that field ships in S10, so it is asserted by the
   S10 prompt/jobs tests and the S13 end-to-end tests instead.
-- **S10 first budget load.** The claim builds the first budget context from the
-  full offered list rather than `repos = Some(vec![])`. The system text length is
-  the same for every `k`; the full list only makes the first budget smaller
-  (safe), and `offered_prefix` then shortens to the fitting prefix.
+- **S10 first budget load.** None: the claim builds the first budget context with `repos = Some(vec![])` as the plan says (corrected in check; the earlier text of this bullet described the opposite).
 - **S12 coverage.** `final_check_ignores_new_records_of_other_scopes` is not a
   separate test: same-scope candidate filtering is pinned by
   `findings_match_only_records_of_their_scope` and
