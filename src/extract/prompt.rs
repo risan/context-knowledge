@@ -394,7 +394,7 @@ pub fn offered_prefix(
             &covered,
             Some(&span),
         );
-        let total = extract_system(&candidate).chars().count() + json_chars(&prompt);
+        let total = extract_system(&candidate).chars().count() + prompt.chars().count();
         if total <= max_input_chars {
             return k;
         }
@@ -1005,7 +1005,37 @@ mod tests {
             &covered,
             Some(&span),
         );
-        let total = extract_system(&offered).chars().count() + json_chars(&prompt);
+        let total = extract_system(&offered).chars().count() + prompt.chars().count();
+        assert!(total <= 32_000, "{total}");
+    }
+
+    #[test]
+    fn offered_prefix_keeps_all_choices_when_escaped_turns_fill_the_budget() {
+        let repos: Vec<String> = (0..20)
+            .map(|index| format!("github.com/acme/repo-{index:02}"))
+            .collect();
+        let session = offered_session(repos);
+        let turns: Vec<PartTurn> = (0..40)
+            .map(|index| PartTurn {
+                text: "\"\n".repeat(1_500),
+                ..plain_turn(index, 0)
+            })
+            .collect();
+
+        let k = offered_prefix(&session, None, &[], &turns, 0, 32_000);
+
+        assert_eq!(k, 20);
+        let context = extract_context(&session, None, &[], 32_000);
+        let span = plan_part(&turns, 0, context.budget);
+        assert!(span.end - span.first > 1, "the part must fill the budget");
+        let prompt = extract_prompt(
+            &session,
+            None,
+            &context.already_extracted,
+            &covered_turns(&turns, &span),
+            Some(&span),
+        );
+        let total = extract_system(&session).chars().count() + prompt.chars().count();
         assert!(total <= 32_000, "{total}");
     }
 
@@ -1033,7 +1063,7 @@ mod tests {
                 &covered,
                 Some(&span),
             );
-            extract_system(&offered).chars().count() + json_chars(&prompt)
+            extract_system(&offered).chars().count() + prompt.chars().count()
         };
         assert!(rendered(k) <= 32_000);
         assert!(rendered(k + 1) > 32_000);

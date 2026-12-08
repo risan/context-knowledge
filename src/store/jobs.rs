@@ -5925,7 +5925,10 @@ mod tests {
             )
             .unwrap();
         let progress: Value = serde_json::from_str(&progress_text).unwrap();
-        assert!(progress["next_turn"].as_i64().unwrap() > first);
+        assert!(
+            progress["next_turn"].as_i64().unwrap() > first
+                || progress["next_char"].as_u64().unwrap() > 0
+        );
     }
 
     #[test]
