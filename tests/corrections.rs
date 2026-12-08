@@ -149,6 +149,39 @@ fn flag_queues_a_correction_that_the_builtin_worker_applies_unverified() {
 }
 
 #[test]
+fn correction_applies_while_the_embedding_model_is_ready() {
+    let fake = FakeProvider::start();
+    fake.on_with(CORRECT_MARKER, |user| {
+        answer_for(
+            user,
+            |_, _| "The ck server listens on port 8080.".to_string(),
+            None,
+            false,
+            None,
+        )
+    });
+    // Claims and submits then run under the prepared-passage guard (strict lookups).
+    let extra = common::embedding::test_hash_config(&[]);
+    let server = TestServer::start_with_config(&deepseek_config(&fake, &extra));
+    let id = seed(&server);
+    common::embedding::wait_embedded(&server);
+
+    let output = flag(&server, &id, NOTE);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_until(20, "the correction to apply", || {
+        server.store().get_record(&id).unwrap().unwrap().version == 2
+    });
+
+    let view = json_of(&server.ck(server.root(), &["get", &id, "--json"]));
+    assert_eq!(view["body"], "The ck server listens on port 8080.");
+    assert_eq!(view["updated_by"]["action"], "correct");
+}
+
+#[test]
 fn flag_without_a_token_is_refused_and_queues_nothing() {
     let fake = FakeProvider::start();
     let server = TestServer::start_with_config(&deepseek_config(&fake, ""));

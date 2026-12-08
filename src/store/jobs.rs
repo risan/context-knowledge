@@ -1788,6 +1788,10 @@ impl Store {
         let Some(row) = load_job(&self.conn, job)? else {
             return Ok(Vec::new());
         };
+        // Only extraction progress holds findings; a correction embeds nothing.
+        if row.job_type != "extraction" {
+            return Ok(Vec::new());
+        }
         let progress = progress_of(&row)?;
 
         Ok(progress
@@ -1808,7 +1812,10 @@ impl Store {
         let Some(row) = load_job(&self.conn, job)? else {
             return Ok(Vec::new());
         };
-        if row.state != JobState::Running || row.lease.as_deref() != Some(lease) {
+        if row.job_type != "extraction"
+            || row.state != JobState::Running
+            || row.lease.as_deref() != Some(lease)
+        {
             return Ok(Vec::new());
         }
         let progress = progress_of(&row)?;
