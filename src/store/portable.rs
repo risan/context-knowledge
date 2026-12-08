@@ -250,8 +250,8 @@ fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         progress.rejudges = 0;
         progress.retarget.clear();
 
-        let scope = session_scope(transaction, session_seq)?;
-        crate::store::jobs::decide(transaction, None, &mut progress, &scope)?;
+        let _ = session_seq;
+        crate::store::jobs::decide(transaction, None, &mut progress)?;
 
         let text = serde_json::to_string(&progress)
             .map_err(|error| StoreError::Data(format!("cannot serialize progress: {error}")))?;
@@ -264,18 +264,6 @@ fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn session_scope(conn: &Connection, session_seq: Option<i64>) -> Result<String, StoreError> {
-    let Some(seq) = session_seq else {
-        return Ok("global".to_string());
-    };
-    let repo: Option<Option<String>> = conn
-        .query_row("SELECT repo FROM sessions WHERE seq = ?1", [seq], |row| {
-            row.get(0)
-        })
-        .optional()?;
-
-    Ok(repo.flatten().unwrap_or_else(|| "global".to_string()))
-}
 
 #[cfg(test)]
 mod tests {
