@@ -233,6 +233,7 @@ fn shell_value_candidates(command: &str) -> Vec<String> {
 /// nothing. This is a heuristic: a quoted search pattern that looks like a
 /// path counts too.
 fn quoted_path_candidates(text: &str) -> Vec<String> {
+    let text = without_patch_bodies(text);
     let mut candidates = Vec::new();
     let mut open: Option<(char, String)> = None;
     let mut characters = text.chars();
@@ -266,6 +267,34 @@ fn quoted_path_candidates(text: &str) -> Vec<String> {
     }
 
     candidates
+}
+
+/// The text with every embedded `*** Begin Patch` ... `*** End Patch` body cut
+/// out (an unclosed patch runs to the end), each cut leaving a line break: the
+/// code a patch writes is not a place the session touched.
+fn without_patch_bodies(text: &str) -> std::borrow::Cow<'_, str> {
+    const BEGIN: &str = "*** Begin Patch";
+    const END: &str = "*** End Patch";
+    if !text.contains(BEGIN) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find(BEGIN) {
+        kept.push_str(&rest[..begin]);
+        kept.push('\n');
+        let body = &rest[begin + BEGIN.len()..];
+        match body.find(END) {
+            Some(end) => rest = &body[end + END.len()..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    kept.push_str(rest);
+
+    std::borrow::Cow::Owned(kept)
 }
 
 /// Splits a shell command with a conservative lexer: whitespace separation,
@@ -585,6 +614,28 @@ mod tests {
         assert_eq!(
             custom_candidates(Some("apply_patch"), &json!(patch)),
             strings(&["src/x.rs"])
+        );
+    }
+
+    #[test]
+    fn embedded_patch_bodies_are_not_scanned_for_literals() {
+        let script = "tools.apply_patch(`*** Begin Patch\n*** Update File: src/config.rs\n+const P: &str = \"/abs/evil\";\n*** End Patch`);\nread('/abs/kept');";
+
+        assert_eq!(
+            input_candidates(&json!({"script": script})),
+            strings(&["/abs/kept"])
+        );
+        // The shell lexer keeps its own behavior; only the literal scan skips the body.
+        assert_eq!(
+            quoted_path_candidates(&format!("apply_patch <<'EOF'\n{script}\nEOF")),
+            strings(&["/abs/kept"])
+        );
+        // An unclosed patch runs to the end; text before it still counts.
+        assert_eq!(
+            input_candidates(
+                &json!({"script": "read('/abs/kept'); p(\"*** Begin Patch\n+x(\\\"/abs/evil\\\")\""})
+            ),
+            strings(&["/abs/kept"])
         );
     }
 

@@ -3298,6 +3298,70 @@ fn quoted_paths_keep_the_list_at_twenty_and_the_ranking() {
     }
 }
 
+#[test]
+fn a_quoted_repo_found_after_a_full_list_is_stored_leaves_the_outgoing_list_at_twenty() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let start = ts("2026-12-01T10:00:00Z");
+    let own = home.repo("code/r00", "git@github.com:acme/r00.git");
+    for index in 1..=21 {
+        home.repo(
+            &format!("code/r{index:02}"),
+            &format!("git@github.com:acme/r{index:02}.git"),
+        );
+    }
+    let root = home.home().display().to_string();
+    let cwd = own.to_str().unwrap().to_string();
+
+    let codex = codex_session(home.home(), &cwd, "codex-1", start, &[], None, None);
+    for index in 1..=19 {
+        codex_function_call(
+            &codex,
+            json!({"path": format!("{root}/code/r{index:02}/f")}),
+        );
+    }
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let mut stored = vec![identity("r00")];
+    stored.extend((1..=19).map(|index| identity(&format!("r{index:02}"))));
+    assert_eq!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Codex, "codex-1")
+            .unwrap(),
+        stored
+    );
+
+    codex_script(&codex, &format!("read(\"{root}/code/r21/f\");"));
+    codex_script(&codex, &format!("read('{root}/code/r21/g');"));
+    let proxy = RecordingProxy::start(server.url());
+    let output = ck_via(
+        &home,
+        &proxy.url(),
+        server.token(),
+        &["collect", "--history"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+
+    let mut outgoing = vec![identity("r00"), identity("r21")];
+    outgoing.extend((1..=18).map(|index| identity(&format!("r{index:02}"))));
+    assert_eq!(outgoing.len(), 20);
+    let bodies = proxy.bodies("/api/v1/sessions");
+    assert!(!bodies.is_empty());
+    for body in &bodies {
+        assert_eq!(body["touched_repos"], json!(outgoing), "{body}");
+    }
+    // The server keeps what it stored first and appends the new repository.
+    stored.push(identity("r21"));
+    assert_eq!(
+        server
+            .store()
+            .touched_repos(ck::model::Harness::Codex, "codex-1")
+            .unwrap(),
+        stored
+    );
+}
+
 /// Puts the client state back as a client with the earlier detection rules
 /// left it: the old key, and no count for the repositories the new rules find.
 fn restore_old_detection(home: &CollectHome, server: &TestServer, found_later: &[&str]) {
