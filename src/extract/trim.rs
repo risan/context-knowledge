@@ -1,7 +1,9 @@
-//! Shortened tool results for extract prompts (`[jobs] tool_result_keep`).
-//! Only the prompt changes: stored turns and quote checks use the full text.
+//! Tool results in extract prompts (`[jobs] tool_result_keep`): sent whole,
+//! cut to their start and end around a marker, or left out as a marker. Only
+//! the prompt changes: stored turns and quote checks use the full text.
 
 use crate::collect::privacy::MAX_TURN_BYTES;
+use crate::config::ToolResults;
 use crate::extract::PartTurn;
 use crate::model::Author;
 
@@ -37,8 +39,13 @@ pub fn continues_split(previous: &PartTurn, turn: &PartTurn) -> bool {
         && previous.text.len() + first.len_utf8() > MAX_TURN_BYTES
 }
 
+/// The note that stands in for `chars` chars of tool output.
+pub fn left_out_note(chars: usize) -> String {
+    format!("[ck: {chars} chars of tool output left out]")
+}
+
 pub fn marker(left_out: usize) -> String {
-    format!("\n[ck: {left_out} chars of tool output left out]\n")
+    format!("\n{}\n", left_out_note(left_out))
 }
 
 /// The first and last `keep` chars of `text` around a marker, when `text` is
@@ -79,27 +86,33 @@ pub fn class_after(previous: Option<(&PartTurn, bool)>, turn: &PartTurn) -> bool
     }
 }
 
-/// Sets `shown` on the tool results among consecutive stored `turns` that are
-/// long enough to cut. `before` is the class `turns[0]` takes when it
+/// Sets `shown` on the tool results among consecutive stored `turns` that
+/// `tool_results` changes. `before` is the class `turns[0]` takes when it
 /// continues a split turn stored before the slice.
-pub fn mark_shown(turns: &mut [PartTurn], before: Option<bool>, keep: usize) {
+pub fn mark_shown(turns: &mut [PartTurn], before: Option<bool>, tool_results: ToolResults) {
     let mut previous_call = false;
     for index in 0..turns.len() {
         let call = match index {
             0 => before.unwrap_or_else(|| is_call(&turns[0].text)),
             _ => class_after(Some((&turns[index - 1], previous_call)), &turns[index]),
         };
-        set_shown(&mut turns[index], call, keep);
+        set_shown(&mut turns[index], call, tool_results);
         previous_call = call;
     }
 }
 
-/// Cuts `turn` when it is a tool result; user, assistant and call turns stay
-/// whole.
-pub fn set_shown(turn: &mut PartTurn, call: bool, keep: usize) {
-    if turn.author == Author::Tool && !call {
-        turn.shown = cut_tool_result(&turn.text, keep);
+/// Cuts `turn`, or replaces it with a note, when it is a tool result; user,
+/// assistant and call turns stay whole.
+pub fn set_shown(turn: &mut PartTurn, call: bool, tool_results: ToolResults) {
+    if turn.author != Author::Tool || call {
+        return;
     }
+
+    turn.shown = match tool_results {
+        ToolResults::Whole => None,
+        ToolResults::Cut(keep) => cut_tool_result(&turn.text, keep),
+        ToolResults::LeftOut => Some(left_out_note(turn.text.chars().count())),
+    };
 }
 
 #[cfg(test)]
@@ -200,7 +213,7 @@ mod tests {
 
         assert!(continues_split(&first, &second));
         let mut turns = vec![first.clone(), second.clone()];
-        mark_shown(&mut turns, None, 1_000);
+        mark_shown(&mut turns, None, ToolResults::Cut(1_000));
         assert_eq!(turns[0].shown, None);
         assert_eq!(turns[1].shown, None);
 
@@ -217,13 +230,13 @@ mod tests {
         let other_time = turn(1, Author::Tool, "2026-12-01T10:00:01Z", "b".repeat(5_000));
         assert!(!continues_split(&first, &other_time));
         let mut turns = vec![first, other_time];
-        mark_shown(&mut turns, None, 1_000);
+        mark_shown(&mut turns, None, ToolResults::Cut(1_000));
         assert!(turns[1].shown.is_some());
 
         let mut alone = vec![second];
-        mark_shown(&mut alone, Some(true), 1_000);
+        mark_shown(&mut alone, Some(true), ToolResults::Cut(1_000));
         assert_eq!(alone[0].shown, None);
-        mark_shown(&mut alone, None, 1_000);
+        mark_shown(&mut alone, None, ToolResults::Cut(1_000));
         assert!(alone[0].shown.is_some());
     }
 
@@ -236,10 +249,73 @@ mod tests {
             turn(2, Author::Tool, at, "t".repeat(50_000)),
         ];
 
-        mark_shown(&mut turns, None, 1_000);
+        mark_shown(&mut turns, None, ToolResults::Cut(1_000));
 
         assert_eq!(turns[0].shown, None);
         assert_eq!(turns[1].shown, None);
         assert!(turns[2].shown.is_some());
+    }
+
+    #[test]
+    fn left_out_results_become_markers() {
+        let at = "2026-12-01T10:00:00Z";
+        let mut turns = vec![
+            turn(0, Author::User, at, "u".repeat(5_000)),
+            turn(1, Author::Assistant, at, "a".repeat(5_000)),
+            turn(2, Author::Tool, at, "Bash {\"command\":\"ls\"}".to_string()),
+            turn(3, Author::Tool, at, "a.txt".to_string()),
+            turn(4, Author::Tool, at, "Error [E0425]: x".to_string()),
+            turn(5, Author::Tool, at, "Bash".to_string()),
+            turn(6, Author::Tool, at, String::new()),
+        ];
+
+        mark_shown(&mut turns, None, ToolResults::LeftOut);
+
+        let shown: Vec<Option<&str>> = turns.iter().map(|turn| turn.shown.as_deref()).collect();
+        assert_eq!(
+            shown,
+            vec![
+                None,
+                None,
+                None,
+                Some("[ck: 5 chars of tool output left out]"),
+                None,
+                Some("[ck: 4 chars of tool output left out]"),
+                Some("[ck: 0 chars of tool output left out]"),
+            ]
+        );
+        assert_eq!(left_out_note(5), "[ck: 5 chars of tool output left out]");
+    }
+
+    #[test]
+    fn split_results_are_left_out_piece_by_piece() {
+        let at = "2026-12-01T10:00:00Z";
+        let result_head = turn(0, Author::Tool, at, "r".repeat(65_535));
+        let continuation = turn(1, Author::Tool, at, format!("é{}", "b".repeat(5_000)));
+        assert!(continues_split(&result_head, &continuation));
+        let mut turns = vec![result_head, continuation.clone()];
+        mark_shown(&mut turns, None, ToolResults::LeftOut);
+        assert_eq!(
+            turns[0].shown.as_deref(),
+            Some("[ck: 65535 chars of tool output left out]")
+        );
+        assert_eq!(
+            turns[1].shown.as_deref(),
+            Some("[ck: 5001 chars of tool output left out]")
+        );
+
+        let call_head = format!("Write {{\"content\":\"{}", "a".repeat(65_535 - 18));
+        assert_eq!(call_head.len(), 65_535);
+        let mut turns = vec![turn(0, Author::Tool, at, call_head), continuation.clone()];
+        mark_shown(&mut turns, None, ToolResults::LeftOut);
+        assert_eq!(turns[0].shown, None);
+        assert_eq!(turns[1].shown, None);
+
+        let mut alone = vec![continuation];
+        mark_shown(&mut alone, Some(false), ToolResults::LeftOut);
+        assert_eq!(
+            alone[0].shown.as_deref(),
+            Some("[ck: 5001 chars of tool output left out]")
+        );
     }
 }

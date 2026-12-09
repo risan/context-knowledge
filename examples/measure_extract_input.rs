@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ck::api::ProviderOffer;
-use ck::config::JobSettings;
+use ck::config::{JobSettings, ToolResults};
 use ck::store::Store;
 use jiff::Timestamp;
 use rusqlite::{Connection, params_from_iter};
@@ -167,9 +167,14 @@ fn settings(keep: usize) -> Result<JobSettings, String> {
         return Err("--keep must be 0 or 500 to 20000, as [jobs] tool_result_keep".to_string());
     }
 
+    let tool_results = match keep {
+        0 => ToolResults::Whole,
+        keep => ToolResults::Cut(keep),
+    };
+
     Ok(JobSettings {
         settle_minutes: 0,
-        tool_result_keep: keep,
+        tool_results,
         ..JobSettings::default()
     })
 }

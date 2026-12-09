@@ -8,7 +8,7 @@ use crate::api::{
     ClaimedStep, FailureKind, FindingCounts, JobCounts, JobState, JobView, JobsStatus,
     MAX_TOUCHED_REPOS, ProviderOffer, StepFailure, StepOutcome, StepResult, TokenUsage,
 };
-use crate::config::JobSettings;
+use crate::config::{JobSettings, ToolResults};
 use crate::embedding::{Semantic, record_text};
 use crate::extract::merge::{self, MergePlan, RecordRef};
 use crate::extract::output::{default_scope, parse_extract_offered, parse_judge};
@@ -365,8 +365,8 @@ fn inherited_class(
 
 /// Reads the session range only as far as the next part needs it: one turn
 /// while a piece is in progress, else whole turns while they fit the budget.
-/// With `keep` > 0, tool results get `shown` cut to `keep` chars at each end,
-/// so the budget walk counts what is sent.
+/// Unless results are sent whole, tool results get `shown` (cut, or a
+/// left-out note), so the budget walk counts what is sent.
 fn load_claim_turns(
     conn: &Connection,
     session_seq: i64,
@@ -374,7 +374,7 @@ fn load_claim_turns(
     to: i64,
     next_char: usize,
     budget: usize,
-    keep: usize,
+    tool_results: ToolResults,
 ) -> Result<Vec<PartTurn>, StoreError> {
     let mut statement = conn.prepare(
         "SELECT seq, author, at, text FROM session_turns
@@ -396,7 +396,7 @@ fn load_claim_turns(
         let mut turn = turn_from_row(row?)?;
         // A piece in progress finishes over the full text (R2), so it is
         // never cut.
-        if keep > 0 && next_char == 0 {
+        if tool_results != ToolResults::Whole && next_char == 0 {
             let call = match turns.last() {
                 Some(previous) => trim::class_after(Some((previous, previous_call)), &turn),
                 None => match inherited_class(conn, session_seq, &turn)? {
@@ -404,7 +404,7 @@ fn load_claim_turns(
                     None => trim::is_call(&turn.text),
                 },
             };
-            trim::set_shown(&mut turn, call, keep);
+            trim::set_shown(&mut turn, call, tool_results);
             previous_call = call;
         }
         if turns.is_empty() {
@@ -1251,7 +1251,7 @@ fn claim_attempt(
                 repo: session.repo.clone(),
                 repos: offered.clone(),
                 started_at: session.started_at,
-                tool_result_keep: settings.tool_result_keep,
+                tool_results: settings.tool_results,
             };
             let previous = match progress.summary.clone() {
                 Some(summary) => Some(summary),
@@ -1275,7 +1275,7 @@ fn claim_attempt(
                 to_turn,
                 progress.next_char,
                 context.budget,
-                settings.tool_result_keep,
+                settings.tool_results,
             )?;
             if let Some(shrink) = &progress.shrink
                 && progress.next_turn < shrink.until_turn
@@ -2410,9 +2410,11 @@ mod tests {
 
     use super::*;
     use crate::api::{ClaimedStep, JobState, ProviderOffer, StepOutcome};
-    use crate::config::JobSettings;
+    use crate::config::{JobSettings, ToolResults};
     use crate::embedding::Semantic;
-    use crate::extract::prompt::{EXTRACT_SYSTEM, JUDGE_SYSTEM};
+    use crate::extract::prompt::{
+        EXTRACT_OMIT_RULES, EXTRACT_SYSTEM, EXTRACT_TRIM_RULES, JUDGE_SYSTEM,
+    };
     use crate::model::{Author, Harness, RecordContent, RecordState, Source, Turn};
     use crate::store::Store;
     use crate::store::schema;
@@ -2443,7 +2445,7 @@ mod tests {
             step_timeout_secs: 60,
             routes: BTreeMap::new(),
             workers: 4,
-            tool_result_keep: 0,
+            tool_results: ToolResults::Whole,
             subagents: false,
         }
     }
@@ -3578,7 +3580,7 @@ mod tests {
             repo: None,
             repos: None,
             started_at: at(T1),
-            tool_result_keep: 0,
+            tool_results: ToolResults::Whole,
         };
         let base = crate::extract::prompt::extract_prompt(&session_prompt, None, &[], &[], None);
         let budget =
@@ -9530,8 +9532,13 @@ mod tests {
     }
 
     fn keep_settings(keep: usize) -> JobSettings {
+        let tool_results = match keep {
+            0 => ToolResults::Whole,
+            keep => ToolResults::Cut(keep),
+        };
+
         JobSettings {
-            tool_result_keep: keep,
+            tool_results,
             ..settings()
         }
     }
@@ -9740,6 +9747,71 @@ mod tests {
         );
     }
 
+    fn left_out_settings() -> JobSettings {
+        JobSettings {
+            tool_results: ToolResults::LeftOut,
+            ..settings()
+        }
+    }
+
+    #[test]
+    fn tool_results_are_left_out_in_the_extract_prompt() {
+        let mut store = Store::open_in_memory().unwrap();
+        let call = format!("Write {{\"content\":\"{}\"}}", "w".repeat(49_980));
+        assert_eq!(call.chars().count(), 50_000);
+        let result = "x".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                user("Write the notes file."),
+                tool_at(&call),
+                tool_at(&result),
+                tool_at("ok"),
+                assistant("The notes file is written."),
+            ],
+        );
+        let settings = left_out_settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let texts: Vec<Value> = prompt_turns(&step)
+            .iter()
+            .map(|turn| turn["text"].clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                json!("Write the notes file."),
+                json!(call),
+                json!("[ck: 50000 chars of tool output left out]"),
+                json!("[ck: 2 chars of tool output left out]"),
+                json!("The notes file is written."),
+            ]
+        );
+        assert!(step.system.contains(EXTRACT_OMIT_RULES));
+        assert!(!step.system.contains(EXTRACT_TRIM_RULES));
+
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "Notes are long",
+                "The notes file holds many x characters.",
+                json!([quote_json(2, "xxxxxxxxxx", false)])
+            )]),
+        );
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Done);
+        let stats = job_stats(&store, step.job);
+        assert_eq!(stats["findings"], json!(1));
+        assert_eq!(stats["rejected"], json!(0));
+    }
+
     #[test]
     fn zero_keep_claim_prompt_is_today() {
         let mut store = Store::open_in_memory().unwrap();
@@ -9761,7 +9833,7 @@ mod tests {
             repo: None,
             repos: None,
             started_at: at(T1),
-            tool_result_keep: 0,
+            tool_results: ToolResults::Whole,
         };
         let turns = vec![
             PartTurn {

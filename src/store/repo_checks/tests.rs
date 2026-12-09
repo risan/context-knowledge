@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::api::ProviderOffer;
 use crate::checks::RepoCheckSpec;
-use crate::config::JobSettings;
+use crate::config::{JobSettings, ToolResults};
 use crate::model::{Action, Author, Change, Quote, RecordContent, RecordState, Source, Status};
 use crate::store::records::load_record;
 use crate::store::{Store, StoreError};
@@ -25,7 +25,7 @@ fn settings() -> JobSettings {
         step_timeout_secs: 60,
         routes: BTreeMap::new(),
         workers: 4,
-        tool_result_keep: 0,
+        tool_results: ToolResults::Whole,
         subagents: false,
     }
 }
