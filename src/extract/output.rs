@@ -57,7 +57,6 @@ struct RawQuote {
 
 #[derive(Deserialize)]
 struct RawDecision {
-    finding: usize,
     relation: String,
     #[serde(default)]
     record: Option<String>,
@@ -296,78 +295,66 @@ fn parse_extract_inner(
 
 pub fn parse_judge(text: &str, batch: &[Listed]) -> Result<Vec<(usize, Decision)>, String> {
     let object = json_object_of(text)?;
-    let decisions = object
-        .get("decisions")
-        .ok_or_else(|| "invalid judge output: no decisions array".to_string())?;
-    let decisions: Vec<RawDecision> = serde_json::from_value(decisions.clone())
-        .map_err(|error| format!("invalid judge output: {error}"))?;
+    let Some(decisions) = object.get("decisions") else {
+        return Err("invalid judge output: no decisions array".to_string());
+    };
+    let Some(entries) = decisions.as_array() else {
+        return Err("invalid judge output: decisions is not an array".to_string());
+    };
 
-    let mut decided: BTreeMap<usize, Decision> = BTreeMap::new();
-    for decision in decisions {
-        let finding = decision.finding;
-        let Some(listed) = batch
-            .iter()
-            .find(|listed| listed.finding == decision.finding)
-        else {
-            return Err(format!(
-                "invalid judge output: finding {} is not listed",
-                decision.finding
-            ));
+    let mut by_finding: BTreeMap<usize, Vec<&Value>> = BTreeMap::new();
+    for entry in entries {
+        let Some(finding) = entry.get("finding").and_then(Value::as_u64) else {
+            continue;
         };
-        if decided.contains_key(&decision.finding) {
-            return Err(format!(
-                "invalid judge output: finding {} has more than one decision",
-                decision.finding
-            ));
+        let Ok(finding) = usize::try_from(finding) else {
+            continue;
+        };
+        if batch.iter().any(|listed| listed.finding == finding) {
+            by_finding.entry(finding).or_default().push(entry);
         }
-
-        let decision = match decision.relation.as_str() {
-            "new" => {
-                if decision.record.is_some() {
-                    return Err(format!(
-                        "invalid judge output: new takes no record for finding {}",
-                        decision.finding
-                    ));
-                }
-                Decision::New
-            }
-            relation @ ("same" | "changed") => {
-                let Some(record) = decision.record else {
-                    return Err(format!(
-                        "invalid judge output: {relation} needs a record for finding {}",
-                        decision.finding
-                    ));
-                };
-                let Some((_, target)) = listed.handles.iter().find(|(handle, _)| handle == &record)
-                else {
-                    return Err(format!(
-                        "invalid judge output: {record} is not a candidate of finding {}",
-                        decision.finding
-                    ));
-                };
-                if relation == "same" {
-                    Decision::Same(target.clone())
-                } else {
-                    Decision::Changed(target.clone())
-                }
-            }
-            other => {
-                return Err(format!("invalid judge output: unknown relation {other:?}"));
-            }
-        };
-        decided.insert(finding, decision);
     }
 
+    let mut decided = Vec::new();
     for listed in batch {
-        if !decided.contains_key(&listed.finding) {
-            return Err(format!(
-                "invalid judge output: no decision for finding {}",
-                listed.finding
-            ));
+        let Some(entries) = by_finding.get(&listed.finding) else {
+            continue;
+        };
+        let [entry] = entries.as_slice() else {
+            continue;
+        };
+        if let Some(decision) = judge_entry(entry, listed) {
+            decided.push((listed.finding, decision));
         }
     }
 
-    Ok(decided.into_iter().collect())
+    Ok(decided)
+}
+
+fn judge_entry(entry: &Value, listed: &Listed) -> Option<Decision> {
+    let raw: RawDecision = serde_json::from_value(entry.clone()).ok()?;
+    match raw.relation.as_str() {
+        "new" => {
+            if raw.record.is_some() {
+                return None;
+            }
+
+            Some(Decision::New)
+        }
+        relation @ ("same" | "changed") => {
+            let record = raw.record?;
+            let (_, target) = listed
+                .handles
+                .iter()
+                .find(|(handle, _)| handle == &record)?;
+            if relation == "same" {
+                Some(Decision::Same(target.clone()))
+            } else {
+                Some(Decision::Changed(target.clone()))
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -693,68 +680,254 @@ mod tests {
                 finding: 0,
                 earlier: Vec::new(),
                 set: vec![("rec0000000".to_string(), 1)],
-                handles: vec![
-                    ("R1".to_string(), Target::Record("rec0000000".to_string())),
-                    ("F3".to_string(), Target::Finding(3)),
-                ],
+                handles: vec![("R1".to_string(), Target::Record("rec0000000".to_string()))],
             },
             Listed {
                 finding: 1,
-                earlier: Vec::new(),
+                earlier: vec![0],
+                set: vec![("rec0000002".to_string(), 2)],
+                handles: vec![
+                    ("R2".to_string(), Target::Record("rec0000002".to_string())),
+                    ("S1".to_string(), Target::Finding(0)),
+                ],
+            },
+            Listed {
+                finding: 2,
+                earlier: vec![0, 1],
                 set: Vec::new(),
-                handles: vec![("R2".to_string(), Target::Record("rec0000002".to_string()))],
+                handles: vec![
+                    ("S2".to_string(), Target::Finding(0)),
+                    ("S3".to_string(), Target::Finding(1)),
+                ],
             },
         ]
     }
 
     #[test]
-    fn judge_output_needs_one_valid_decision_per_finding() {
-        let valid = json!({"decisions": [
-            {"finding": 0, "relation": "same", "record": "R1"},
-            {"finding": 1, "relation": "new", "record": null},
-        ]})
-        .to_string();
+    fn judge_entries_are_checked_one_by_one() {
+        let rec0 = Target::Record("rec0000000".to_string());
+        let same0 = json!({"finding": 0, "relation": "same", "record": "R1"});
+        let new1 = json!({"finding": 1, "relation": "new"});
+        let new2 = json!({"finding": 2, "relation": "new"});
+        type JudgeCase = (Vec<Value>, Vec<(usize, Decision)>);
+        let cases: Vec<JudgeCase> = vec![
+            (
+                vec![json!({"finding": 0, "relation": "same"}), new1.clone()],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "same", "record": null}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "same", "record": "R9"}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "changed", "record": "R2"}),
+                    new2.clone(),
+                ],
+                vec![(2, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 2, "relation": "same", "record": "S1"}),
+                    same0.clone(),
+                ],
+                vec![(0, Decision::Same(rec0.clone()))],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "new", "record": "R1"}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "maybe", "record": "R1"}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": 1, "record": "R1"}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "same", "record": 1}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "new", "record": false}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": "0", "relation": "same", "record": "R1"}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": -1, "relation": "same", "record": "R1"}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0.5, "relation": "same", "record": "R1"}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (vec![json!("x"), new1.clone()], vec![(1, Decision::New)]),
+            (
+                vec![
+                    json!({"finding": 7, "relation": "new"}),
+                    same0.clone(),
+                    new1.clone(),
+                    new2.clone(),
+                ],
+                vec![
+                    (0, Decision::Same(rec0.clone())),
+                    (1, Decision::New),
+                    (2, Decision::New),
+                ],
+            ),
+            (
+                vec![
+                    same0.clone(),
+                    json!({"finding": 0, "relation": 5}),
+                    new1.clone(),
+                ],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![same0.clone(), same0.clone(), new1.clone()],
+                vec![(1, Decision::New)],
+            ),
+            (
+                vec![new1.clone(), new2.clone()],
+                vec![(1, Decision::New), (2, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "new", "record": null}),
+                    new1.clone(),
+                ],
+                vec![(0, Decision::New), (1, Decision::New)],
+            ),
+            (
+                vec![same0.clone(), json!({"finding": 1, "relation": "new"})],
+                vec![(0, Decision::Same(rec0.clone())), (1, Decision::New)],
+            ),
+            (
+                vec![
+                    json!({"finding": 0, "relation": "new", "reason": "no match"}),
+                    new1.clone(),
+                ],
+                vec![(0, Decision::New), (1, Decision::New)],
+            ),
+            (
+                vec![same0.clone(), new1.clone()],
+                vec![(0, Decision::Same(rec0.clone())), (1, Decision::New)],
+            ),
+            (
+                vec![
+                    same0.clone(),
+                    json!({"finding": 2, "relation": "changed", "record": "S3"}),
+                ],
+                vec![
+                    (0, Decision::Same(rec0.clone())),
+                    (2, Decision::Changed(Target::Finding(1))),
+                ],
+            ),
+        ];
+
+        for (entries, expected) in cases {
+            let text = json!({"decisions": entries.clone()}).to_string();
+            let parsed = parse_judge(&text, &batch()).unwrap();
+
+            assert_eq!(parsed, expected, "{entries:?}");
+        }
+    }
+
+    #[test]
+    fn judge_output_without_a_decisions_array_fails() {
+        for text in [
+            "not json",
+            "[1]",
+            "{}",
+            r#"{"decisions": null}"#,
+            r#"{"decisions": {"finding": 0}}"#,
+            r#"{"decisions": 3}"#,
+            r#"{"decisions": "x"}"#,
+        ] {
+            assert!(parse_judge(text, &batch()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn judge_output_in_fences_or_prose_parses() {
+        let valid = r#"{"decisions": [{"finding": 0, "relation": "same", "record": "R1"}, {"finding": 1, "relation": "new"}]}"#;
+        let expected = vec![
+            (0, Decision::Same(Target::Record("rec0000000".to_string()))),
+            (1, Decision::New),
+        ];
+
+        let fenced = format!("```json\n{valid}\n```");
+        assert_eq!(parse_judge(&fenced, &batch()).unwrap(), expected);
+        let prose = format!("Here: {valid} done");
+        assert_eq!(parse_judge(&prose, &batch()).unwrap(), expected);
+    }
+
+    #[test]
+    fn legacy_finding_handle_in_a_saved_batch_resolves() {
+        let legacy = vec![
+            Listed {
+                finding: 0,
+                earlier: Vec::new(),
+                set: Vec::new(),
+                handles: vec![("R1".to_string(), Target::Record("rec0000000".to_string()))],
+            },
+            Listed {
+                finding: 1,
+                earlier: vec![0],
+                set: Vec::new(),
+                handles: vec![("F0".to_string(), Target::Finding(0))],
+            },
+        ];
+        let answer = json!({"decisions": [
+            {"finding": 0, "relation": "new"},
+            {"finding": 1, "relation": "changed", "record": "F0"},
+        ]});
+
         assert_eq!(
-            parse_judge(&valid, &batch()).unwrap(),
+            parse_judge(&answer.to_string(), &legacy).unwrap(),
             vec![
-                (0, Decision::Same(Target::Record("rec0000000".to_string()))),
-                (1, Decision::New),
+                (0, Decision::New),
+                (1, Decision::Changed(Target::Finding(0)))
             ]
         );
-
-        let finding_handle = json!({"decisions": [
-            {"finding": 0, "relation": "changed", "record": "F3"},
-            {"finding": 1, "relation": "new"},
-        ]})
-        .to_string();
-        assert_eq!(
-            parse_judge(&finding_handle, &batch()).unwrap()[0],
-            (0, Decision::Changed(Target::Finding(3)))
-        );
-
-        let broken = [
-            json!({"decisions": [{"finding": 0, "relation": "new", "record": null}]}),
-            json!({"decisions": [
-                {"finding": 0, "relation": "new", "record": null},
-                {"finding": 0, "relation": "new", "record": null},
-            ]}),
-            json!({"decisions": [
-                {"finding": 0, "relation": "same", "record": "R9"},
-                {"finding": 1, "relation": "new", "record": null},
-            ]}),
-            json!({"decisions": [
-                {"finding": 0, "relation": "same", "record": null},
-                {"finding": 1, "relation": "new", "record": null},
-            ]}),
-            json!({"decisions": [
-                {"finding": 0, "relation": "new", "record": null},
-                {"finding": 1, "relation": "new", "record": "R2"},
-            ]}),
-        ];
-        for text in broken {
-            let error = parse_judge(&text.to_string(), &batch()).unwrap_err();
-            assert!(error.starts_with("invalid judge output"), "{error}");
-        }
     }
     #[test]
     fn repo_choice_table() {

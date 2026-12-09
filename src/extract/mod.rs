@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ pub struct Progress {
     pub judged_against: Vec<Option<Vec<(String, i64)>>>,
     /// Per finding: the earlier-finding candidates its decision was made with.
     pub judged_earlier: Vec<Option<Vec<usize>>>,
+    /// Per finding: judge answers that gave it no valid decision.
+    pub judge_invalid: Vec<i64>,
+    /// Findings decided new after repeated invalid judge answers.
+    pub judge_fallbacks: BTreeSet<usize>,
     /// Findings to judge again (D27).
     pub retarget: BTreeMap<usize, Retarget>,
     /// The judge batch of the current claim.
@@ -54,6 +58,7 @@ impl Progress {
     /// Stored progress from before this version has no per-finding entry yet.
     pub fn align_snapshots(&mut self) {
         self.judged_earlier.resize(self.findings.len(), None);
+        self.judge_invalid.resize(self.findings.len(), 0);
     }
 }
 
@@ -110,7 +115,8 @@ pub struct Listed {
     /// Earlier-finding candidates at claim time, before retarget offers.
     #[serde(default)]
     pub earlier: Vec<usize>,
-    /// Handle (`"R1"..` or `"F<j>"`) to the target it names.
+    /// Handle (`"R1"..` or `"S1"..`; batches saved before `S` handles hold
+    /// `"F<j>"`) to the target it names.
     pub handles: Vec<(String, Target)>,
 }
 
