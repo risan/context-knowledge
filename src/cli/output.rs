@@ -392,6 +392,12 @@ pub fn jobs_text(status: &JobsStatus) -> String {
         "tokens: {} input ({} cached), {} output\n",
         status.tokens.input_tokens, status.tokens.cached_input_tokens, status.tokens.output_tokens
     ));
+    for pause in &status.paused_providers {
+        text.push_str(&format!(
+            "provider {} paused: out of credit (HTTP 402); next try at {}\n",
+            pause.provider, pause.next_try_at
+        ));
+    }
     for job in &status.failed {
         let mut line = format!(
             "  failed {} {} {}: {} (attempts {}; ",
@@ -1140,6 +1146,7 @@ mod tests {
                 cached_input_tokens: 1800,
                 output_tokens: 600,
             },
+            paused_providers: Vec::new(),
             pending: vec![pending],
             running: vec![running],
             failed: vec![failed_retry, failed_manual],
@@ -1168,6 +1175,29 @@ mod tests {
             "jobs: 0 pending, 0 running, 0 failed, 0 done; 0 sessions settling\n\
              findings: 0 accepted, 0 rejected (quote not found), 0 invalid\n\
              tokens: 0 input (0 cached), 0 output\n"
+        );
+    }
+
+    #[test]
+    fn jobs_text_prints_a_pause_line() {
+        let status = JobsStatus {
+            paused_providers: vec![crate::api::ProviderPauseView {
+                provider: "fake".to_string(),
+                reason: "out_of_credit".to_string(),
+                since: "2026-12-09T10:00:00Z".parse().unwrap(),
+                next_try_at: "2026-12-09T10:05:00Z".parse().unwrap(),
+            }],
+            ..JobsStatus::default()
+        };
+
+        let text = jobs_text(&status);
+
+        assert!(
+            text.ends_with(
+                "tokens: 0 input (0 cached), 0 output\n\
+                 provider fake paused: out of credit (HTTP 402); next try at 2026-12-09T10:05:00Z\n"
+            ),
+            "{text}"
         );
     }
 

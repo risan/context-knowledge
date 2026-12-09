@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::api::{
-    ClaimedStep, FindingCounts, JobCounts, JobState, JobView, JobsStatus, MAX_TOUCHED_REPOS,
-    ProviderOffer, StepFailure, StepOutcome, StepResult, TokenUsage,
+    ClaimedStep, FailureKind, FindingCounts, JobCounts, JobState, JobView, JobsStatus,
+    MAX_TOUCHED_REPOS, ProviderOffer, StepFailure, StepOutcome, StepResult, TokenUsage,
 };
 use crate::config::JobSettings;
 use crate::embedding::{Semantic, record_text};
@@ -1437,6 +1437,15 @@ impl Store {
     ) -> Result<Option<ClaimedStep>, StoreError> {
         self.job_tick(settings, now)?;
         let semantic = self.semantic.clone();
+        self.pauses.prune(
+            now,
+            SignedDuration::from_secs(2 * settings.step_timeout_secs as i64),
+        );
+        let offers: Vec<ProviderOffer> = offers
+            .iter()
+            .filter(|offer| !self.pauses.is_paused(&offer.name, now))
+            .cloned()
+            .collect();
 
         loop {
             let transaction = self.conn.unchecked_transaction()?;
@@ -1444,14 +1453,18 @@ impl Store {
                 &transaction,
                 semantic.as_deref(),
                 worker,
-                offers,
+                &offers,
                 repos,
                 settings,
                 now,
             )?;
             transaction.commit()?;
             match attempt {
-                ClaimAttempt::Claimed(step) => return Ok(Some(*step)),
+                ClaimAttempt::Claimed(step) => {
+                    self.pauses.record_claim(&step.lease, now);
+
+                    return Ok(Some(*step));
+                }
                 ClaimAttempt::Again => {}
                 ClaimAttempt::None => return Ok(None),
             }
@@ -1483,11 +1496,33 @@ impl Store {
         settings: &JobSettings,
         now: Timestamp,
     ) -> Result<StepOutcome, StoreError> {
+        let (outcome, provider) = self.apply_result(job, result, settings, now)?;
+        let claimed_at = self.pauses.claimed_at(&result.lease);
+        if result.answered == Some(true)
+            && let Some(provider) = provider
+        {
+            self.pauses.answered(&provider, claimed_at);
+        }
+        self.pauses.forget(&result.lease);
+
+        Ok(outcome)
+    }
+
+    /// Applies a result in one transaction; answers the outcome and the
+    /// provider the step was claimed with.
+    fn apply_result(
+        &mut self,
+        job: i64,
+        result: &StepResult,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<(StepOutcome, Option<String>), StoreError> {
         let output = result.output.as_str();
         let transaction = self.conn.unchecked_transaction()?;
         let mut row = load_job(&transaction, job)?
             .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
         check_lease(&row, &result.lease)?;
+        let provider = row.provider.clone();
 
         if row.job_type == "correction" {
             if output.len() > MAX_STEP_OUTPUT {
@@ -1499,13 +1534,13 @@ impl Store {
                 )?;
                 transaction.commit()?;
 
-                return Ok(outcome);
+                return Ok((outcome, provider));
             }
             let outcome =
                 crate::store::corrections::submit_correction(&transaction, job, output, now)?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
         if row.job_type == "repo_check" {
@@ -1513,7 +1548,7 @@ impl Store {
                 crate::store::repo_checks::submit_repo_check(&transaction, &mut row, output, now)?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
         if row.job_type == "consolidation" {
@@ -1526,7 +1561,7 @@ impl Store {
             )?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
         let mut progress = progress_of(&row)?;
@@ -1549,7 +1584,7 @@ impl Store {
             )?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
         let outcome = if row.step == "extract" {
@@ -1582,7 +1617,7 @@ impl Store {
             eprintln!("{line}");
         }
 
-        Ok(outcome)
+        Ok((outcome, provider))
     }
 
     pub fn fail_step(
@@ -1604,6 +1639,9 @@ impl Store {
         self.fail_report(job, &failure, settings, now)
     }
 
+    /// Records a failed step. Out of credit (HTTP 402) is not the job's
+    /// failure: the job goes back to the queue as it was and the provider
+    /// pauses for every claim.
     pub fn fail_report(
         &mut self,
         job: i64,
@@ -1619,10 +1657,47 @@ impl Store {
             let mut progress = progress_of(&row)?;
             record_report(&transaction, &row, &mut progress, failure.usage)?;
         }
-        let outcome = set_failed(&transaction, &mut row, &failure.error, now)?;
+        let out_of_credit = failure.kind == Some(FailureKind::OutOfCredit);
+        let failed = if out_of_credit {
+            transaction.execute(
+                "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
+                 updated_at = ?2 WHERE id = ?1",
+                params![row.id, now.to_string()],
+            )?;
+            None
+        } else {
+            Some(set_failed(&transaction, &mut row, &failure.error, now)?)
+        };
         transaction.commit()?;
 
-        Ok(outcome)
+        let claimed_at = self.pauses.claimed_at(&failure.lease);
+        if let Some(provider) = &row.provider {
+            if out_of_credit {
+                self.pauses.out_of_credit(provider, claimed_at, now);
+            } else if failure.answered == Some(true) {
+                self.pauses.answered(provider, claimed_at);
+            }
+        }
+        self.pauses.forget(&failure.lease);
+        if let Some(outcome) = failed {
+            return Ok(outcome);
+        }
+
+        let provider = row.provider.clone().unwrap_or_else(|| "-".to_string());
+        let next_try = self
+            .pauses
+            .next_try(&provider)
+            .map(|time| time.to_string())
+            .unwrap_or_else(|| "-".to_string());
+
+        Ok(StepOutcome {
+            job: row.id,
+            state: JobState::Pending,
+            step: row.step.clone(),
+            message: format!(
+                "provider {provider} is out of credit (HTTP 402); next try at {next_try}"
+            ),
+        })
     }
 
     pub fn retry_job(&mut self, job: i64, now: Timestamp) -> Result<JobView, StoreError> {
@@ -1752,6 +1827,7 @@ impl Store {
             },
             failure_events,
             tokens,
+            paused_providers: self.pauses.views(),
             pending: Vec::new(),
             running: Vec::new(),
             failed: Vec::new(),
@@ -7864,5 +7940,350 @@ mod tests {
         let status = store.jobs_status(&settings, at(T2)).unwrap();
 
         assert_eq!(status.tokens, tokens(3000, 1800, 600).unwrap());
+    }
+
+    fn out_of_credit(step: &ClaimedStep) -> crate::api::StepFailure {
+        failure_of(
+            step,
+            "provider fake: HTTP 402: Insufficient Balance",
+            None,
+            Some(crate::api::FailureKind::OutOfCredit),
+            Some(false),
+        )
+    }
+
+    fn minutes_after(time: &str, minutes: i64) -> Timestamp {
+        at(time) + SignedDuration::from_mins(minutes)
+    }
+
+    fn assert_out_of_credit_keeps_the_job(store: &mut Store, step: &ClaimedStep) {
+        let before = job_row_of(store, step.job);
+        let progress_before = progress_at(store, step.job);
+        let events = failure_events(store);
+
+        let outcome = store
+            .fail_report(step.job, &out_of_credit(step), &settings(), at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, before.step);
+        assert!(
+            outcome.message.contains("out of credit (HTTP 402)"),
+            "{}",
+            outcome.message
+        );
+        let row = job_row_of(store, step.job);
+        assert_eq!(row.state, JobState::Pending);
+        assert_eq!(row.step, before.step);
+        assert_eq!(row.failures, before.failures);
+        assert_eq!(row.retry_at, before.retry_at);
+        assert_eq!(row.last_error, before.last_error);
+        assert_eq!(row.lease, None);
+        assert_eq!(progress_at(store, step.job), progress_before);
+        assert_eq!(failure_events(store), events);
+    }
+
+    #[test]
+    fn out_of_credit_returns_the_job_to_pending_without_a_failure() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(step.step, "extract");
+        assert_out_of_credit_keeps_the_job(&mut store, &step);
+
+        let mut store = Store::open_in_memory().unwrap();
+        judge_case(&mut store);
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(judge.step, "judge");
+        assert_out_of_credit_keeps_the_job(&mut store, &judge);
+    }
+
+    fn seed_correction(store: &mut Store) {
+        let record = seed_record(
+            store,
+            "ck server port",
+            "port 7878",
+            "global",
+            Status::Unverified,
+            T0,
+        );
+        let request = crate::store::corrections::CorrectionRequest {
+            record: record.id.clone(),
+            base_version: record.version,
+            base_fingerprint: None,
+            marks: crate::correct::MarkRequest::Lines {
+                title: false,
+                lines: vec![1],
+            },
+            note: "this line is wrong".to_string(),
+            origin: crate::correct::Origin::Owner,
+        };
+        store.enqueue_correction(&request, at(T2)).unwrap();
+    }
+
+    #[test]
+    fn paused_provider_is_not_claimed_for_any_job_type() {
+        for correction_route in ["spare", "fake"] {
+            let mut store = Store::open_in_memory().unwrap();
+            seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+            let settings = JobSettings {
+                routes: BTreeMap::from([
+                    ("extraction".to_string(), "fake".to_string()),
+                    ("correction".to_string(), correction_route.to_string()),
+                ]),
+                ..settings()
+            };
+            let both = offers(&[("fake", 150_000), ("spare", 150_000)]);
+            store.job_tick(&settings, at(T2)).unwrap();
+            let step = claim_at(&mut store, &settings, &both, at(T2)).unwrap();
+            store
+                .fail_report(step.job, &out_of_credit(&step), &settings, at(T2))
+                .unwrap();
+            seed_correction(&mut store);
+
+            let during = minutes_after(T2, 4);
+            if correction_route == "spare" {
+                let correction = claim_at(&mut store, &settings, &both, during).unwrap();
+                assert_eq!(correction.job_type, "correction");
+                assert_eq!(correction.provider, "spare");
+            }
+            assert!(claim_at(&mut store, &settings, &both, during).is_none());
+
+            let after = minutes_after(T2, 5);
+            let next = claim_at(&mut store, &settings, &both, after).unwrap();
+            assert_eq!(next.provider, "fake");
+            if correction_route == "spare" {
+                assert_eq!(next.job, step.job);
+            } else {
+                assert_eq!(next.job_type, "correction");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_lease_out_of_credit_changes_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(121))
+            .unwrap();
+        let before = job_row_of(&store, step.job);
+
+        let result = store.fail_report(step.job, &out_of_credit(&step), &settings, at(T2));
+
+        assert!(
+            matches!(result, Err(StoreError::LeaseLost(_))),
+            "{result:?}"
+        );
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.state, before.state);
+        assert_eq!(row.progress, before.progress);
+        assert_eq!(row.updated_at, before.updated_at);
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+        assert!(status.paused_providers.is_empty());
+    }
+
+    fn seed_sessions(store: &mut Store, count: usize) {
+        for index in 0..count {
+            seed_session(
+                store,
+                Harness::Claude,
+                &format!("s{index}"),
+                None,
+                &[user("one")],
+            );
+        }
+    }
+
+    fn next_try(store: &Store) -> Option<Timestamp> {
+        let status = store.jobs_status(&settings(), at(T2)).unwrap();
+
+        status
+            .paused_providers
+            .iter()
+            .find(|view| view.provider == "fake")
+            .map(|view| view.next_try_at)
+    }
+
+    #[test]
+    fn pause_timing_follows_r13() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_sessions(&mut store, 6);
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let early: Vec<ClaimedStep> = (0..4)
+            .map(|_| claim_at(&mut store, &settings, &fake, at(T2)).unwrap())
+            .collect();
+
+        // Three 402s from steps claimed before the pause start it once.
+        for (index, step) in early[..3].iter().enumerate() {
+            let now = minutes_after(T2, 1 + index as i64);
+            store
+                .fail_report(step.job, &out_of_credit(step), &settings, now)
+                .unwrap();
+        }
+        assert_eq!(next_try(&store), Some(minutes_after(T2, 6)));
+        // A late success from a step claimed before the pause keeps it.
+        store
+            .submit_result(
+                early[3].job,
+                &result_of(&early[3], &extract_json("s", json!([])), None),
+                &settings,
+                minutes_after(T2, 4),
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), Some(minutes_after(T2, 6)));
+        assert!(claim_at(&mut store, &settings, &fake, minutes_after(T2, 5)).is_none());
+
+        // Each 402 from a step claimed after the wait waits longer.
+        let mut now = minutes_after(T2, 6);
+        for wait in [10, 20, 40, 60, 60] {
+            let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+            store
+                .fail_report(step.job, &out_of_credit(&step), &settings, now)
+                .unwrap();
+            assert_eq!(
+                next_try(&store),
+                Some(now + SignedDuration::from_mins(wait))
+            );
+            assert!(
+                claim_at(
+                    &mut store,
+                    &settings,
+                    &fake,
+                    now + SignedDuration::from_mins(wait - 1)
+                )
+                .is_none()
+            );
+            now += SignedDuration::from_mins(wait);
+        }
+
+        // A success after the wait clears the pause; the next 402 waits 5 minutes.
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .submit_result(
+                step.job,
+                &result_of(&step, &extract_json("s", json!([])), None),
+                &settings,
+                now,
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), None);
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(step.job, &out_of_credit(&step), &settings, now)
+            .unwrap();
+        assert_eq!(next_try(&store), Some(now + SignedDuration::from_mins(5)));
+
+        // An HTTP 200 with empty content clears it too.
+        now += SignedDuration::from_mins(5);
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(
+                step.job,
+                &failure_of(
+                    &step,
+                    "provider fake: empty response",
+                    None,
+                    None,
+                    Some(true),
+                ),
+                &settings,
+                now,
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), None);
+
+        // A timeout does not.
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(step.job, &out_of_credit(&step), &settings, now)
+            .unwrap();
+        let paused_until = now + SignedDuration::from_mins(5);
+        now = paused_until;
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(
+                step.job,
+                &failure_of(
+                    &step,
+                    "provider fake: timed out after 60 s",
+                    None,
+                    None,
+                    Some(false),
+                ),
+                &settings,
+                now,
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), Some(paused_until));
+    }
+
+    #[test]
+    fn old_worker_402_is_an_ordinary_failure() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let events = failure_events(&store);
+
+        let outcome = store
+            .fail_step(
+                step.job,
+                &step.lease,
+                "provider fake: HTTP 402: Insufficient Balance",
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 1);
+        assert_eq!(row.retry_at.as_deref(), Some("2026-12-02T00:01:00Z"));
+        assert_eq!(failure_events(&store), events + 1);
+        assert_eq!(next_try(&store), None);
+    }
+
+    #[test]
+    fn jobs_status_lists_a_paused_provider() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_sessions(&mut store, 2);
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+        store
+            .fail_report(step.job, &out_of_credit(&step), &settings, at(T2))
+            .unwrap();
+
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+
+        assert_eq!(status.paused_providers.len(), 1);
+        let view = &status.paused_providers[0];
+        assert_eq!(view.provider, "fake");
+        assert_eq!(view.reason, "out_of_credit");
+        assert_eq!(view.since, at(T2));
+        assert_eq!(view.next_try_at, minutes_after(T2, 5));
+
+        let later = minutes_after(T2, 5);
+        let step = claim_at(&mut store, &settings, &fake, later).unwrap();
+        store
+            .submit_result(
+                step.job,
+                &result_of(&step, &extract_json("s", json!([])), None),
+                &settings,
+                later,
+            )
+            .unwrap();
+        let status = store.jobs_status(&settings, later).unwrap();
+        assert!(status.paused_providers.is_empty());
     }
 }

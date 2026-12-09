@@ -744,6 +744,15 @@ pub struct FindingCounts {
     pub invalid: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPauseView {
+    pub provider: String,
+    /// `out_of_credit`: the provider answered HTTP 402.
+    pub reason: String,
+    pub since: Timestamp,
+    pub next_try_at: Timestamp,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JobsStatus {
     pub counts: JobCounts,
@@ -754,6 +763,9 @@ pub struct JobsStatus {
     /// Reported tokens over all extraction jobs, done and unfinished.
     #[serde(default)]
     pub tokens: TokenUsage,
+    /// Providers no claim is routed to until their next try.
+    #[serde(default)]
+    pub paused_providers: Vec<ProviderPauseView>,
     pub pending: Vec<JobView>,
     pub running: Vec<JobView>,
     pub failed: Vec<JobView>,

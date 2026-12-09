@@ -35,7 +35,7 @@ A refused HTTP request answers with:
 ## `ck status --json`
 
 ```json
-{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"failure_events":0,"tokens":{"input_tokens":52000,"cached_input_tokens":31000,"output_tokens":6400},"pending":[],"running":[],"failed":[]}}
+{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"failure_events":0,"tokens":{"input_tokens":52000,"cached_input_tokens":31000,"output_tokens":6400},"paused_providers":[],"pending":[],"running":[],"failed":[]}}
 ```
 
 - `server` — the configured server URL.
@@ -70,7 +70,11 @@ A refused HTTP request answers with:
   job's `failures`, it never resets), and `tokens` (`input_tokens`,
   `cached_input_tokens`, `output_tokens`: the token counts providers reported
   for extraction answers, summed over done and unfinished extraction jobs;
-  steps lost with a worker and CLI providers add nothing). The
+  steps lost with a worker and CLI providers add nothing), and
+  `paused_providers`: one entry per provider that answered out of credit
+  (HTTP 402), with `provider`, `reason` (`out_of_credit`), `since` and
+  `next_try_at` (no step is routed to it before then; the entry goes once a
+  step claimed after that time gets an answer). The
   `pending`, `running` and `failed` arrays hold `JobView` objects, described
   under `Job API`.
 - `embedding` — the embedding engine: `model` (the installed model's id, or the
