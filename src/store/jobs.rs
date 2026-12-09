@@ -18,7 +18,7 @@ use crate::extract::prompt::{
     plan_part,
 };
 use crate::extract::{
-    Decision, Finding, Listed, MAX_STEP_OUTPUT, PartSpan, PartTurn, Progress, Target,
+    Decision, Finding, Listed, MAX_STEP_OUTPUT, PartSpan, PartTurn, Progress, Shrink, Target,
 };
 use crate::ids;
 use crate::model::{Action, Change, Harness, Link, Status};
@@ -1122,7 +1122,7 @@ fn claim_attempt(
                 &titles,
                 max_input_chars,
             );
-            let turns = load_claim_turns(
+            let mut turns = load_claim_turns(
                 conn,
                 session.seq,
                 progress.next_turn,
@@ -1130,6 +1130,11 @@ fn claim_attempt(
                 progress.next_char,
                 context.budget,
             )?;
+            if let Some(shrink) = &progress.shrink
+                && progress.next_turn < shrink.until_turn
+            {
+                turns.truncate(shrink.max_turns.max(1) as usize);
+            }
             if turns.is_empty() {
                 progress.next_turn = to_turn;
                 write_progress(conn, row.id, &progress)?;
@@ -1497,15 +1502,21 @@ impl Store {
         now: Timestamp,
     ) -> Result<StepOutcome, StoreError> {
         let (outcome, provider) = self.apply_result(job, result, settings, now)?;
-        let claimed_at = self.pauses.claimed_at(&result.lease);
-        if result.answered == Some(true)
-            && let Some(provider) = provider
-        {
-            self.pauses.answered(&provider, claimed_at);
-        }
-        self.pauses.forget(&result.lease);
+        self.note_answer(provider.as_deref(), &result.lease, result.answered);
 
         Ok(outcome)
+    }
+
+    /// After a committed report: a completed answer from a step claimed after
+    /// a pause's wait clears that pause; the lease's claim time is done.
+    fn note_answer(&mut self, provider: Option<&str>, lease: &str, answered: Option<bool>) {
+        let claimed_at = self.pauses.claimed_at(lease);
+        if answered == Some(true)
+            && let Some(provider) = provider
+        {
+            self.pauses.answered(provider, claimed_at);
+        }
+        self.pauses.forget(lease);
     }
 
     /// Applies a result in one transaction; answers the outcome and the
@@ -1656,6 +1667,24 @@ impl Store {
         if row.job_type == "extraction" {
             let mut progress = progress_of(&row)?;
             record_report(&transaction, &row, &mut progress, failure.usage)?;
+            if failure.kind == Some(FailureKind::Truncated)
+                && let Some(part) = redo_truncated_part(&row, &progress)
+            {
+                shrink_part(&mut progress, &part);
+                set_pending(&transaction, &row, &progress, "extract", now)?;
+                transaction.commit()?;
+                self.note_answer(row.provider.as_deref(), &failure.lease, failure.answered);
+
+                return Ok(StepOutcome {
+                    job: row.id,
+                    state: JobState::Pending,
+                    step: "extract".to_string(),
+                    message: format!(
+                        "turns {}-{}: the answer was cut at the output limit; redoing them as smaller parts",
+                        part.first, part.end
+                    ),
+                });
+            }
         }
         let out_of_credit = failure.kind == Some(FailureKind::OutOfCredit);
         let failed = if out_of_credit {
@@ -1670,18 +1699,16 @@ impl Store {
         };
         transaction.commit()?;
 
-        let claimed_at = self.pauses.claimed_at(&failure.lease);
-        if let Some(provider) = &row.provider {
-            if out_of_credit {
-                self.pauses.out_of_credit(provider, claimed_at, now);
-            } else if failure.answered == Some(true) {
-                self.pauses.answered(provider, claimed_at);
-            }
-        }
-        self.pauses.forget(&failure.lease);
         if let Some(outcome) = failed {
+            self.note_answer(row.provider.as_deref(), &failure.lease, failure.answered);
+
             return Ok(outcome);
         }
+        if let Some(provider) = &row.provider {
+            let claimed_at = self.pauses.claimed_at(&failure.lease);
+            self.pauses.out_of_credit(provider, claimed_at, now);
+        }
+        self.pauses.forget(&failure.lease);
 
         let provider = row.provider.clone().unwrap_or_else(|| "-".to_string());
         let next_try = self
@@ -1928,6 +1955,23 @@ fn submit_extract(
         }
     };
 
+    if parsed.overflow && part.chars.is_none() && part.end - part.first > 1 {
+        shrink_part(progress, &part);
+        set_pending(conn, row, progress, "extract", now)?;
+        row.state = JobState::Pending;
+        row.updated_at = now.to_string();
+
+        return Ok(StepOutcome {
+            job: row.id,
+            state: JobState::Pending,
+            step: "extract".to_string(),
+            message: format!(
+                "turns {}-{}: more findings than one answer keeps; redoing them as smaller parts",
+                part.first, part.end
+            ),
+        });
+    }
+
     let offset = progress.findings.len();
     let added = parsed.findings.len();
     for mut finding in parsed.findings {
@@ -1962,6 +2006,13 @@ fn submit_extract(
     if !advanced {
         progress.next_turn = part.end;
         progress.next_char = 0;
+    }
+    if progress
+        .shrink
+        .as_ref()
+        .is_some_and(|shrink| progress.next_turn >= shrink.until_turn)
+    {
+        progress.shrink = None;
     }
 
     let to_turn = row.to_turn.unwrap_or(0);
@@ -2058,6 +2109,31 @@ fn submit_judge(
 
     let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
+}
+
+/// Redo a whole-turn part as parts of at most half its turns, until the
+/// cursor passes its end; repeated overflows halve again.
+fn shrink_part(progress: &mut Progress, part: &PartSpan) {
+    let until_turn = match &progress.shrink {
+        Some(shrink) => shrink.until_turn.max(part.end),
+        None => part.end,
+    };
+    progress.shrink = Some(Shrink {
+        until_turn,
+        max_turns: ((part.end - part.first) / 2).max(1),
+    });
+}
+
+/// A truncated answer for an extract part of several whole turns.
+fn redo_truncated_part(row: &JobRow, progress: &Progress) -> Option<PartSpan> {
+    if row.job_type != "extraction" || row.step != "extract" {
+        return None;
+    }
+
+    progress
+        .part
+        .clone()
+        .filter(|part| part.chars.is_none() && part.end - part.first > 1)
 }
 
 /// The server log lines for findings that fell back for the first time in a
@@ -8285,5 +8361,282 @@ mod tests {
             .unwrap();
         let status = store.jobs_status(&settings, later).unwrap();
         assert!(status.paused_providers.is_empty());
+    }
+
+    /// Findings a job holds: its done stats, else its progress.
+    fn findings_of(store: &Store, job: i64) -> i64 {
+        let row = job_row_of(store, job);
+        if row.state == JobState::Done {
+            return job_stats(store, job)["findings"].as_i64().unwrap();
+        }
+
+        progress_at(store, job).findings.len() as i64
+    }
+
+    fn word_turn(prefix: &str) -> String {
+        (0..30)
+            .map(|index| format!("{prefix}word{index}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn word_findings(turn: i64, prefix: &str) -> Vec<Value> {
+        (0..30)
+            .map(|index| {
+                finding_json(
+                    "fact",
+                    &format!("{prefix} fact {index}"),
+                    &format!("The {prefix} fact number {index} holds."),
+                    json!([quote_json(turn, &format!("{prefix}word{index}"), false)]),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overflowing_multi_turn_part_is_redone_smaller() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = word_turn("alpha");
+        let second = word_turn("beta");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T1), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        assert_eq!(prompt["turns"].as_array().unwrap().len(), 2);
+        let mut all = word_findings(0, "alpha");
+        all.extend(word_findings(1, "beta"));
+        let events = failure_events(&store);
+
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("both", Value::Array(all)),
+            &settings,
+            at(T2),
+        );
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "extract");
+        let progress = progress_at(&store, step.job);
+        assert_eq!(progress.next_turn, 0);
+        assert!(progress.findings.is_empty());
+        assert_eq!(progress.summary, None);
+        assert_eq!(progress.parts, 0);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 0);
+        assert_eq!(row.last_error, None);
+        assert_eq!(failure_events(&store), events);
+
+        for (turn, prefix) in [(0, "alpha"), (1, "beta")] {
+            let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let turns = prompt["turns"].as_array().unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0]["turn"], turn);
+            submit_at(
+                &mut store,
+                &step,
+                &extract_json(prefix, Value::Array(word_findings(turn, prefix))),
+                &settings,
+                at(T2),
+            );
+        }
+        assert_eq!(findings_of(&store, step.job), 60);
+    }
+
+    #[test]
+    fn overflowing_single_turn_part_keeps_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        let only = word_turn("alpha");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[(Author::User, Some(T1), only.as_str())],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let mut all = word_findings(0, "alpha");
+        all.extend(word_findings(0, "alpha").into_iter().take(30));
+
+        submit_at(
+            &mut store,
+            &step,
+            &extract_json("s", Value::Array(all)),
+            &settings,
+            at(T2),
+        );
+
+        let row = job_row_of(&store, step.job);
+        if row.state == JobState::Done {
+            assert_eq!(job_stats(&store, step.job)["invalid"], 10);
+        } else {
+            let progress = progress_at(&store, step.job);
+            assert_eq!(progress.next_turn, 1);
+            assert_eq!(progress.findings.len(), 50);
+            assert_eq!(progress.invalid, 10);
+        }
+    }
+
+    fn turns_of(prompt: &str) -> Vec<i64> {
+        let prompt: Value = serde_json::from_str(prompt).unwrap();
+
+        prompt["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["turn"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn truncated(step: &ClaimedStep) -> crate::api::StepFailure {
+        failure_of(
+            step,
+            "provider fake: output truncated (finish_reason length)",
+            tokens(1000, 600, 200),
+            Some(crate::api::FailureKind::Truncated),
+            Some(true),
+        )
+    }
+
+    #[test]
+    fn truncated_multi_turn_part_is_redone_smaller() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("zero"), user("one"), user("two"), user("three")],
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+        assert_eq!(turns_of(&step.prompt), vec![0, 1, 2, 3]);
+        let events = failure_events(&store);
+
+        let outcome = store
+            .fail_report(step.job, &truncated(&step), &settings, at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "extract");
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 0);
+        assert_eq!(row.retry_at, None);
+        assert_eq!(failure_events(&store), events);
+        let progress = progress_at(&store, step.job);
+        assert_eq!(progress.next_turn, 0);
+        assert!(progress.findings.is_empty());
+        assert_eq!(progress.summary, None);
+
+        let mut covered = Vec::new();
+        while let Some(step) = claim_at(&mut store, &settings, &fake, at(T2)) {
+            let turns = turns_of(&step.prompt);
+            assert!(turns.len() <= 2, "{turns:?}");
+            covered.extend(turns);
+            submit_at(
+                &mut store,
+                &step,
+                &extract_json("s", json!([])),
+                &settings,
+                at(T2),
+            );
+        }
+        assert_eq!(covered, vec![0, 1, 2, 3]);
+        assert_eq!(job_row_of(&store, step.job).state, JobState::Done);
+        assert_eq!(stats_tokens(&store, step.job), (1000, 600, 200));
+    }
+
+    #[test]
+    fn truncated_single_turn_part_fails_as_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let outcome = store
+            .fail_report(step.job, &truncated(&step), &settings, at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 1);
+        assert_eq!(row.retry_at.as_deref(), Some("2026-12-02T00:01:00Z"));
+    }
+
+    #[test]
+    fn truncated_judge_step_fails_as_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        judge_case(&mut store);
+        let settings = settings();
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(judge.step, "judge");
+
+        let outcome = store
+            .fail_report(judge.job, &truncated(&judge), &settings, at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, judge.job);
+        assert_eq!(row.failures, 1);
+        assert_eq!(row.retry_at.as_deref(), Some("2026-12-02T00:01:00Z"));
+    }
+
+    #[test]
+    fn shrink_ends_after_the_redone_turns() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                user("zero"),
+                user("one"),
+                user("two"),
+                user("three"),
+                user("four"),
+                user("five"),
+            ],
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        edit_progress(&store, 1, |progress| {
+            progress.shrink = Some(crate::extract::Shrink {
+                until_turn: 2,
+                max_turns: 1,
+            });
+        });
+
+        let mut parts = Vec::new();
+        while let Some(step) = claim_at(&mut store, &settings, &fake, at(T2)) {
+            parts.push(turns_of(&step.prompt));
+            submit_at(
+                &mut store,
+                &step,
+                &extract_json("s", json!([])),
+                &settings,
+                at(T2),
+            );
+        }
+
+        assert_eq!(parts, vec![vec![0], vec![1], vec![2, 3, 4, 5]]);
     }
 }

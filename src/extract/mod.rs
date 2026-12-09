@@ -49,6 +49,16 @@ pub struct Progress {
     /// Tokens the provider reported for this job's answers so far.
     #[serde(skip_serializing_if = "TokenUsage::is_zero")]
     pub usage: TokenUsage,
+    /// Smaller parts while redoing turns whose answer overflowed or was cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shrink: Option<Shrink>,
+}
+
+/// Parts take at most `max_turns` turns while `next_turn < until_turn`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shrink {
+    pub until_turn: i64,
+    pub max_turns: i64,
 }
 
 impl Progress {
