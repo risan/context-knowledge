@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::api::TokenUsage;
 use crate::model::{Author, Quote, RecordContent};
 
 pub mod merge;
@@ -45,6 +46,9 @@ pub struct Progress {
     /// repository choices are disabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offered: Option<Vec<String>>,
+    /// Tokens the provider reported for this job's answers so far.
+    #[serde(skip_serializing_if = "TokenUsage::is_zero")]
+    pub usage: TokenUsage,
 }
 
 impl Progress {

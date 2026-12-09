@@ -124,7 +124,7 @@ fn fails_the_job(error: &StoreError) -> bool {
 pub(crate) fn fail_on_store_error(
     store: &std::sync::Mutex<Store>,
     job: i64,
-    lease: &str,
+    report: &StepResult,
     settings: &crate::config::JobSettings,
     result: Result<StepOutcome, StoreError>,
 ) -> Result<StepOutcome, StoreError> {
@@ -137,8 +137,15 @@ pub(crate) fn fail_on_store_error(
         let mut store = store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failure = StepFailure {
+            lease: report.lease.clone(),
+            error: error.to_string(),
+            usage: report.usage,
+            kind: None,
+            answered: report.answered,
+        };
 
-        store.fail_step(job, lease, &error.to_string(), settings, model::now())
+        store.fail_report(job, &failure, settings, model::now())
     };
     match failure {
         Ok(_) => Err(StoreError::Data(error.to_string())),
@@ -245,21 +252,19 @@ pub async fn submit(
 ) -> Result<Json<StepOutcome>, ApiError> {
     let settings = Arc::clone(&state.jobs);
     let prepare_state = state.clone();
-    let lease = result.lease.clone();
-    let output = result.output.clone();
     let deadline = std::time::Instant::now() + state.prepare_budget;
     let outcome = tokio::task::spawn_blocking(move || {
         fail_on_store_error(
             &prepare_state.store,
             id,
-            &lease,
+            &result,
             &settings,
             run_prepared(
                 &prepare_state.store,
                 Some(deadline),
                 Some(id),
-                |store, job| store.submit_passages(job, &lease, &output),
-                |store| store.submit_step(id, &lease, &output, &settings, model::now()),
+                |store, job| store.submit_passages(job, &result.lease, &result.output),
+                |store| store.submit_result(id, &result, &settings, model::now()),
             ),
         )
     })
@@ -281,9 +286,12 @@ pub async fn fail(
     Json(failure): Json<StepFailure>,
 ) -> Result<Json<StepOutcome>, ApiError> {
     let settings = Arc::clone(&state.jobs);
-    let error: String = failure.error.chars().take(2_000).collect();
+    let failure = StepFailure {
+        error: failure.error.chars().take(2_000).collect(),
+        ..failure
+    };
     let outcome = run_store(&state, move |store| {
-        store.fail_step(id, &failure.lease, &error, &settings, model::now())
+        store.fail_report(id, &failure, &settings, model::now())
     })
     .await?;
 
@@ -333,19 +341,17 @@ impl JobHost for ServerHost {
     }
 
     fn submit(&self, job: i64, result: &StepResult) -> Result<crate::api::StepOutcome, HostError> {
-        let lease = result.lease.clone();
-        let output = result.output.clone();
         fail_on_store_error(
             &self.store,
             job,
-            &lease,
+            result,
             &self.settings,
             run_prepared(
                 &self.store,
                 None,
                 Some(job),
-                |store, job| store.submit_passages(job, &lease, &output),
-                |store| store.submit_step(job, &lease, &output, &self.settings, model::now()),
+                |store, job| store.submit_passages(job, &result.lease, &result.output),
+                |store| store.submit_result(job, result, &self.settings, model::now()),
             ),
         )
         .map_err(host_error)
@@ -358,13 +364,7 @@ impl JobHost for ServerHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         store
-            .fail_step(
-                job,
-                &failure.lease,
-                &failure.error,
-                &self.settings,
-                model::now(),
-            )
+            .fail_report(job, failure, &self.settings, model::now())
             .map_err(host_error)
     }
 }
@@ -1538,7 +1538,13 @@ mod tests {
                 crate::server::PREPARE_BUDGET,
             );
             let expected = error.to_string();
-            let result = fail_on_store_error(&state.store, job, &lease, &settings, Err(error));
+            let report = StepResult {
+                lease,
+                output: String::new(),
+                usage: None,
+                answered: None,
+            };
+            let result = fail_on_store_error(&state.store, job, &report, &settings, Err(error));
             let recorded = match result {
                 Err(StoreError::Data(message)) => message,
                 other => panic!("expected the failure answer, got {other:?}"),
@@ -1657,10 +1663,16 @@ mod tests {
             crate::server::PREPARE_BUDGET,
         );
         let output = extract_output(1);
+        let report = StepResult {
+            lease: lease.clone(),
+            output: output.clone(),
+            usage: None,
+            answered: None,
+        };
         let result = fail_on_store_error(
             &state.store,
             job,
-            &lease,
+            &report,
             &settings,
             run_prepared(
                 &state.store,
@@ -1676,5 +1688,96 @@ mod tests {
         assert_eq!(state_text, "done");
         assert_eq!(failures, 0);
         assert_eq!(last_error, None);
+    }
+
+    fn usage_of(tokens: u64) -> Option<crate::api::TokenUsage> {
+        Some(crate::api::TokenUsage {
+            input_tokens: tokens,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+        })
+    }
+
+    /// Input tokens counted for a job: its done stats, else its progress.
+    fn input_tokens(path: &std::path::Path, job: i64) -> i64 {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(
+            "SELECT COALESCE(json_extract(stats, '$.input_tokens'),
+                             json_extract(progress, '$.usage.input_tokens'), 0)
+             FROM jobs WHERE id = ?1",
+            [job],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preparing_resend_counts_usage_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let (gated, texts, permits) = GatedEmbedder::new();
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(gated)),
+            Duration::from_millis(200),
+        );
+        let result = StepResult {
+            lease: lease.clone(),
+            output: extract_output(1),
+            usage: usage_of(1000),
+            answered: Some(true),
+        };
+        let handler_state = state.clone();
+        let first = result.clone();
+        let handler =
+            tokio::spawn(async move { submit(State(handler_state), Path(job), Json(first)).await });
+        let _ = texts.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        permits.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("the submit answered")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.body.error, "preparing");
+        assert_eq!(input_tokens(&path, job), 0);
+
+        let outcome = submit(State(state), Path(job), Json(result)).await.unwrap();
+
+        assert_eq!(outcome.0.state, crate::api::JobState::Done);
+        assert_eq!(input_tokens(&path, job), 1000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn store_error_submit_counts_usage_on_the_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        let (job, lease) = last_extract_lease(&mut store);
+        let state = state_with(
+            store,
+            Semantic::with_embedder(Arc::new(crate::embedding::test_hash::TestHash::new(&[]))),
+            crate::server::PREPARE_BUDGET,
+        );
+        inject_submit_error(&path, "'done'");
+
+        let error = submit(
+            State(state),
+            Path(job),
+            Json(StepResult {
+                lease,
+                output: extract_output(1),
+                usage: usage_of(1000),
+                answered: Some(true),
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.body.error, "store_error");
+        assert_eq!(failure_row(&path, job).0, "failed");
+        assert_eq!(input_tokens(&path, job), 1000);
     }
 }

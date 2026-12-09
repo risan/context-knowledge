@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::api::{
     ClaimedStep, FindingCounts, JobCounts, JobState, JobView, JobsStatus, MAX_TOUCHED_REPOS,
-    ProviderOffer, StepOutcome,
+    ProviderOffer, StepFailure, StepOutcome, StepResult, TokenUsage,
 };
 use crate::config::JobSettings;
 use crate::embedding::{Semantic, record_text};
@@ -548,6 +548,18 @@ fn build_judge_items(
     Ok(items)
 }
 
+/// Adds a lease-validated report's usage to an extraction job, in the report's
+/// transaction: every outcome clears the lease, so a resend cannot add twice.
+fn record_report(
+    conn: &Connection,
+    row: &JobRow,
+    progress: &mut Progress,
+    usage: Option<TokenUsage>,
+) -> Result<(), StoreError> {
+    progress.usage.add(usage);
+    write_progress(conn, row.id, progress)
+}
+
 fn write_progress(conn: &Connection, id: i64, progress: &Progress) -> Result<(), StoreError> {
     let text = serde_json::to_string(progress)
         .map_err(|error| StoreError::Data(format!("cannot serialize the job progress: {error}")))?;
@@ -854,6 +866,9 @@ fn final_check(
     stats["rejected"] = json!(progress.rejected);
     stats["invalid"] = json!(progress.invalid);
     stats["judge_fallbacks"] = json!(progress.judge_fallbacks.len());
+    stats["input_tokens"] = json!(progress.usage.input_tokens);
+    stats["cached_input_tokens"] = json!(progress.usage.cached_input_tokens);
+    stats["output_tokens"] = json!(progress.usage.output_tokens);
 
     Ok(CheckOutcome::Done { message, stats })
 }
@@ -1451,10 +1466,28 @@ impl Store {
         settings: &JobSettings,
         now: Timestamp,
     ) -> Result<StepOutcome, StoreError> {
+        let result = StepResult {
+            lease: lease.to_string(),
+            output: output.to_string(),
+            usage: None,
+            answered: None,
+        };
+
+        self.submit_result(job, &result, settings, now)
+    }
+
+    pub fn submit_result(
+        &mut self,
+        job: i64,
+        result: &StepResult,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<StepOutcome, StoreError> {
+        let output = result.output.as_str();
         let transaction = self.conn.unchecked_transaction()?;
         let mut row = load_job(&transaction, job)?
             .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
-        check_lease(&row, lease)?;
+        check_lease(&row, &result.lease)?;
 
         if row.job_type == "correction" {
             if output.len() > MAX_STEP_OUTPUT {
@@ -1496,13 +1529,14 @@ impl Store {
             return Ok(outcome);
         }
 
+        let mut progress = progress_of(&row)?;
+        record_report(&transaction, &row, &mut progress, result.usage)?;
         let Some(session_seq) = row.session_seq else {
             return Err(job_error(format!("job {job} has no session")));
         };
         let Some(session) = load_session(&transaction, session_seq)? else {
             return Err(job_error(format!("job {job} has no session")));
         };
-        let mut progress = progress_of(&row)?;
         let fallbacks_before = progress.judge_fallbacks.clone();
         let semantic = self.semantic.clone();
 
@@ -1556,14 +1590,36 @@ impl Store {
         job: i64,
         lease: &str,
         error: &str,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<StepOutcome, StoreError> {
+        let failure = StepFailure {
+            lease: lease.to_string(),
+            error: error.to_string(),
+            usage: None,
+            kind: None,
+            answered: None,
+        };
+
+        self.fail_report(job, &failure, settings, now)
+    }
+
+    pub fn fail_report(
+        &mut self,
+        job: i64,
+        failure: &StepFailure,
         _settings: &JobSettings,
         now: Timestamp,
     ) -> Result<StepOutcome, StoreError> {
         let transaction = self.conn.unchecked_transaction()?;
         let mut row = load_job(&transaction, job)?
             .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
-        check_lease(&row, lease)?;
-        let outcome = set_failed(&transaction, &mut row, error, now)?;
+        check_lease(&row, &failure.lease)?;
+        if row.job_type == "extraction" {
+            let mut progress = progress_of(&row)?;
+            record_report(&transaction, &row, &mut progress, failure.usage)?;
+        }
+        let outcome = set_failed(&transaction, &mut row, &failure.error, now)?;
         transaction.commit()?;
 
         Ok(outcome)
@@ -7422,5 +7478,320 @@ mod tests {
                 "global".to_string(),
             ]
         );
+    }
+
+    fn tokens(input: u64, cached: u64, output: u64) -> Option<crate::api::TokenUsage> {
+        Some(crate::api::TokenUsage {
+            input_tokens: input,
+            cached_input_tokens: cached,
+            output_tokens: output,
+        })
+    }
+
+    fn result_of(
+        step: &ClaimedStep,
+        output: &str,
+        usage: Option<crate::api::TokenUsage>,
+    ) -> crate::api::StepResult {
+        crate::api::StepResult {
+            lease: step.lease.clone(),
+            output: output.to_string(),
+            usage,
+            answered: Some(true),
+        }
+    }
+
+    fn failure_of(
+        step: &ClaimedStep,
+        error: &str,
+        usage: Option<crate::api::TokenUsage>,
+        kind: Option<crate::api::FailureKind>,
+        answered: Option<bool>,
+    ) -> crate::api::StepFailure {
+        crate::api::StepFailure {
+            lease: step.lease.clone(),
+            error: error.to_string(),
+            usage,
+            kind,
+            answered,
+        }
+    }
+
+    fn stats_tokens(store: &Store, job: i64) -> (i64, i64, i64) {
+        let stats = job_stats(store, job);
+
+        (
+            stats["input_tokens"].as_i64().unwrap(),
+            stats["cached_input_tokens"].as_i64().unwrap(),
+            stats["output_tokens"].as_i64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn usage_from_two_steps_lands_in_done_stats() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        seed_record(
+            &mut store,
+            "ck server port",
+            "The ck server listens on port 7878.",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[user("We decided the ck server listens on port 8000.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "ck server port",
+                "The ck server listens on port 8000.",
+                json!([quote_json(0, "the ck server listens on port 8000", true)])
+            )]),
+        );
+        let outcome = store
+            .submit_result(
+                step.job,
+                &result_of(&step, &output, tokens(1000, 600, 200)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        assert_eq!(outcome.step, "judge");
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let answer = judge_json(json!([decision_json(0, "changed", Some("R1"))]));
+
+        let outcome = store
+            .submit_result(
+                judge.job,
+                &result_of(&judge, &answer, tokens(1000, 600, 200)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(stats_tokens(&store, step.job), (2000, 1200, 400));
+    }
+
+    #[test]
+    fn report_without_usage_adds_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (_, job) = judge_case(&mut store);
+        let row = job_row_of(&store, job);
+        assert_eq!(row.state, JobState::Pending);
+        let progress: Value = serde_json::from_str(&row.progress).unwrap();
+        assert!(progress.get("usage").is_none(), "{progress}");
+
+        let settings = settings();
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let answer = judge_json(json!([decision_json(0, "new", None)]));
+        let outcome = store
+            .submit_result(
+                judge.job,
+                &result_of(&judge, &answer, None),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(stats_tokens(&store, job), (0, 0, 0));
+    }
+
+    #[test]
+    fn usage_counts_for_rejected_answers() {
+        let oversized = "a".repeat(MAX_STEP_OUTPUT + 1);
+        let no_summary = json!({"findings": []}).to_string();
+        for output in [oversized.as_str(), "not json at all", no_summary.as_str()] {
+            let mut store = Store::open_in_memory().unwrap();
+            seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+            let settings = settings();
+            store.job_tick(&settings, at(T2)).unwrap();
+            let step =
+                claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+            let outcome = store
+                .submit_result(
+                    step.job,
+                    &result_of(&step, output, tokens(1000, 600, 200)),
+                    &settings,
+                    at(T2),
+                )
+                .unwrap();
+
+            assert_eq!(outcome.state, JobState::Failed);
+            assert_eq!(
+                progress_at(&store, step.job).usage,
+                tokens(1000, 600, 200).unwrap()
+            );
+        }
+
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let outcome = store
+            .fail_report(
+                step.job,
+                &failure_of(
+                    &step,
+                    "provider fake: output truncated (finish_reason length)",
+                    tokens(1000, 600, 200),
+                    Some(crate::api::FailureKind::Truncated),
+                    Some(true),
+                ),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        assert_eq!(outcome.state, JobState::Failed);
+        assert_eq!(
+            progress_at(&store, step.job).usage,
+            tokens(1000, 600, 200).unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_lease_report_adds_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let first = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(121))
+            .unwrap();
+
+        let submitted = store.submit_result(
+            first.job,
+            &result_of(
+                &first,
+                &extract_json("s", json!([])),
+                tokens(1000, 600, 200),
+            ),
+            &settings,
+            at(T2),
+        );
+        let failed = store.fail_report(
+            first.job,
+            &failure_of(&first, "boom", tokens(1000, 600, 200), None, Some(true)),
+            &settings,
+            at(T2),
+        );
+
+        assert!(
+            matches!(submitted, Err(StoreError::LeaseLost(_))),
+            "{submitted:?}"
+        );
+        assert!(
+            matches!(failed, Err(StoreError::LeaseLost(_))),
+            "{failed:?}"
+        );
+        assert!(progress_at(&store, first.job).usage.is_zero());
+    }
+
+    #[test]
+    fn resent_result_adds_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = long_turn("first");
+        let second = long_turn("second");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T1), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &part_offers(), at(T2)).unwrap();
+        let result = result_of(&step, &extract_json("s", json!([])), tokens(1000, 600, 200));
+
+        let first = store.submit_result(step.job, &result, &settings, at(T2));
+        let second = store.submit_result(step.job, &result, &settings, at(T2));
+
+        assert_eq!(first.unwrap().state, JobState::Pending);
+        assert!(
+            matches!(second, Err(StoreError::LeaseLost(_))),
+            "{second:?}"
+        );
+        assert_eq!(
+            progress_at(&store, step.job).usage,
+            tokens(1000, 600, 200).unwrap()
+        );
+    }
+
+    #[test]
+    fn failed_and_retried_job_keeps_its_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        let mut now = at(T2);
+        store.job_tick(&settings, now).unwrap();
+        let mut job = 0;
+        for _ in 0..6 {
+            let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), now).unwrap();
+            job = step.job;
+            store
+                .fail_report(
+                    step.job,
+                    &failure_of(
+                        &step,
+                        "provider down",
+                        tokens(100, 10, 1),
+                        None,
+                        Some(false),
+                    ),
+                    &settings,
+                    now,
+                )
+                .unwrap();
+            now += SignedDuration::from_secs(60 * 60 * 5);
+            store.job_tick(&settings, now).unwrap();
+        }
+        let row = job_row_of(&store, job);
+        assert_eq!(row.state, JobState::Failed);
+        assert_eq!(row.retry_at, None);
+        store.retry_job(job, now).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), now).unwrap();
+
+        let outcome = store
+            .submit_result(
+                step.job,
+                &result_of(&step, &extract_json("s", json!([])), tokens(100, 10, 1)),
+                &settings,
+                now,
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(stats_tokens(&store, job), (700, 70, 7));
+    }
+
+    #[test]
+    fn old_progress_loads_with_zero_usage() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let progress = progress_at(&store, 1);
+
+        assert!(progress.usage.is_zero());
+        assert!(!job_row_of(&store, 1).progress.contains("usage"));
     }
 }
