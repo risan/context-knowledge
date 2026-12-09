@@ -410,9 +410,16 @@ shows the queue and the findings counters:
 ```
 jobs: 2 pending, 1 running, 0 failed, 3 done; 0 sessions settling
 findings: 7 accepted, 1 rejected (quote not found), 0 invalid
+tokens: 182340 input (40960 cached), 9120 output
+waiting for an earlier session: 1 jobs
+provider deepseek paused: out of credit (HTTP 402); next try at 2026-12-08T10:10:00Z
   running 4 extraction claude ses_1 extract on @server (deepseek)
-  pending 5 extraction codex ses_2 judge since 2026-12-08T10:00:00Z (provider deepseek)
+  pending 5 extraction codex ses_2 finalize since 2026-12-08T10:00:00Z (provider deepseek)
 ```
+
+The `tokens` line sums what the providers reported for extraction jobs (zero
+for CLI providers and older workers, which report none). The waiting and pause
+lines appear only when they apply.
 
 - A failed job shows its error and either `retry at <time>` or
   `ck jobs retry <id>` once automatic retries are exhausted. Automatic retries
@@ -426,6 +433,28 @@ findings: 7 accepted, 1 rejected (quote not found), 0 invalid
 - `settle_minutes` (default 30) delays a session until its last upload is that
   old, so a live session is extracted once rather than piece by piece. Appended
   turns wait for the earlier range, then update the same summary.
+- The built-in worker runs up to `[jobs] workers` steps at once (default 4),
+  and at most `2 × workers` extraction jobs are in progress (running, or
+  started and waiting for their next step). Jobs extract in parallel, but a
+  job decides and applies its findings only when no earlier session's job is
+  in progress, so results land in session order; until then it waits at step
+  `finalize` (or `judge`) holding no lease, counted on the waiting line. A
+  failed job stops holding back later ones.
+- A provider that answers HTTP 402 (out of credit) is paused for the whole
+  server: no step is offered to it for 5 minutes, then 10, 20, 40 and 60 after
+  each further 402. The job goes back to `pending` without counting a failure,
+  and the first answer after a wait ends the pause. Pauses are kept in memory
+  only; a restart clears them.
+- An extract answer with more than 50 findings, or one cut off at the output
+  limit (`finish_reason` `length`), is redone as smaller parts over the same
+  turns, so no findings are dropped; a one-turn part that still overflows keeps
+  its first 50, and one that is still cut off fails as before.
+- `tool_result_keep` (off by default) shortens long tool results in extract
+  prompts: a result longer than twice the setting plus 200 chars shows its
+  first and last `tool_result_keep` chars around a marker naming how many
+  chars were left out, so fewer, cheaper parts cover a session. Tool calls,
+  user and assistant turns stay whole. Quotes are still verified against the
+  full stored turns, which never change.
 - The server deletes each uploaded turn 30 days after the extraction that
   processed it. Later turns do not extend older turns' retention; summaries and
   findings keep their quoted lines.
@@ -454,6 +483,8 @@ api_key = "sk-..."
 # settle_minutes = 30
 # poll_secs = 10
 # step_timeout_secs = 900
+# workers = 4                     # 1 to 16; steps the built-in worker runs at once
+# tool_result_keep = 0            # 0, or 500 to 20000 chars kept at each end of a long tool result
 
 [consolidation]
 every = "24h"                     # "<n>s|m|h|d" or "off"; default 24h
@@ -575,6 +606,9 @@ systemctl --user enable --now ck-worker.service
 
   ck checks the home before every run and at `ck worker` start, and refuses to
   run otherwise.
+- A `ck worker` older than the server still works, but reports no token
+  counts and no out-of-credit or truncation kind: its HTTP 402 is an ordinary
+  failure with the usual retries. Upgrade it to get the pause and the counts.
 - These flags were probed on `claude` 2.1.337 and `codex` 0.174.0. A CLI
   version that drops or renames one fails the step with the CLI's error; the
   job is then `failed` and visible in `ck status`.

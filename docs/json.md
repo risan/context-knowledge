@@ -241,6 +241,19 @@ other route.
   request.
 - `POST /api/v1/jobs/{id}/fail` takes `{"lease":"<lease>","error":"<message>"}`
   and answers a `StepOutcome`.
+- Both bodies may also carry, each optional and left out when unknown:
+  `usage` (`{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":300}`,
+  what the provider reported for this step; counted once per report on
+  extraction jobs), `answered` (`true` when the provider sent an answer, even an
+  unusable one; `false` when it sent none) and, on a failure only, `kind`:
+  `out_of_credit` (HTTP 402) or `truncated` (the answer hit the output limit).
+  An unknown `kind` is treated as an ordinary failure.
+- A failure with `kind` `out_of_credit` returns the job to `pending` without
+  counting a failure and pauses that provider for every worker (5, 10, 20, 40,
+  then 60 minutes); the `StepOutcome` message names the next try. A failure with
+  `kind` `truncated` on a multi-turn extract part returns the job to `pending`
+  at `extract` with the cursor unchanged, to redo those turns as smaller parts;
+  otherwise it is an ordinary failure.
 - `POST /api/v1/jobs/{id}/retry` re-queues a `failed` job and answers a
   `JobView`.
 - A result or failure with a lease the job no longer holds answers `409` with
@@ -251,7 +264,8 @@ other route.
   lease still records nothing.
 
 A `StepOutcome` is `{"job":12,"state":"done","step":"extract","message":"done: 2 findings (...)"}`;
-`state` is `pending`, `running`, `done` or `failed`.
+`state` is `pending`, `running`, `done` or `failed`; `step` can also be
+`finalize`.
 
 A `JobView` is:
 
