@@ -1982,22 +1982,24 @@ impl Store {
             |row| row.get(0),
         )?;
         let tokens = self.conn.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN state = 'done'
-                                      THEN json_extract(stats, '$.input_tokens')
-                                      ELSE json_extract(progress, '$.usage.input_tokens') END), 0),
-                    COALESCE(SUM(CASE WHEN state = 'done'
-                                      THEN json_extract(stats, '$.cached_input_tokens')
-                                      ELSE json_extract(progress, '$.usage.cached_input_tokens') END), 0),
-                    COALESCE(SUM(CASE WHEN state = 'done'
-                                      THEN json_extract(stats, '$.output_tokens')
-                                      ELSE json_extract(progress, '$.usage.output_tokens') END), 0)
+            // TOTAL sums as a float: it never overflows, and the cast back
+            // saturates.
+            "SELECT TOTAL(CASE WHEN state = 'done'
+                               THEN json_extract(stats, '$.input_tokens')
+                               ELSE json_extract(progress, '$.usage.input_tokens') END),
+                    TOTAL(CASE WHEN state = 'done'
+                               THEN json_extract(stats, '$.cached_input_tokens')
+                               ELSE json_extract(progress, '$.usage.cached_input_tokens') END),
+                    TOTAL(CASE WHEN state = 'done'
+                               THEN json_extract(stats, '$.output_tokens')
+                               ELSE json_extract(progress, '$.usage.output_tokens') END)
              FROM jobs WHERE job_type = 'extraction'",
             [],
             |row| {
                 Ok(TokenUsage {
-                    input_tokens: row.get::<_, i64>(0)?.max(0) as u64,
-                    cached_input_tokens: row.get::<_, i64>(1)?.max(0) as u64,
-                    output_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                    input_tokens: row.get::<_, f64>(0)?.max(0.0) as u64,
+                    cached_input_tokens: row.get::<_, f64>(1)?.max(0.0) as u64,
+                    output_tokens: row.get::<_, f64>(2)?.max(0.0) as u64,
                 })
             },
         )?;
@@ -8198,6 +8200,37 @@ mod tests {
         let status = store.jobs_status(&settings, at(T2)).unwrap();
 
         assert_eq!(status.tokens, tokens(3000, 1800, 600).unwrap());
+    }
+
+    #[test]
+    fn huge_reported_token_counts_keep_the_status_working() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        seed_session(&mut store, Harness::Claude, "s2", None, &[user("two")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        for _ in 0..2 {
+            let step =
+                claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+            store
+                .submit_result(
+                    step.job,
+                    &result_of(
+                        &step,
+                        &extract_json("s", json!([])),
+                        tokens(u64::MAX, u64::MAX, 1),
+                    ),
+                    &settings,
+                    at(T2),
+                )
+                .unwrap();
+        }
+
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+
+        assert!(status.tokens.input_tokens >= i64::MAX as u64);
+        assert!(status.tokens.cached_input_tokens >= i64::MAX as u64);
+        assert_eq!(status.tokens.output_tokens, 2);
     }
 
     fn out_of_credit(step: &ClaimedStep) -> crate::api::StepFailure {

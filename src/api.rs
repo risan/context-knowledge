@@ -515,10 +515,18 @@ impl TokenUsage {
         let Some(other) = other else {
             return;
         };
-        self.input_tokens += other.input_tokens;
-        self.cached_input_tokens += other.cached_input_tokens;
-        self.output_tokens += other.output_tokens;
+        self.input_tokens = capped_sum(self.input_tokens, other.input_tokens);
+        self.cached_input_tokens = capped_sum(self.cached_input_tokens, other.cached_input_tokens);
+        self.output_tokens = capped_sum(self.output_tokens, other.output_tokens);
     }
+}
+
+/// Stored counts stay SQLite integers, so a bogus report cannot break the
+/// status totals.
+const MAX_TOKEN_COUNT: u64 = i64::MAX as u64;
+
+fn capped_sum(total: u64, more: u64) -> u64 {
+    total.saturating_add(more).min(MAX_TOKEN_COUNT)
 }
 
 /// Why a step failed, when the worker knows; a newer worker's kind this server
@@ -835,6 +843,27 @@ mod tests {
         assert!(text.contains(r#""kind":"out_of_credit""#), "{text}");
         assert!(text.contains(r#""cached_input_tokens":600"#), "{text}");
         assert_eq!(serde_json::from_str::<StepFailure>(&text).unwrap(), failure);
+    }
+
+    #[test]
+    fn token_counts_saturate_at_the_largest_sqlite_integer() {
+        let mut usage = TokenUsage {
+            input_tokens: 5,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+        };
+        let huge = TokenUsage {
+            input_tokens: u64::MAX,
+            cached_input_tokens: i64::MAX as u64,
+            output_tokens: 7,
+        };
+
+        usage.add(Some(huge));
+        usage.add(Some(huge));
+
+        assert_eq!(usage.input_tokens, i64::MAX as u64);
+        assert_eq!(usage.cached_input_tokens, i64::MAX as u64);
+        assert_eq!(usage.output_tokens, 14);
     }
 
     #[test]
