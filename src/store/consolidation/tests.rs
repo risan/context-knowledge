@@ -52,6 +52,7 @@ fn settings() -> JobSettings {
         routes: BTreeMap::new(),
         workers: 4,
         tool_result_keep: 0,
+        subagents: false,
     }
 }
 

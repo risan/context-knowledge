@@ -1285,8 +1285,11 @@ pub struct JobSettings {
     /// Steps the built-in worker runs at once.
     pub workers: usize,
     /// Chars kept at each end of a long tool result in an extract prompt; 0
-    /// sends tool results whole.
+    /// sends tool results whole. Default 2,000.
     pub tool_result_keep: usize,
+    /// Extract sessions stored with a parent session; off skips their pending
+    /// jobs.
+    pub subagents: bool,
 }
 
 impl Default for JobSettings {
@@ -1297,7 +1300,8 @@ impl Default for JobSettings {
             poll_secs: 10,
             step_timeout_secs: 900,
             workers: 4,
-            tool_result_keep: 0,
+            tool_result_keep: 2_000,
+            subagents: false,
         }
     }
 }
@@ -1639,6 +1643,7 @@ struct RawJobSettings {
     step_timeout_secs: Option<u64>,
     workers: Option<i64>,
     tool_result_keep: Option<i64>,
+    subagents: Option<bool>,
 }
 
 fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, String> {
@@ -1725,6 +1730,9 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
             ));
         }
         settings.tool_result_keep = keep as usize;
+    }
+    if let Some(subagents) = raw.subagents {
+        settings.subagents = subagents;
     }
 
     Ok(settings)
@@ -2080,9 +2088,27 @@ mod provider_tests {
         let config = server(temp.path(), "[jobs]\nsettle_minutes = 5\n").unwrap();
 
         assert_eq!(config.jobs.workers, 4);
-        assert_eq!(config.jobs.tool_result_keep, 0);
+        assert_eq!(config.jobs.tool_result_keep, 2_000);
         assert_eq!(JobSettings::default().workers, 4);
-        assert_eq!(JobSettings::default().tool_result_keep, 0);
+        assert_eq!(JobSettings::default().tool_result_keep, 2_000);
+    }
+
+    #[test]
+    fn jobs_subagents_are_off_by_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "[jobs]\nsettle_minutes = 5\n").unwrap();
+
+        assert!(!config.jobs.subagents);
+        assert!(!JobSettings::default().subagents);
+
+        let config = server(temp.path(), "[jobs]\nsubagents = true\n").unwrap();
+        assert!(config.jobs.subagents);
+
+        for value in ["\"yes\"", "1"] {
+            let error = server(temp.path(), &format!("[jobs]\nsubagents = {value}\n")).unwrap_err();
+
+            assert!(error.starts_with("invalid [jobs] in "), "{error}");
+        }
     }
 
     #[test]

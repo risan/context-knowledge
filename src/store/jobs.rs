@@ -2444,6 +2444,7 @@ mod tests {
             routes: BTreeMap::new(),
             workers: 4,
             tool_result_keep: 0,
+            subagents: false,
         }
     }
 
@@ -9870,6 +9871,64 @@ mod tests {
             assert!(!step.prompt.contains("chars of tool output left out"));
         }
         assert_eq!(pieces_by_turn(&steps).get(&1), Some(&(20_000, 20_000)));
+    }
+
+    #[test]
+    fn default_cut_falls_back_to_uncut_pieces() {
+        let mut store = Store::open_in_memory().unwrap();
+        let opening = format!("we keep notes here {}", "u".repeat(5_981));
+        let control = "\u{1}".repeat(20_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                (Author::User, Some(T1), opening.as_str()),
+                tool_at(&control),
+            ],
+        );
+        let settings = JobSettings {
+            settle_minutes: 0,
+            poll_secs: 1,
+            step_timeout_secs: 60,
+            ..JobSettings::default()
+        };
+        store.job_tick(&settings, at(T2)).unwrap();
+        let offers = offers(&[("fake", 32_000)]);
+        let first = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        assert!(first.system.contains("never include the marker"));
+        assert_eq!(prompt_turns(&first).len(), 1);
+        let findings: Vec<Value> = (0..40)
+            .map(|index| {
+                finding_json(
+                    "fact",
+                    &format!("Known title {index:02} {}", "k".repeat(100)),
+                    &format!("Fact number {index}."),
+                    json!([quote_json(0, "we keep notes here", false)]),
+                )
+            })
+            .collect();
+        submit_at(
+            &mut store,
+            &first,
+            &extract_json("s", json!(findings)),
+            &settings,
+            at(T2),
+        );
+        edit_progress(&store, first.job, |progress| {
+            progress.summary = Some("s".repeat(4_000));
+        });
+
+        let steps = extract_steps(&mut store, &settings, &offers);
+
+        assert!(!steps.is_empty());
+        for step in &steps {
+            assert!(step_chars(step) <= 32_000, "{}", step_chars(step));
+            assert!(!step.prompt.contains("chars of tool output left out"));
+        }
+        assert_eq!(pieces_by_turn(&steps).get(&1), Some(&(20_000, 20_000)));
+        assert_ne!(job_row_of(&store, first.job).step, "extract");
     }
 
     #[test]
