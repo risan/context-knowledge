@@ -1781,6 +1781,7 @@ fn submit_extract(
         progress.decided.push(None);
         progress.judged_against.push(None);
         progress.judged_earlier.push(None);
+        progress.judge_invalid.push(0);
     }
     progress.summary = Some(parsed.summary);
     progress.rejected += parsed.rejected;
@@ -4235,6 +4236,40 @@ mod tests {
         progress.judged_earlier[0] = Some(vec![0]);
         progress.align_snapshots();
         assert_eq!(progress.judged_earlier[0], Some(vec![0]));
+
+        progress.judge_invalid.clear();
+        progress.align_snapshots();
+        assert_eq!(progress.judge_invalid, vec![0, 0, 0]);
+        progress.judge_invalid[0] = 2;
+        progress.align_snapshots();
+        assert_eq!(progress.judge_invalid[0], 2);
+    }
+
+    #[test]
+    fn old_progress_loads_with_zero_judge_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let mut progress = Progress::start(0);
+        push_finding(&mut progress, "one", "body");
+        push_finding(&mut progress, "two", "body");
+        push_finding(&mut progress, "three", "body");
+        let mut value = serde_json::to_value(&progress).unwrap();
+        value.as_object_mut().unwrap().remove("judge_invalid");
+        value.as_object_mut().unwrap().remove("judge_fallbacks");
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = ?1 WHERE id = 1",
+                params![value.to_string()],
+            )
+            .unwrap();
+
+        let progress = progress_at(&store, 1);
+
+        assert_eq!(progress.judge_invalid, vec![0, 0, 0]);
+        assert!(progress.judge_fallbacks.is_empty());
     }
 
     #[test]
@@ -4300,6 +4335,105 @@ mod tests {
         assert_eq!(outcome.state, JobState::Done, "{:?}", outcome.message);
         let records = all_records(&store);
         assert_eq!(records.len(), 3);
+    }
+
+    #[test]
+    fn legacy_progress_resumes_with_s_handles() {
+        for manual in [false, true] {
+            let mut store = Store::open_in_memory().unwrap();
+            let settings = settings();
+            judge_job_with(
+                &mut store,
+                &settings,
+                &[("first finding", "alpha"), ("second finding", "beta")],
+            );
+            let offers = offers(&[("fake", 100_000)]);
+            let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            assert_eq!(step.step, "judge");
+            let outcome = submit_at(&mut store, &step, "not json", &settings, at(T3));
+            assert_eq!(outcome.state, JobState::Failed);
+
+            // Progress stored before this version: no judge counts, and `F`
+            // handles in the saved batch.
+            let row = job_row_of(&store, 1);
+            let mut value: Value = serde_json::from_str(row.progress.as_str()).unwrap();
+            let object = value.as_object_mut().unwrap();
+            object.remove("judge_invalid");
+            object.remove("judge_fallbacks");
+            for listed in object["batch"].as_array_mut().unwrap() {
+                for handle in listed["handles"].as_array_mut().unwrap() {
+                    let pair = handle.as_array_mut().unwrap();
+                    if let Some(index) = pair[1].get("Finding").and_then(Value::as_u64) {
+                        pair[0] = json!("F".to_string() + &index.to_string());
+                    }
+                }
+            }
+            store
+                .conn
+                .execute(
+                    "UPDATE jobs SET progress = ?1 WHERE id = 1",
+                    params![value.to_string()],
+                )
+                .unwrap();
+
+            if manual {
+                store.retry_job(1, at(T3)).unwrap();
+            } else {
+                let retry_at = at(row.retry_at.as_deref().unwrap());
+                store.job_tick(&settings, retry_at).unwrap();
+            }
+
+            let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            assert_eq!(step.step, "judge");
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let titles: Vec<&str> = prompt["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(titles, vec!["first finding", "second finding"]);
+            let batch = progress_at(&store, 1).batch;
+            for listed in &batch {
+                for (handle, _) in &listed.handles {
+                    if handle.starts_with('R') {
+                        continue;
+                    }
+                    assert!(handle.starts_with('S'), "{handle}");
+                }
+            }
+            assert_eq!(progress_at(&store, 1).judge_invalid, vec![0, 0]);
+
+            let mut step = step;
+            let mut judge_rounds = 0;
+            let outcome = loop {
+                let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+                let decisions: Vec<Value> = prompt["findings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        decision_json(item["finding"].as_i64().unwrap() as usize, "new", None)
+                    })
+                    .collect();
+                judge_rounds += 1;
+                let outcome = submit_at(
+                    &mut store,
+                    &step,
+                    &judge_json(Value::Array(decisions)),
+                    &settings,
+                    at(T3),
+                );
+                if outcome.state == JobState::Done || judge_rounds == 3 {
+                    break outcome;
+                }
+                assert_eq!(outcome.step, "judge", "{}", outcome.message);
+                step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            };
+
+            assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
+            assert_eq!(all_records(&store).len(), 2);
+        }
     }
 
     fn counting_semantic() -> (

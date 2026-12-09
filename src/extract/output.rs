@@ -57,7 +57,6 @@ struct RawQuote {
 
 #[derive(Deserialize)]
 struct RawDecision {
-    finding: usize,
     relation: String,
     #[serde(default)]
     record: Option<String>,
