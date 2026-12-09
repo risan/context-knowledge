@@ -9402,7 +9402,7 @@ mod tests {
         let c2 = claim_at(&mut store, &on, &fake, at(T3)).unwrap();
         for step in [&c1, &c2] {
             store
-                .fail_step(step.job, &step.lease, "provider down", &on, at(T3))
+                .fail_step(step.job, &step.lease, "provider down", &off, at(T3))
                 .unwrap();
         }
         assert_eq!(in_progress(&store), 0);
@@ -10463,8 +10463,10 @@ mod tests {
         assert_eq!(turns[1]["turn"], json!(1));
         assert_eq!(turns[1]["text"], json!("We ship on Mondays."));
         assert!(!step.prompt.contains(&"f".repeat(10)));
-        let span = progress_at(&store, step.job).part.unwrap();
+        let progress = progress_at(&store, step.job);
+        let span = progress.part.unwrap();
         assert_eq!((span.first, span.end, span.chars), (0, 2, None));
+        assert_eq!(progress.next_char, 10_000);
 
         let outcome = submit_at(
             &mut store,
@@ -10481,6 +10483,39 @@ mod tests {
             .unwrap();
         assert_eq!(summary.through_turn, 2);
         assert!(claim_at(&mut store, &settings, &offers(&[("fake", 32_000)]), at(T2)).is_none());
+    }
+
+    #[test]
+    fn expired_left_out_lease_resumes_the_piece_in_whole_mode() {
+        let mut store = Store::open_in_memory().unwrap();
+        let result = "f".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&result), user("We ship on Mondays.")],
+        );
+        let left_out = left_out_settings();
+        store.job_tick(&left_out, at(T2)).unwrap();
+        let job = pending_jobs(&store)[0].id;
+        edit_progress(&store, job, |progress| progress.next_char = 10_000);
+        let fake = offers(&[("fake", 32_000)]);
+        let marker = claim_at(&mut store, &left_out, &fake, at(T2)).unwrap();
+        assert_eq!(marker.job, job);
+        let whole = keep_settings(0);
+        let later = at(T2) + SignedDuration::from_secs(2 * whole.step_timeout_secs as i64 + 1);
+        assert_eq!(store.job_tick(&whole, later).unwrap().released, 1);
+
+        let piece = claim_at(&mut store, &whole, &fake, later).unwrap();
+
+        assert_eq!(piece.job, job);
+        let turns = prompt_turns(&piece);
+        assert_eq!(turns.len(), 1);
+        let from = turns[0]["piece"]["from_char"].as_u64().unwrap();
+        let overlap = turns[0]["piece"]["overlap_chars"].as_u64().unwrap();
+        assert_eq!(from + overlap, 10_000);
+        assert_eq!(turns[0]["piece"]["of_chars"], json!(50_000));
     }
 
     #[test]
