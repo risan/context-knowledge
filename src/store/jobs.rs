@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,6 +30,7 @@ pub const BUILTIN_WORKER: &str = "@server";
 pub const RETENTION_DAYS: i64 = 30;
 pub const AUTO_RETRY_LIMIT: i64 = 5;
 pub const MAX_REJUDGES: i64 = 3;
+pub const JUDGE_INVALID_LIMIT: i64 = 3;
 pub const CANDIDATE_LIMIT: usize = 5;
 pub const MAX_LISTED: usize = 20;
 
@@ -852,6 +853,7 @@ fn final_check(
     stats["findings"] = json!(findings);
     stats["rejected"] = json!(progress.rejected);
     stats["invalid"] = json!(progress.invalid);
+    stats["judge_fallbacks"] = json!(progress.judge_fallbacks.len());
 
     Ok(CheckOutcome::Done { message, stats })
 }
@@ -1501,6 +1503,7 @@ impl Store {
             return Err(job_error(format!("job {job} has no session")));
         };
         let mut progress = progress_of(&row)?;
+        let fallbacks_before = progress.judge_fallbacks.clone();
         let semantic = self.semantic.clone();
 
         if output.len() > MAX_STEP_OUTPUT {
@@ -1541,6 +1544,9 @@ impl Store {
             .map_err(|error| error.in_job(job))?
         };
         transaction.commit()?;
+        for line in fallback_lines(job, &fallbacks_before, &progress.judge_fallbacks) {
+            eprintln!("{line}");
+        }
 
         Ok(outcome)
     }
@@ -1870,8 +1876,17 @@ fn submit_judge(
             stale = true;
             continue;
         }
-        let Some(decision) = decision else {
-            continue;
+        let decision = match decision {
+            Some(decision) => decision,
+            None
+                if progress.judge_invalid.get(index).copied().unwrap_or(0)
+                    >= JUDGE_INVALID_LIMIT =>
+            {
+                progress.judge_fallbacks.insert(index);
+
+                Decision::New
+            }
+            None => continue,
         };
         if let Some(slot) = progress.decided.get_mut(index) {
             *slot = Some(decision);
@@ -1891,6 +1906,20 @@ fn submit_judge(
 
     let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
+}
+
+/// The server log lines for findings that fell back for the first time in a
+/// submitted step (D7).
+fn fallback_lines(job: i64, before: &BTreeSet<usize>, after: &BTreeSet<usize>) -> Vec<String> {
+    after
+        .iter()
+        .filter(|index| !before.contains(index))
+        .map(|index| {
+            format!(
+                "ck serve: job {job}: finding {index} had no valid judge decision after repeated answers; kept as a new record"
+            )
+        })
+        .collect()
 }
 
 fn passage_text(content: &crate::model::RecordContent) -> String {
@@ -4664,6 +4693,416 @@ mod tests {
             assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
             assert_eq!(all_records(&store).len(), 2);
         }
+    }
+
+    #[test]
+    fn fallback_lines_name_each_new_fallback_once() {
+        let empty = BTreeSet::new();
+        assert!(fallback_lines(1, &empty, &empty).is_empty());
+
+        let lines = fallback_lines(665, &empty, &BTreeSet::from([0usize]));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("job 665"), "{lines:?}");
+        assert!(lines[0].contains("finding 0"), "{lines:?}");
+
+        assert!(
+            fallback_lines(1, &BTreeSet::from([0usize]), &BTreeSet::from([0usize])).is_empty()
+        );
+
+        let lines = fallback_lines(
+            1,
+            &BTreeSet::from([0usize]),
+            &BTreeSet::from([0usize, 2]),
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("finding 2"), "{lines:?}");
+    }
+
+    #[test]
+    fn invalid_answers_survive_retry_and_restart_then_fall_back() {
+        for manual in [false, true] {
+            let mut store = Store::open_in_memory().unwrap();
+            let settings = settings();
+            judge_job_with(
+                &mut store,
+                &settings,
+                &[("first finding", "alpha"), ("second finding", "beta")],
+            );
+            let offers = offers(&[("fake", 100_000)]);
+
+            let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            assert_eq!(step.step, "judge");
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!([
+                    decision_json(0, "same", Some("F0")),
+                    decision_json(1, "new", None),
+                ])),
+                &settings,
+                at(T3),
+            );
+            assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+            assert_eq!(progress_at(&store, 1).decided[1], Some(Decision::New));
+
+            let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            assert_eq!(step.step, "judge");
+            let batch = progress_at(&store, 1).batch;
+            assert_eq!(
+                batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+                vec![0]
+            );
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+                &settings,
+                at(T3),
+            );
+            assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+            assert_eq!(progress_at(&store, 1).judge_invalid, vec![2, 0]);
+
+            let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            assert_eq!(step.step, "judge");
+            let outcome = store
+                .fail_step(
+                    step.job,
+                    &step.lease,
+                    "provider fake: HTTP 503",
+                    &settings,
+                    at(T3),
+                )
+                .unwrap();
+            assert_eq!(outcome.state, JobState::Failed);
+
+            if manual {
+                store.retry_job(1, at(T3)).unwrap();
+            } else {
+                let row = job_row_of(&store, 1);
+                let retry_at = at(row.retry_at.as_deref().unwrap());
+                store.job_tick(&settings, retry_at).unwrap();
+            }
+
+            let (_dir, mut store) = store_copy(&store);
+            let progress = progress_at(&store, 1);
+            assert_eq!(progress.judge_invalid, vec![2, 0]);
+            assert_eq!(progress.decided[1], Some(Decision::New));
+
+            let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+            assert_eq!(step.step, "judge");
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+                &settings,
+                at(T3),
+            );
+
+            assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
+            let stats = job_stats(&store, 1);
+            assert_eq!(stats["judge_fallbacks"], 1);
+            assert_eq!(stats["new"], 2);
+            assert_eq!(all_records(&store).len(), 2);
+        }
+    }
+
+    #[test]
+    fn stale_third_invalid_answer_defers_the_fallback() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+
+        for round in 0..2 {
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.step, "judge");
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+                &settings,
+                at(T2),
+            );
+            assert_eq!(
+                outcome.state,
+                JobState::Pending,
+                "round {round}: {}",
+                outcome.message
+            );
+        }
+        assert_eq!(progress_at(&store, job).judge_invalid, vec![2]);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        assert_eq!(step.step, "judge");
+        bump(&mut store, &record);
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, job);
+        assert_eq!(progress.judge_invalid, vec![3]);
+        assert_eq!(progress.rejudges, 1);
+        assert_eq!(progress.decided[0], None);
+        assert!(progress.judge_fallbacks.is_empty());
+
+        let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        assert_eq!(step.step, "judge");
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+            &settings,
+            at(T2),
+        );
+        assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
+        assert_eq!(job_stats(&store, job)["judge_fallbacks"], 1);
+    }
+
+    #[test]
+    fn stale_third_invalid_answer_with_new_earlier_candidates_defers_the_fallback() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        judge_job_with(&mut store, &settings, &REWORDED);
+        edit_progress(&store, 1, |progress| {
+            progress.judge_invalid = vec![0, 2];
+        });
+        let offers = offers(&[("fake", 100_000)]);
+
+        // The batch is built without vectors: finding 1 lists no earlier finding.
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert!(batch[1].earlier.is_empty());
+
+        store.set_semantic(hybrid_semantic());
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(0, "new", None),
+                decision_json(1, "same", Some("F0")),
+            ])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.decided[1], None);
+        assert_eq!(progress.judge_invalid, vec![0, 3]);
+        assert_eq!(progress.rejudges, 1);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(1, "same", Some("F0"))])),
+            &settings,
+            at(T3),
+        );
+
+        assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
+        assert_eq!(job_stats(&store, 1)["judge_fallbacks"], 1);
+    }
+
+    #[test]
+    fn fallback_then_changed_candidates_falls_back_again_at_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed_record(
+            &mut store,
+            "first finding",
+            "alpha record",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        let settings = settings();
+        judge_job_with(
+            &mut store,
+            &settings,
+            &[("first finding", "alpha"), ("second finding", "beta")],
+        );
+        edit_progress(&store, 1, |progress| {
+            progress.judge_invalid = vec![2, 0];
+        });
+        let offers = offers(&[("fake", 100_000)]);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert!(
+            batch[0]
+                .handles
+                .iter()
+                .any(|(_, target)| *target == Target::Record(record.id.clone())),
+            "{:?}",
+            batch[0].handles
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(0, "same", Some("F0")),
+                decision_json(1, "same", Some("F0")),
+            ])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.decided[0], Some(Decision::New));
+        assert_eq!(
+            progress.judged_against[0],
+            Some(vec![(record.id.clone(), 1)])
+        );
+        assert_eq!(progress.judged_earlier[0], Some(Vec::new()));
+        assert_eq!(progress.judge_fallbacks, BTreeSet::from([0]));
+        assert_eq!(progress.rejudges, 0);
+        assert_eq!(progress.judge_invalid, vec![3, 1]);
+
+        bump(&mut store, &record);
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert_eq!(
+            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            vec![1]
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(1, "new", None)])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.decided[0], None);
+        assert_eq!(progress.rejudges, 1);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert_eq!(
+            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            vec![0]
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+            &settings,
+            at(T3),
+        );
+
+        assert_eq!(outcome.state, JobState::Done, "{}", outcome.message);
+        assert_eq!(job_stats(&store, 1)["judge_fallbacks"], 1);
+    }
+
+    #[test]
+    fn invalid_answer_keeps_retarget_and_fallback_clears_it() {
+        let retarget = || crate::extract::Retarget {
+            excluded: vec![Target::Finding(0)],
+            offer: Vec::new(),
+        };
+        let fixture = |store: &mut Store, settings: &JobSettings| {
+            judge_job_with(
+                store,
+                settings,
+                &[
+                    ("first finding", "alpha"),
+                    ("second finding", "beta"),
+                    ("third finding", "gamma"),
+                ],
+            );
+            edit_progress(store, 1, |progress| {
+                progress.retarget.insert(1, retarget());
+            });
+        };
+        let offers = offers(&[("fake", 100_000)]);
+
+        // Case keep: an invalid decision leaves the retarget in place.
+        let mut store = Store::open_in_memory().unwrap();
+        let job_settings = settings();
+        fixture(&mut store, &job_settings);
+        let step = claim_at(&mut store, &job_settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert!(
+            batch[1]
+                .handles
+                .iter()
+                .all(|(_, target)| *target != Target::Finding(0)),
+            "{:?}",
+            batch[1].handles
+        );
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(0, "new", None),
+                decision_json(1, "same", Some("F0")),
+                decision_json(2, "new", None),
+            ])),
+            &job_settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.retarget.get(&1), Some(&retarget()));
+        assert_eq!(progress.judge_invalid[1], 1);
+
+        // Case accept: a valid decision clears the retarget.
+        let mut store = Store::open_in_memory().unwrap();
+        let job_settings = settings();
+        fixture(&mut store, &job_settings);
+        let step = claim_at(&mut store, &job_settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(0, "same", Some("F0")),
+                decision_json(1, "new", None),
+                decision_json(2, "new", None),
+            ])),
+            &job_settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.retarget.get(&1), None);
+
+        // Case fallback: a repeated invalid answer decides `new` and clears it.
+        let mut store = Store::open_in_memory().unwrap();
+        let job_settings = settings();
+        fixture(&mut store, &job_settings);
+        edit_progress(&store, 1, |progress| {
+            progress.judge_invalid[1] = 2;
+        });
+        let step = claim_at(&mut store, &job_settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(0, "new", None),
+                decision_json(1, "same", Some("F0")),
+                decision_json(2, "same", Some("F0")),
+            ])),
+            &job_settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.decided[1], Some(Decision::New));
+        assert_eq!(progress.judged_earlier[1], Some(vec![0]));
+        assert_eq!(progress.judged_against[1], Some(Vec::new()));
+        assert_eq!(progress.retarget.get(&1), None);
     }
 
     fn counting_semantic() -> (
