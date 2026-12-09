@@ -1846,25 +1846,33 @@ fn submit_judge(
             return set_failed(conn, row, &error, now);
         }
     };
+    let decisions: BTreeMap<usize, Decision> = decisions.into_iter().collect();
 
     fill_job_findings(conn, semantic, &progress.findings)?;
     let records = candidate_records(conn, semantic, &progress.findings)?;
     let sets = store_sets(&records);
-    let mut undecided = false;
-    for (index, decision) in decisions {
-        let listed = batch.iter().find(|listed| listed.finding == index);
-        let Some(listed) = listed else {
-            continue;
-        };
+    progress.align_snapshots();
+    let mut stale = false;
+    for listed in &batch {
+        let index = listed.finding;
         if index >= progress.findings.len() {
             continue;
+        }
+        let decision = decisions.get(&index).cloned();
+        if decision.is_none()
+            && let Some(slot) = progress.judge_invalid.get_mut(index)
+        {
+            *slot += 1;
         }
         let earlier_now =
             job_candidates(conn, semantic, &progress.findings, index, CANDIDATE_LIMIT)?;
         if sets[index] != listed.set || earlier_now != listed.earlier {
-            undecided = true;
+            stale = true;
             continue;
         }
+        let Some(decision) = decision else {
+            continue;
+        };
         if let Some(slot) = progress.decided.get_mut(index) {
             *slot = Some(decision);
         }
@@ -1876,18 +1884,7 @@ fn submit_judge(
         }
         progress.retarget.remove(&index);
     }
-    for listed in &batch {
-        if progress
-            .decided
-            .get(listed.finding)
-            .cloned()
-            .flatten()
-            .is_none()
-        {
-            undecided = true;
-        }
-    }
-    if undecided {
+    if stale {
         progress.rejudges += 1;
     }
     progress.batch = Vec::new();
@@ -2176,6 +2173,23 @@ mod tests {
 
     fn progress_at(store: &Store, id: i64) -> Progress {
         progress_of(&job_row_of(store, id)).unwrap()
+    }
+
+    fn edit_progress(store: &Store, job: i64, edit: impl FnOnce(&mut Progress)) {
+        let mut progress = progress_at(store, job);
+        edit(&mut progress);
+        write_progress(&store.conn, job, &progress).unwrap();
+    }
+
+    fn job_stats(store: &Store, job: i64) -> Value {
+        let text: String = store
+            .conn
+            .query_row("SELECT stats FROM jobs WHERE id = ?1", [job], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        serde_json::from_str(&text).unwrap()
     }
 
     fn extracted_turns(store: &Store, id: &str) -> i64 {
@@ -4091,7 +4105,223 @@ mod tests {
         let row = job_row_of(&store, job);
         assert_eq!(row.failures, 0);
         assert_eq!(row.last_error, None);
-        assert_eq!(progress_at(&store, job).decided[0], None);
+        assert_eq!(row.retry_at, None);
+        let progress = progress_at(&store, job);
+        assert_eq!(progress.decided[0], None);
+        assert_eq!(progress.judge_invalid, vec![1]);
+        assert_eq!(progress.rejudges, 0);
+        assert_eq!(failure_events(&store), 0);
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, job).batch;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].finding, 0);
+    }
+
+    #[test]
+    fn one_invalid_decision_keeps_the_valid_ones() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        judge_job_with(
+            &mut store,
+            &settings,
+            &[("first finding", "alpha"), ("second finding", "beta")],
+        );
+        let offers = offers(&[("fake", 100_000)]);
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert_eq!(
+            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(batch[0].handles.is_empty(), "{:?}", batch[0].handles);
+
+        let decisions = judge_json(json!([
+            decision_json(0, "same", Some("F0")),
+            decision_json(1, "new", None),
+        ]));
+        let outcome = submit_at(&mut store, &step, &decisions, &settings, at(T3));
+
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        assert_eq!(outcome.step, "judge");
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.decided, vec![None, Some(Decision::New)]);
+        assert_eq!(progress.judge_invalid, vec![1, 0]);
+        assert_eq!(progress.rejudges, 0);
+        assert_eq!(failure_events(&store), 0);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].finding, 0);
+    }
+
+    #[test]
+    fn invalid_only_round_leaves_rejudges_unchanged() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        judge_job_with(
+            &mut store,
+            &settings,
+            &[("first finding", "alpha"), ("second finding", "beta")],
+        );
+        let offers = offers(&[("fake", 100_000)]);
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+
+        let decisions = judge_json(json!([
+            decision_json(0, "same", Some("F0")),
+            decision_json(1, "same", Some("F0")),
+        ]));
+        let outcome = submit_at(&mut store, &step, &decisions, &settings, at(T3));
+
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        assert_eq!(outcome.step, "judge");
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.decided, vec![None, None]);
+        assert_eq!(progress.judge_invalid, vec![1, 1]);
+        assert_eq!(progress.rejudges, 0);
+    }
+
+    #[test]
+    fn mixed_stale_round_adds_one_rejudge_per_stale_check() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed_record(
+            &mut store,
+            "Deploy day",
+            "monday",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        let settings = settings();
+        judge_job_with(
+            &mut store,
+            &settings,
+            &[
+                ("Deploy day", "we deploy on monday"),
+                ("Deploy day", "we deploy on tuesday"),
+                ("Kafka retention", "seven weeks"),
+            ],
+        );
+        let offers = offers(&[("fake", 100_000)]);
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        // Fixture precondition: the record is a candidate of 0 and 1 only.
+        for index in 0..3 {
+            let has_record = batch[index]
+                .handles
+                .iter()
+                .any(|(_, target)| *target == Target::Record(record.id.clone()));
+            assert_eq!(has_record, index < 2, "finding {index}: {batch:?}");
+        }
+
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        let decisions = judge_json(json!([
+            decision_json(0, "same", Some(&record_handle(&prompt, 0))),
+            decision_json(1, "same", Some("F0")),
+            decision_json(2, "same", Some("R9")),
+        ]));
+        let outcome = submit_at(&mut store, &step, &decisions, &settings, at(T3));
+
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        assert_eq!(outcome.step, "judge");
+        let progress = progress_at(&store, 1);
+        assert!(progress.decided[0].is_some(), "{:?}", progress.decided);
+        assert_eq!(progress.judge_invalid, vec![0, 1, 1]);
+        assert_eq!(progress.rejudges, 0);
+
+        let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert_eq!(
+            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        bump(&mut store, &record);
+        let decisions = judge_json(json!([
+            decision_json(1, "new", None),
+            decision_json(2, "same", Some("R9")),
+        ]));
+        let outcome = submit_at(&mut store, &step, &decisions, &settings, at(T3));
+
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.rejudges, 2);
+        assert!(progress.decided.iter().all(Option::is_none), "{:?}", progress.decided);
+        assert_eq!(progress.judge_invalid, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn stale_invalid_rounds_still_exhaust_rejudges() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (record, job) = judge_case(&mut store);
+        let settings = settings();
+        let offers = offers(&[("fake", 150_000)]);
+
+        for round in 0..4 {
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.step, "judge");
+            bump(&mut store, &record);
+            let outcome = submit_at(
+                &mut store,
+                &step,
+                &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+                &settings,
+                at(T2),
+            );
+            if round < 3 {
+                assert_eq!(outcome.state, JobState::Pending, "round {round}");
+            } else {
+                assert_eq!(outcome.state, JobState::Failed, "round {round}");
+            }
+        }
+
+        let row = job_row_of(&store, job);
+        assert!(
+            row.last_error
+                .as_deref()
+                .unwrap()
+                .contains("candidate records kept changing")
+        );
+        let progress = progress_at(&store, job);
+        assert_eq!(progress.judge_invalid, vec![4]);
+        assert!(progress.judge_fallbacks.is_empty());
+    }
+
+    #[test]
+    fn unparseable_judge_output_fails_the_step_with_retry() {
+        for output in [
+            "not json",
+            r#"{"decisions": null}"#,
+            r#"{"decisions": {"finding": 0}}"#,
+            r#"{"decisions": 3}"#,
+            r#"{"verdict": []}"#,
+        ] {
+            let mut store = Store::open_in_memory().unwrap();
+            let (_record, job) = judge_case(&mut store);
+            let settings = settings();
+            let offers = offers(&[("fake", 150_000)]);
+            let step = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+            assert_eq!(step.step, "judge");
+
+            let outcome = submit_at(&mut store, &step, output, &settings, at(T2));
+
+            assert_eq!(outcome.state, JobState::Failed, "{output}");
+            let row = job_row_of(&store, job);
+            assert_eq!(row.failures, 1, "{output}");
+            assert_eq!(
+                row.retry_at.as_deref(),
+                Some((at(T2) + SignedDuration::from_secs(60)).to_string().as_str()),
+                "{output}"
+            );
+            assert_eq!(failure_events(&store), 1, "{output}");
+            assert_eq!(progress_at(&store, job).judge_invalid, vec![0], "{output}");
+        }
     }
 
     #[test]
