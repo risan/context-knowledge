@@ -5040,7 +5040,7 @@ mod tests {
     fn invalid_answer_keeps_retarget_and_fallback_clears_it() {
         let retarget = || crate::extract::Retarget {
             excluded: vec![Target::Finding(0)],
-            offer: Vec::new(),
+            offer: vec![1],
         };
         let fixture = |store: &mut Store, settings: &JobSettings| {
             judge_job_with(
@@ -5053,7 +5053,7 @@ mod tests {
                 ],
             );
             edit_progress(store, 1, |progress| {
-                progress.retarget.insert(1, retarget());
+                progress.retarget.insert(2, retarget());
             });
         };
         let offers = offers(&[("fake", 100_000)]);
@@ -5066,28 +5066,28 @@ mod tests {
         assert_eq!(step.step, "judge");
         let batch = progress_at(&store, 1).batch;
         assert!(
-            batch[1]
+            batch[2]
                 .handles
                 .iter()
                 .all(|(_, target)| *target != Target::Finding(0)),
             "{:?}",
-            batch[1].handles
+            batch[2].handles
         );
         let outcome = submit_at(
             &mut store,
             &step,
             &judge_json(json!([
                 decision_json(0, "new", None),
-                decision_json(1, "same", Some("F0")),
-                decision_json(2, "new", None),
+                decision_json(1, "new", None),
+                decision_json(2, "same", Some("F0")),
             ])),
             &job_settings,
             at(T3),
         );
         assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
         let progress = progress_at(&store, 1);
-        assert_eq!(progress.retarget.get(&1), Some(&retarget()));
-        assert_eq!(progress.judge_invalid[1], 1);
+        assert_eq!(progress.retarget.get(&2), Some(&retarget()));
+        assert_eq!(progress.judge_invalid[2], 1);
 
         // Case accept: a valid decision clears the retarget.
         let mut store = Store::open_in_memory().unwrap();
@@ -5108,14 +5108,14 @@ mod tests {
         );
         assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
         let progress = progress_at(&store, 1);
-        assert_eq!(progress.retarget.get(&1), None);
+        assert_eq!(progress.retarget.get(&2), None);
 
         // Case fallback: a repeated invalid answer decides `new` and clears it.
         let mut store = Store::open_in_memory().unwrap();
         let job_settings = settings();
         fixture(&mut store, &job_settings);
         edit_progress(&store, 1, |progress| {
-            progress.judge_invalid[1] = 2;
+            progress.judge_invalid[2] = 2;
         });
         let step = claim_at(&mut store, &job_settings, &offers, at(T3)).unwrap();
         assert_eq!(step.step, "judge");
@@ -5123,8 +5123,8 @@ mod tests {
             &mut store,
             &step,
             &judge_json(json!([
-                decision_json(0, "new", None),
-                decision_json(1, "same", Some("F0")),
+                decision_json(0, "same", Some("F0")),
+                decision_json(1, "new", None),
                 decision_json(2, "same", Some("F0")),
             ])),
             &job_settings,
@@ -5132,10 +5132,10 @@ mod tests {
         );
         assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
         let progress = progress_at(&store, 1);
-        assert_eq!(progress.decided[1], Some(Decision::New));
-        assert_eq!(progress.judged_earlier[1], Some(vec![0]));
-        assert_eq!(progress.judged_against[1], Some(Vec::new()));
-        assert_eq!(progress.retarget.get(&1), None);
+        assert_eq!(progress.decided[2], Some(Decision::New));
+        assert_eq!(progress.judged_earlier[2], Some(vec![0, 1]));
+        assert_eq!(progress.judged_against[2], Some(Vec::new()));
+        assert_eq!(progress.retarget.get(&2), None);
     }
 
     fn counting_semantic() -> (
