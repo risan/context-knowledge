@@ -110,7 +110,8 @@ pub struct Listed {
     /// Earlier-finding candidates at claim time, before retarget offers.
     #[serde(default)]
     pub earlier: Vec<usize>,
-    /// Handle (`"R1"..` or `"F<j>"`) to the target it names.
+    /// Handle (`"R1"..` or `"S1"..`; batches saved before `S` handles hold
+    /// `"F<j>"`) to the target it names.
     pub handles: Vec<(String, Target)>,
 }
 

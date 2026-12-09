@@ -481,6 +481,7 @@ fn build_judge_items(
     let records = candidate_records(conn, semantic, findings)?;
     let mut items = Vec::new();
     let mut handle_number = 0;
+    let mut session_number = 0;
     for &index in undecided {
         let retarget = progress.retarget.get(&index);
         let excluded: HashSet<Target> = retarget
@@ -521,7 +522,8 @@ fn build_judge_items(
             if earlier_index >= index || excluded.contains(&target) {
                 continue;
             }
-            let handle = format!("F{earlier_index}");
+            session_number += 1;
+            let handle = format!("S{session_number}");
             candidates.push(OwnedCandidate {
                 handle: handle.clone(),
                 content: findings[earlier_index].content.clone(),
@@ -1963,6 +1965,8 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use jiff::{SignedDuration, Timestamp};
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -3666,6 +3670,21 @@ mod tests {
             .to_string()
     }
 
+    fn session_handle(batch: &[Listed], finding: usize, earlier: usize) -> String {
+        let listed = batch
+            .iter()
+            .find(|listed| listed.finding == finding)
+            .unwrap_or_else(|| panic!("finding {finding} is not listed: {batch:?}"));
+        listed
+            .handles
+            .iter()
+            .find(|(_, target)| *target == Target::Finding(earlier))
+            .map(|(handle, _)| handle.clone())
+            .unwrap_or_else(|| {
+                panic!("finding {finding} has no handle for finding {earlier}: {batch:?}")
+            })
+    }
+
     fn extract_until_judge(
         store: &mut Store,
         settings: &JobSettings,
@@ -3875,7 +3894,13 @@ mod tests {
             .iter()
             .map(|(handle, _)| handle.as_str())
             .collect();
-        assert!(handles.contains(&"F0"), "{handles:?}");
+        assert!(
+            built[0]
+                .handles
+                .iter()
+                .any(|(handle, target)| handle.starts_with('S') && *target == Target::Finding(0)),
+            "{handles:?}"
+        );
     }
 
     /// Job 1 at step `judge` with the given findings, none decided.
@@ -3953,7 +3978,9 @@ mod tests {
             .iter()
             .filter_map(|candidate| candidate["record"].as_str())
             .collect();
-        assert!(handles.contains(&"F0"), "{handles:?}");
+        let batch = stored_progress(&store, 1).batch;
+        let handle = session_handle(&batch, 1, 0);
+        assert!(handles.contains(&handle.as_str()), "{handles:?}");
     }
 
     #[test]
@@ -4064,6 +4091,94 @@ mod tests {
         assert_eq!(row.failures, 0);
         assert_eq!(row.last_error, None);
         assert_eq!(progress_at(&store, job).decided[0], None);
+    }
+
+    #[test]
+    fn session_candidates_get_s_handles() {
+        let mut store = Store::open_in_memory().unwrap();
+        let settings = settings();
+        judge_job_with(
+            &mut store,
+            &settings,
+            &[
+                ("first finding", "alpha"),
+                ("second finding", "beta"),
+                ("third finding", "gamma"),
+                ("fourth finding", "delta"),
+            ],
+        );
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 100_000)]), at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+
+        // Fixture precondition: findings 2 and 3 list earlier findings.
+        for finding in [2, 3] {
+            assert!(
+                batch.iter().any(|listed| listed.finding == finding
+                    && listed
+                        .handles
+                        .iter()
+                        .any(|(_, target)| matches!(target, Target::Finding(_)))),
+                "finding {finding} lists no earlier finding: {batch:?}"
+            );
+        }
+
+        for listed in &batch {
+            let offered: BTreeSet<usize> = listed
+                .handles
+                .iter()
+                .filter_map(|(_, target)| match target {
+                    Target::Finding(earlier) => Some(*earlier),
+                    Target::Record(_) => None,
+                })
+                .collect();
+            let earlier: BTreeSet<usize> = listed.earlier.iter().copied().collect();
+            assert_eq!(offered, earlier, "{listed:?}");
+            for (handle, target) in &listed.handles {
+                match target {
+                    Target::Finding(_) => assert!(handle.starts_with('S'), "{handle}"),
+                    Target::Record(_) => assert!(handle.starts_with('R'), "{handle}"),
+                }
+            }
+        }
+
+        for item in prompt["findings"].as_array().unwrap() {
+            let finding = item["finding"].as_i64().unwrap() as usize;
+            let listed = batch
+                .iter()
+                .find(|listed| listed.finding == finding)
+                .unwrap();
+            let prompt_handles: Vec<&str> = item["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|candidate| candidate["record"].as_str().unwrap())
+                .collect();
+            let batch_handles: Vec<&str> = listed
+                .handles
+                .iter()
+                .map(|(handle, _)| handle.as_str())
+                .collect();
+            assert_eq!(prompt_handles, batch_handles);
+            let finding_handle = "F".to_string() + &finding.to_string();
+            assert!(
+                !prompt_handles.contains(&finding_handle.as_str()),
+                "{prompt_handles:?}"
+            );
+        }
+
+        let decisions = judge_json(json!([
+            decision_json(0, "new", None),
+            decision_json(1, "new", None),
+            decision_json(2, "new", None),
+            decision_json(3, "same", Some(&session_handle(&batch, 3, 1))),
+        ]));
+        let parsed = parse_judge(&decisions, &batch).unwrap();
+        assert!(
+            parsed.contains(&(3, Decision::Same(Target::Finding(1)))),
+            "{parsed:?}"
+        );
     }
 
     #[test]
@@ -4747,6 +4862,8 @@ mod tests {
 
         let step = claim_at(&mut store, &settings, &judge_offers, at(T3)).unwrap();
         assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, step.job).batch;
+        let handle = session_handle(&batch, 1, 0);
         let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
         assert_eq!(prompt["findings"].as_array().unwrap().len(), 1);
         let candidates = prompt["findings"][0]["candidates"].as_array().unwrap();
@@ -4754,7 +4871,7 @@ mod tests {
             .iter()
             .map(|candidate| candidate["record"].as_str().unwrap())
             .collect();
-        assert!(handles.contains(&"F0"), "{handles:?}");
+        assert!(handles.contains(&handle.as_str()), "{handles:?}");
         assert!(
             !handles.iter().any(|handle| handle.starts_with('R')),
             "{handles:?}"
@@ -4762,7 +4879,7 @@ mod tests {
         let outcome = submit_at(
             &mut store,
             &step,
-            &judge_json(json!([decision_json(1, "changed", Some("F0"))])),
+            &judge_json(json!([decision_json(1, "changed", Some(&handle))])),
             &settings,
             at(T3),
         );
@@ -4880,18 +4997,20 @@ mod tests {
         assert_eq!(outcome.state, JobState::Pending);
 
         let step = claim_at(&mut store, &settings, &offers, at(T3)).unwrap();
+        let batch = progress_at(&store, step.job).batch;
+        let handle = session_handle(&batch, 1, 0);
         let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
         let candidates = prompt["findings"][0]["candidates"].as_array().unwrap();
         let handles: Vec<&str> = candidates
             .iter()
             .map(|candidate| candidate["record"].as_str().unwrap())
             .collect();
-        assert!(handles.contains(&"F0"), "{handles:?}");
+        assert!(handles.contains(&handle.as_str()), "{handles:?}");
         assert!(!handles.contains(&"R1"), "{handles:?}");
         let outcome = submit_at(
             &mut store,
             &step,
-            &judge_json(json!([decision_json(1, "changed", Some("F0"))])),
+            &judge_json(json!([decision_json(1, "changed", Some(&handle))])),
             &settings,
             at(T3),
         );
@@ -4988,12 +5107,13 @@ mod tests {
         assert_eq!(outcome.state, JobState::Pending);
 
         let step = claim_at(&mut store, &settings, &judge_offers, at(T4)).unwrap();
+        let batch = progress_at(&store, step.job).batch;
         let outcome = submit_at(
             &mut store,
             &step,
             &judge_json(json!([
-                decision_json(1, "changed", Some("F0")),
-                decision_json(2, "changed", Some("F0")),
+                decision_json(1, "changed", Some(&session_handle(&batch, 1, 0))),
+                decision_json(2, "changed", Some(&session_handle(&batch, 2, 0))),
             ])),
             &settings,
             at(T4),
@@ -5001,6 +5121,7 @@ mod tests {
         assert_eq!(outcome.state, JobState::Pending);
 
         let step = claim_at(&mut store, &settings, &judge_offers, at(T4)).unwrap();
+        let batch = progress_at(&store, step.job).batch;
         let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
         let listed: Vec<i64> = prompt["findings"]
             .as_array()
@@ -5012,7 +5133,11 @@ mod tests {
         let outcome = submit_at(
             &mut store,
             &step,
-            &judge_json(json!([decision_json(2, "changed", Some("F1"))])),
+            &judge_json(json!([decision_json(
+                2,
+                "changed",
+                Some(&session_handle(&batch, 2, 1))
+            )])),
             &settings,
             at(T4),
         );
@@ -5121,21 +5246,21 @@ mod tests {
                     })
                     .collect(),
                 [1, 2, 3, 4] => vec![
-                    decision_json(1, "changed", Some("F0")),
-                    decision_json(2, "changed", Some("F0")),
-                    decision_json(3, "changed", Some("F0")),
-                    decision_json(4, "same", Some("F0")),
+                    decision_json(1, "changed", Some(&session_handle(&batch, 1, 0))),
+                    decision_json(2, "changed", Some(&session_handle(&batch, 2, 0))),
+                    decision_json(3, "changed", Some(&session_handle(&batch, 3, 0))),
+                    decision_json(4, "same", Some(&session_handle(&batch, 4, 0))),
                 ],
                 [2, 3, 4] => vec![
-                    decision_json(2, "changed", Some("F1")),
-                    decision_json(3, "changed", Some("F1")),
-                    decision_json(4, "same", Some("F1")),
+                    decision_json(2, "changed", Some(&session_handle(&batch, 2, 1))),
+                    decision_json(3, "changed", Some(&session_handle(&batch, 3, 1))),
+                    decision_json(4, "same", Some(&session_handle(&batch, 4, 1))),
                 ],
                 [3, 4] => vec![
-                    decision_json(3, "changed", Some("F2")),
-                    decision_json(4, "same", Some("F2")),
+                    decision_json(3, "changed", Some(&session_handle(&batch, 3, 2))),
+                    decision_json(4, "same", Some(&session_handle(&batch, 4, 2))),
                 ],
-                [4] => vec![decision_json(4, "same", Some("F3"))],
+                [4] => vec![decision_json(4, "same", Some(&session_handle(&batch, 4, 3)))],
                 other => panic!("unexpected judge batch {other:?}"),
             };
             let outcome = submit_at(
@@ -6307,7 +6432,13 @@ mod tests {
         let second: Vec<&str> = built[0].handles.iter().map(|(h, _)| h.as_str()).collect();
         assert!(second.is_empty(), "{second:?}");
         let third: Vec<&str> = built[1].handles.iter().map(|(h, _)| h.as_str()).collect();
-        assert!(third.iter().all(|handle| *handle != "F1"), "{third:?}");
+        assert!(
+            built[1]
+                .handles
+                .iter()
+                .all(|(_, target)| *target != Target::Finding(1)),
+            "{third:?}"
+        );
     }
 
     #[test]
