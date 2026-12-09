@@ -441,6 +441,11 @@ exactly as an accepted decision, and adds to `rejudges` only for staleness.
 | Must not change: extraction, quote checks, record writes, dedupe | S7 (full suite) |
 | Must not change: backoff, failure events, leases, manual retry for other errors | S5 (`unparseable_judge_output_fails_the_step_with_retry`), S7 (`provider_failure_backs_off_and_auto_retries`, `failure_events_survive_retry_and_success`, `stale_lease_result_is_refused`, `retry_requeues_a_failed_job`, `repeated_rejudge_exhaustion_backs_off`) |
 
+## Changes after build
+
+- check: `session_candidates_get_s_handles` also asserts S handles are unique across the whole prompt and that another finding's S handle resolves to nothing (c06c633).
+- check: `invalid_answer_keeps_retarget_and_fallback_clears_it` retargets finding 2 with a non-empty offer, so offers must survive an invalid answer and clear on acceptance and fallback (1787ede).
+
 ## Review round 1 — 2026-12-09
 - Codex sol (effort high) verified the plan against ca20b6f: no findings.
 - Accepted: none. Pushed back: none. Escalated: none.

@@ -1,5 +1,7 @@
 # Build report — one bad judge decision fails the whole extraction job
 
+Status: complete
+
 Branch: `fix/judge-invalid-decisions`, built from main `ca20b6f` in worktree
 `.claude/worktrees/judge-invalid-decisions`. Every Step committed alone; no
 push.
