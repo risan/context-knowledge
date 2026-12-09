@@ -5,6 +5,11 @@ use serde_json::Value;
 use crate::collect::state::Position;
 use crate::model::Harness;
 
+/// The version of the touched-path detection rules. It is part of the persisted
+/// rules key, so a change that finds more paths bumps it and every session is
+/// counted again once.
+pub const DETECTION_VERSION: u32 = 2;
+
 /// Per-session touched-repository counts, kept in client state (D3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Touched {
@@ -178,9 +183,11 @@ fn walk(value: &Value, key: Option<&str>, join_command_arrays: bool, out: &mut V
     match value {
         Value::String(text) => {
             if matches!(key, Some("command" | "cmd")) {
-                out.extend(command_candidates(text));
+                out.extend(shell_value_candidates(text));
             } else if whole_value_candidate(text) {
                 out.push(text.clone());
+            } else {
+                out.extend(quoted_path_candidates(text));
             }
         }
         Value::Array(items) => {
@@ -190,7 +197,7 @@ fn walk(value: &Value, key: Option<&str>, join_command_arrays: bool, out: &mut V
                 && items.iter().all(Value::is_string);
             if joined {
                 let command: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
-                out.extend(command_candidates(&command.join(" ")));
+                out.extend(shell_value_candidates(&command.join(" ")));
             } else {
                 for item in items {
                     walk(item, None, join_command_arrays, out);
@@ -204,6 +211,90 @@ fn walk(value: &Value, key: Option<&str>, join_command_arrays: bool, out: &mut V
         }
         _ => {}
     }
+}
+
+/// A shell command's own candidates, then the quoted paths its lexer did not
+/// already find (a script passed as an argument, for example).
+fn shell_value_candidates(command: &str) -> Vec<String> {
+    let mut candidates = command_candidates(command);
+    for literal in quoted_path_candidates(command) {
+        if !candidates.contains(&literal) {
+            candidates.push(literal);
+        }
+    }
+
+    candidates
+}
+
+/// Quoted string literals ('...' or "...") that are an absolute path, in order
+/// of appearance. A backslash keeps the next character inside the literal, so
+/// an escaped delimiter does not end it; the escape stays in the text as
+/// written. A literal never spans a line, and an unterminated one adds
+/// nothing. This is a heuristic: a quoted search pattern that looks like a
+/// path counts too.
+fn quoted_path_candidates(text: &str) -> Vec<String> {
+    let text = without_patch_bodies(text);
+    let mut candidates = Vec::new();
+    let mut open: Option<(char, String)> = None;
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        let Some((delimiter, mut content)) = open.take() else {
+            if character == '"' || character == '\'' {
+                open = Some((character, String::new()));
+            }
+
+            continue;
+        };
+        if character == delimiter {
+            if whole_value_candidate(&content) {
+                candidates.push(content);
+            }
+        } else if character == '\n' {
+            // The literal is unterminated.
+        } else if character == '\\' {
+            content.push(character);
+            match characters.next() {
+                Some('\n') | None => {}
+                Some(escaped) => {
+                    content.push(escaped);
+                    open = Some((delimiter, content));
+                }
+            }
+        } else {
+            content.push(character);
+            open = Some((delimiter, content));
+        }
+    }
+
+    candidates
+}
+
+/// The text with every embedded `*** Begin Patch` ... `*** End Patch` body cut
+/// out (an unclosed patch runs to the end), each cut leaving a line break: the
+/// code a patch writes is not a place the session touched.
+fn without_patch_bodies(text: &str) -> std::borrow::Cow<'_, str> {
+    const BEGIN: &str = "*** Begin Patch";
+    const END: &str = "*** End Patch";
+    if !text.contains(BEGIN) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find(BEGIN) {
+        kept.push_str(&rest[..begin]);
+        kept.push('\n');
+        let body = &rest[begin + BEGIN.len()..];
+        match body.find(END) {
+            Some(end) => rest = &body[end + END.len()..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    kept.push_str(rest);
+
+    std::borrow::Cow::Owned(kept)
 }
 
 /// Splits a shell command with a conservative lexer: whitespace separation,
@@ -403,9 +494,148 @@ mod tests {
             custom_candidates(Some("exec"), &json!("/abs/x")),
             strings(&["/abs/x"])
         );
+        // A JSON-looking string is not decoded; its quoted literal is scanned.
         assert_eq!(
             custom_candidates(Some("exec"), &json!("{\"a\":\"/x\"}")),
+            strings(&["/x"])
+        );
+    }
+
+    #[test]
+    fn quoted_absolute_paths_in_a_root_script_string_are_candidates() {
+        let script = "const r = await tools.exec_command({cmd:\"nl -ba app/Services/PaginatedList.php\", workdir:\"/home/risan/code/jb-admin-api\"});\ntools.exec_command({cmd:'ls', workdir:'~/code/other'});";
+
+        assert_eq!(
+            custom_candidates(Some("exec"), &json!(script)),
+            strings(&["/home/risan/code/jb-admin-api", "~/code/other"])
+        );
+        assert_eq!(
+            custom_candidates(Some("exec"), &json!("probe(\"/home/risan/AGENTS.md\")")),
+            strings(&["/home/risan/AGENTS.md"])
+        );
+    }
+
+    #[test]
+    fn quoted_paths_are_found_under_any_key_and_in_decoded_arguments() {
+        assert_eq!(
+            input_candidates(&json!({"script": "run('/a/b')", "nested": [{"code": "x(\"~/c\")"}]})),
+            strings(&["~/c", "/a/b"])
+        );
+        let decoded = json!({"source": "open(\"/a/b\")"});
+
+        assert_eq!(
+            encoded_candidates(&Value::String(decoded.to_string())),
+            strings(&["/a/b"])
+        );
+        assert_eq!(
+            encoded_candidates(&Value::String("open(\"/a/b\")".to_string())),
             Vec::<String>::new()
+        );
+        assert_eq!(
+            encoded_candidates(&Value::String(
+                "{\"source\":\"open(\\\"/a/b\\\")\"".to_string()
+            )),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn quoted_literals_with_expansion_characters_or_a_relative_start_are_ignored() {
+        let script = "f(\"/a/*.rs\", '/a/$HOME', \"/a/{b,c}\", '/a/`id`', \"/a/?\", \"rel/x\", \"./y\", \"\", '~', \"~x/y\")";
+
+        assert_eq!(
+            input_candidates(&json!({"script": script})),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_whole_path_value_is_not_scanned_for_literals() {
+        assert_eq!(
+            input_candidates(&json!({"path": "/abs/x \"/abs/y\""})),
+            strings(&["/abs/x \"/abs/y\""])
+        );
+        assert_eq!(input_candidates(&json!("/abs/x")), strings(&["/abs/x"]));
+    }
+
+    #[test]
+    fn an_escaped_delimiter_does_not_end_a_literal() {
+        assert_eq!(
+            input_candidates(&json!("f(\"/a/b\\\" + \\\"/c/d\")")),
+            strings(&["/a/b\\\" + \\\"/c/d"])
+        );
+        assert_eq!(
+            input_candidates(&json!("f('/a/b\\' + \"/c/d\"', '/e')")),
+            strings(&["/a/b\\' + \"/c/d\"", "/e"])
+        );
+        // The other quote kind does not end a literal either.
+        assert_eq!(
+            input_candidates(&json!("f(\"/a/it's\", '/b')")),
+            strings(&["/a/it's", "/b"])
+        );
+    }
+
+    #[test]
+    fn an_unterminated_literal_adds_nothing() {
+        assert_eq!(input_candidates(&json!("f(\"/a/b")), Vec::<String>::new());
+        assert_eq!(
+            input_candidates(&json!("f(\"/a/ok\", \"/a/open")),
+            strings(&["/a/ok"])
+        );
+        // A literal never spans a line, so an apostrophe in a comment is harmless.
+        assert_eq!(
+            input_candidates(&json!("x();\n// don't\nrun(\"/a/b\")")),
+            strings(&["/a/b"])
+        );
+        assert_eq!(
+            input_candidates(&json!("f(\"/a/b\ng('/d')")),
+            strings(&["/d"])
+        );
+    }
+
+    #[test]
+    fn command_values_keep_their_candidates_and_gain_quoted_ones_once() {
+        let command = |text: &str| input_candidates(&json!({"command": text}));
+
+        assert_eq!(command("cat \"/x/my dir/f\""), strings(&["/x/my dir/f"]));
+        assert_eq!(command("echo '/x/y'"), strings(&["/x/y"]));
+        assert_eq!(
+            command("node run.js --opts={cwd:\"/n/m\"} /abs/run.sh"),
+            strings(&["/abs/run.sh", "/n/m"])
+        );
+        assert_eq!(command("cd ../c && cat '/x/y'"), strings(&["../c", "/x/y"]));
+    }
+
+    #[test]
+    fn apply_patch_bodies_ignore_quoted_literals() {
+        let patch =
+            "*** Begin Patch\n*** Update File: src/x.rs\n+let p = \"/abs/evil\";\n*** End Patch\n";
+
+        assert_eq!(
+            custom_candidates(Some("apply_patch"), &json!(patch)),
+            strings(&["src/x.rs"])
+        );
+    }
+
+    #[test]
+    fn embedded_patch_bodies_are_not_scanned_for_literals() {
+        let script = "tools.apply_patch(`*** Begin Patch\n*** Update File: src/config.rs\n+const P: &str = \"/abs/evil\";\n*** End Patch`);\nread('/abs/kept');";
+
+        assert_eq!(
+            input_candidates(&json!({"script": script})),
+            strings(&["/abs/kept"])
+        );
+        // The shell lexer keeps its own behavior; only the literal scan skips the body.
+        assert_eq!(
+            quoted_path_candidates(&format!("apply_patch <<'EOF'\n{script}\nEOF")),
+            strings(&["/abs/kept"])
+        );
+        // An unclosed patch runs to the end; text before it still counts.
+        assert_eq!(
+            input_candidates(
+                &json!({"script": "read('/abs/kept'); p(\"*** Begin Patch\n+x(\\\"/abs/evil\\\")\""})
+            ),
+            strings(&["/abs/kept"])
         );
     }
 
