@@ -22,6 +22,8 @@ A turn too long for one message arrives in pieces over several messages ("piece"
 summary: at most 1200 characters on what the session worked on, what was decided and what is still open. When previous_summary is given, the turns continue that session: return one updated summary of the whole session so far.
 
 findings: only knowledge that would be costly to rediscover later, such as decisions and their reasons, gotchas, non-obvious facts about systems, repos, tools or people, preferences, procedures, relationships between systems, or any other kind of knowledge. Skip what the code or docs already make obvious, transient state and small talk. Judge by content, never by length: a two-line session can hold one finding, and a long session can hold none. "findings": [] is a valid answer.
+- Skip standalone completion or status reports and incidental changing counts or lists, such as a review, test or check passing, a PR or task's progress. From a review or test, extract the knowledge it established, not whether it passed or failed. Keep supported facts, gotchas, constraints, procedures and decisions that will matter later, including knowledge that holds for a limited time (valid_from, valid_until). The summary may still record progress and open work.
+- In the summary, titles and bodies, never infer anyone's name or pronouns. Use a name or role the session establishes, or the neutral "they" when pronouns are unknown. Pronouns the session itself states may be kept. Quotes stay verbatim.
 - One fact per finding. When two statements could be true or false independently, make two findings.
 - kind: a short lowercase name for the kind of knowledge (decision, gotcha, fact, preference, procedure, relationship, or any other word that fits better).
 - title: one line, at most 120 characters.
@@ -582,7 +584,7 @@ mod tests {
                         scope: "global".to_string()
                     },
                 ],
-                budget: 28780,
+                budget: 28070,
             }
         );
         let prompt = extract_prompt(&prompt_session, Some("s1"), &titles, &turns, Some(&span));
@@ -912,6 +914,41 @@ mod tests {
         assert!(
             EXTRACT_SYSTEM.contains("add stronger support for it, such as the user stating it")
         );
+    }
+
+    #[test]
+    fn extract_prompt_skips_status_reports_and_keeps_durable_knowledge() {
+        for text in [
+            "Skip standalone completion or status reports and incidental changing counts or lists",
+            "a review, test or check passing, a PR or task's progress",
+            "extract the knowledge it established, not whether it passed or failed",
+            "Keep supported facts, gotchas, constraints, procedures and decisions that will matter later",
+            "including knowledge that holds for a limited time (valid_from, valid_until)",
+            "The summary may still record progress and open work.",
+        ] {
+            assert!(EXTRACT_SYSTEM.contains(text), "{text}");
+        }
+        // The earlier rules and the example answer stay.
+        for text in [
+            "Skip what the code or docs already make obvious, transient state and small talk.",
+            "\"findings\": [] is a valid answer",
+            "{\"summary\": \"Moved the widgets deploy to Mondays;",
+            "- One fact per finding.",
+        ] {
+            assert!(EXTRACT_SYSTEM.contains(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn extract_prompt_never_guesses_names_or_pronouns() {
+        for text in [
+            "In the summary, titles and bodies, never infer anyone's name or pronouns.",
+            "Use a name or role the session establishes, or the neutral \"they\" when pronouns are unknown.",
+            "Pronouns the session itself states may be kept.",
+            "Quotes stay verbatim.",
+        ] {
+            assert!(EXTRACT_SYSTEM.contains(text), "{text}");
+        }
     }
 
     #[test]
