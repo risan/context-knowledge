@@ -342,8 +342,6 @@ fn turn_from_row(row: (i64, String, Option<String>, String)) -> Result<PartTurn,
     })
 }
 
-/// Reads the session range only as far as the next part needs it: one turn
-/// while a piece is in progress, else whole turns while they fit the budget.
 /// The class `first` takes when it continues a turn collect split: walks back
 /// over the stored chunks it continues and classifies the chain's head.
 fn inherited_class(
@@ -365,8 +363,10 @@ fn inherited_class(
     Ok(class)
 }
 
-/// The turns a claim may cover, with `shown` set on the tool results cut to
-/// `keep` chars at each end, so the budget walk counts what is sent.
+/// Reads the session range only as far as the next part needs it: one turn
+/// while a piece is in progress, else whole turns while they fit the budget.
+/// With `keep` > 0, tool results get `shown` cut to `keep` chars at each end,
+/// so the budget walk counts what is sent.
 fn load_claim_turns(
     conn: &Connection,
     session_seq: i64,
