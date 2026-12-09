@@ -1973,11 +1973,14 @@ impl Store {
         settings: &JobSettings,
         _now: Timestamp,
     ) -> Result<JobsStatus, StoreError> {
+        // Skipped sub-agent jobs are counted on their own, never as pending
+        // work (R6).
+        let skipped = skipped_subagent(settings);
         let mut counts = JobCounts::default();
         {
-            let mut statement = self
-                .conn
-                .prepare("SELECT state, COUNT(*) FROM jobs GROUP BY state")?;
+            let mut statement = self.conn.prepare(&format!(
+                "SELECT state, COUNT(*) FROM jobs WHERE NOT ({skipped}) GROUP BY state"
+            ))?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
@@ -1996,10 +1999,11 @@ impl Store {
         let waiting_sessions: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM sessions s
              WHERE s.turn_count > s.extracted_turns
+               AND (?1 OR s.parent_native_id IS NULL)
                AND NOT EXISTS (SELECT 1 FROM jobs j
                                WHERE j.session_seq = s.seq AND j.job_type = 'extraction'
                                  AND j.state <> 'done')",
-            [],
+            [settings.subagents],
             |row| row.get(0),
         )?;
 
@@ -2040,19 +2044,30 @@ impl Store {
             },
         )?;
         let waiting_for_earlier: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM jobs j
+            &format!(
+                "SELECT COUNT(*) FROM jobs j
              WHERE j.job_type = 'extraction' AND j.state = 'pending'
-               AND j.step IN ('finalize', 'judge')
+               AND j.step IN ('finalize', 'judge') AND NOT ({skipped})
                AND EXISTS (SELECT 1 FROM jobs e
                            WHERE e.id <> j.id AND e.job_type = 'extraction'
                              AND (e.state = 'running'
                                   OR (e.state = 'pending'
                                       AND json_extract(e.progress, '$.admitted') = 1))
                              AND (e.order_at < j.order_at
-                                  OR (e.order_at = j.order_at AND e.id < j.id)))",
+                                  OR (e.order_at = j.order_at AND e.id < j.id)))"
+            ),
             [],
             |row| row.get(0),
         )?;
+        let skipped_subagent_jobs: i64 = if settings.subagents {
+            0
+        } else {
+            self.conn.query_row(
+                &format!("SELECT COUNT(*) FROM jobs WHERE {SKIPPED_SUBAGENT}"),
+                [],
+                |row| row.get(0),
+            )?
+        };
         let mut status = JobsStatus {
             counts,
             waiting_sessions,
@@ -2065,6 +2080,7 @@ impl Store {
             tokens,
             paused_providers: self.pauses.views(),
             waiting_for_earlier,
+            skipped_subagent_jobs,
             pending: Vec::new(),
             running: Vec::new(),
             failed: Vec::new(),
@@ -2072,7 +2088,8 @@ impl Store {
         for (list, sql, limit) in [
             (
                 &mut status.pending,
-                "SELECT {columns} FROM jobs WHERE state = 'pending' ORDER BY order_at, id LIMIT 20",
+                "SELECT {columns} FROM jobs WHERE state = 'pending' AND NOT ({skipped})
+                 ORDER BY order_at, id LIMIT 20",
                 20,
             ),
             (
@@ -2087,7 +2104,9 @@ impl Store {
             ),
         ] {
             let _ = limit;
-            let sql = sql.replace("{columns}", JOB_COLUMNS);
+            let sql = sql
+                .replace("{columns}", JOB_COLUMNS)
+                .replace("{skipped}", skipped);
             let mut statement = self.conn.prepare(&sql)?;
             let rows: Vec<JobRow> = statement
                 .query_map([], job_row)?
@@ -9486,6 +9505,48 @@ mod tests {
             job_row_of(&store, job_of(&store, "c")).state,
             JobState::Pending
         );
+    }
+
+    #[test]
+    fn jobs_status_leaves_skipped_subagent_jobs_out() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_child_at_time(&mut store, "ca", T0, "admitted child");
+        for index in 0..21 {
+            seed_child_at_time(&mut store, &format!("c{index:02}"), T1, "child");
+        }
+        seed_at_time(&mut store, "m", T2, "main");
+        let (off, on) = (settings(), subagents_on());
+        store.job_tick(&on, at(T3)).unwrap();
+        let ca = claim_at(&mut store, &on, &offers(&[("fake", 150_000)]), at(T3)).unwrap();
+        assert_eq!(ca.job, job_of(&store, "ca"));
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET step = 'finalize' WHERE id = ?1",
+                [job_of(&store, "c00")],
+            )
+            .unwrap();
+        seed_child_at_time(&mut store, "cl", T3, "late child");
+        seed_at_time(&mut store, "ml", T3, "late main");
+
+        let status = store.jobs_status(&off, at(T3)).unwrap();
+
+        assert_eq!(status.skipped_subagent_jobs, 21);
+        assert_eq!(status.counts.pending, 1);
+        assert_eq!(status.counts.running, 1);
+        let pending: Vec<i64> = status.pending.iter().map(|job| job.id).collect();
+        assert_eq!(pending, vec![job_of(&store, "m")]);
+        assert_eq!(status.waiting_sessions, 1);
+        assert_eq!(status.waiting_for_earlier, 0);
+
+        let status = store.jobs_status(&on, at(T3)).unwrap();
+
+        assert_eq!(status.skipped_subagent_jobs, 0);
+        assert_eq!(status.counts.pending, 22);
+        assert_eq!(status.counts.running, 1);
+        assert_eq!(status.pending.len(), 20);
+        assert_eq!(status.waiting_sessions, 2);
+        assert_eq!(status.waiting_for_earlier, 1);
     }
 
     #[test]
