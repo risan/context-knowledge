@@ -799,7 +799,9 @@ mod tests {
         let position = JUDGE_SYSTEM
             .find(sentence)
             .expect("the self-copy sentence is missing");
-        let ask_position = JUDGE_SYSTEM.find(ask).expect("the one-decision sentence is missing");
+        let ask_position = JUDGE_SYSTEM
+            .find(ask)
+            .expect("the one-decision sentence is missing");
         assert!(position < ask_position, "the sentence comes after the ask");
         assert_eq!(
             &JUDGE_SYSTEM[position + sentence.len()..ask_position],
