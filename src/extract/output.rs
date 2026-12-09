@@ -680,20 +680,14 @@ mod tests {
                 finding: 0,
                 earlier: Vec::new(),
                 set: vec![("rec0000000".to_string(), 1)],
-                handles: vec![(
-                    "R1".to_string(),
-                    Target::Record("rec0000000".to_string()),
-                )],
+                handles: vec![("R1".to_string(), Target::Record("rec0000000".to_string()))],
             },
             Listed {
                 finding: 1,
                 earlier: vec![0],
                 set: vec![("rec0000002".to_string(), 2)],
                 handles: vec![
-                    (
-                        "R2".to_string(),
-                        Target::Record("rec0000002".to_string()),
-                    ),
+                    ("R2".to_string(), Target::Record("rec0000002".to_string())),
                     ("S1".to_string(), Target::Finding(0)),
                 ],
             },
@@ -715,7 +709,8 @@ mod tests {
         let same0 = json!({"finding": 0, "relation": "same", "record": "R1"});
         let new1 = json!({"finding": 1, "relation": "new"});
         let new2 = json!({"finding": 2, "relation": "new"});
-        let cases: Vec<(Vec<Value>, Vec<(usize, Decision)>)> = vec![
+        type JudgeCase = (Vec<Value>, Vec<(usize, Decision)>);
+        let cases: Vec<JudgeCase> = vec![
             (
                 vec![json!({"finding": 0, "relation": "same"}), new1.clone()],
                 vec![(1, Decision::New)],
@@ -804,10 +799,7 @@ mod tests {
                 ],
                 vec![(1, Decision::New)],
             ),
-            (
-                vec![json!("x"), new1.clone()],
-                vec![(1, Decision::New)],
-            ),
+            (vec![json!("x"), new1.clone()], vec![(1, Decision::New)]),
             (
                 vec![
                     json!({"finding": 7, "relation": "new"}),
@@ -815,7 +807,11 @@ mod tests {
                     new1.clone(),
                     new2.clone(),
                 ],
-                vec![(0, Decision::Same(rec0.clone())), (1, Decision::New), (2, Decision::New)],
+                vec![
+                    (0, Decision::Same(rec0.clone())),
+                    (1, Decision::New),
+                    (2, Decision::New),
+                ],
             ),
             (
                 vec![
@@ -829,7 +825,10 @@ mod tests {
                 vec![same0.clone(), same0.clone(), new1.clone()],
                 vec![(1, Decision::New)],
             ),
-            (vec![new1.clone(), new2.clone()], vec![(1, Decision::New), (2, Decision::New)]),
+            (
+                vec![new1.clone(), new2.clone()],
+                vec![(1, Decision::New), (2, Decision::New)],
+            ),
             (
                 vec![
                     json!({"finding": 0, "relation": "new", "record": null}),
@@ -891,10 +890,7 @@ mod tests {
     fn judge_output_in_fences_or_prose_parses() {
         let valid = r#"{"decisions": [{"finding": 0, "relation": "same", "record": "R1"}, {"finding": 1, "relation": "new"}]}"#;
         let expected = vec![
-            (
-                0,
-                Decision::Same(Target::Record("rec0000000".to_string())),
-            ),
+            (0, Decision::Same(Target::Record("rec0000000".to_string()))),
             (1, Decision::New),
         ];
 
@@ -911,10 +907,7 @@ mod tests {
                 finding: 0,
                 earlier: Vec::new(),
                 set: Vec::new(),
-                handles: vec![(
-                    "R1".to_string(),
-                    Target::Record("rec0000000".to_string()),
-                )],
+                handles: vec![("R1".to_string(), Target::Record("rec0000000".to_string()))],
             },
             Listed {
                 finding: 1,
@@ -930,7 +923,10 @@ mod tests {
 
         assert_eq!(
             parse_judge(&answer.to_string(), &legacy).unwrap(),
-            vec![(0, Decision::New), (1, Decision::Changed(Target::Finding(0)))]
+            vec![
+                (0, Decision::New),
+                (1, Decision::Changed(Target::Finding(0)))
+            ]
         );
     }
     #[test]

@@ -1878,9 +1878,8 @@ fn submit_judge(
         }
         let decision = match decision {
             Some(decision) => decision,
-            None
-                if progress.judge_invalid.get(index).copied().unwrap_or(0)
-                    >= JUDGE_INVALID_LIMIT =>
+            None if progress.judge_invalid.get(index).copied().unwrap_or(0)
+                >= JUDGE_INVALID_LIMIT =>
             {
                 progress.judge_fallbacks.insert(index);
 
@@ -4162,7 +4161,10 @@ mod tests {
         assert_eq!(step.step, "judge");
         let batch = progress_at(&store, 1).batch;
         assert_eq!(
-            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            batch
+                .iter()
+                .map(|listed| listed.finding)
+                .collect::<Vec<_>>(),
             vec![0, 1]
         );
         assert!(batch[0].handles.is_empty(), "{:?}", batch[0].handles);
@@ -4268,7 +4270,10 @@ mod tests {
         assert_eq!(step.step, "judge");
         let batch = progress_at(&store, 1).batch;
         assert_eq!(
-            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            batch
+                .iter()
+                .map(|listed| listed.finding)
+                .collect::<Vec<_>>(),
             vec![1, 2]
         );
         bump(&mut store, &record);
@@ -4281,7 +4286,11 @@ mod tests {
         assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
         let progress = progress_at(&store, 1);
         assert_eq!(progress.rejudges, 2);
-        assert!(progress.decided.iter().all(Option::is_none), "{:?}", progress.decided);
+        assert!(
+            progress.decided.iter().all(Option::is_none),
+            "{:?}",
+            progress.decided
+        );
         assert_eq!(progress.judge_invalid, vec![0, 1, 2]);
     }
 
@@ -4345,7 +4354,11 @@ mod tests {
             assert_eq!(row.failures, 1, "{output}");
             assert_eq!(
                 row.retry_at.as_deref(),
-                Some((at(T2) + SignedDuration::from_secs(60)).to_string().as_str()),
+                Some(
+                    (at(T2) + SignedDuration::from_secs(60))
+                        .to_string()
+                        .as_str()
+                ),
                 "{output}"
             );
             assert_eq!(failure_events(&store), 1, "{output}");
@@ -4705,15 +4718,9 @@ mod tests {
         assert!(lines[0].contains("job 665"), "{lines:?}");
         assert!(lines[0].contains("finding 0"), "{lines:?}");
 
-        assert!(
-            fallback_lines(1, &BTreeSet::from([0usize]), &BTreeSet::from([0usize])).is_empty()
-        );
+        assert!(fallback_lines(1, &BTreeSet::from([0usize]), &BTreeSet::from([0usize])).is_empty());
 
-        let lines = fallback_lines(
-            1,
-            &BTreeSet::from([0usize]),
-            &BTreeSet::from([0usize, 2]),
-        );
+        let lines = fallback_lines(1, &BTreeSet::from([0usize]), &BTreeSet::from([0usize, 2]));
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("finding 2"), "{lines:?}");
     }
@@ -4749,7 +4756,10 @@ mod tests {
             assert_eq!(step.step, "judge");
             let batch = progress_at(&store, 1).batch;
             assert_eq!(
-                batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+                batch
+                    .iter()
+                    .map(|listed| listed.finding)
+                    .collect::<Vec<_>>(),
                 vec![0]
             );
             let outcome = submit_at(
@@ -4969,7 +4979,10 @@ mod tests {
         assert_eq!(step.step, "judge");
         let batch = progress_at(&store, 1).batch;
         assert_eq!(
-            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            batch
+                .iter()
+                .map(|listed| listed.finding)
+                .collect::<Vec<_>>(),
             vec![1]
         );
         let outcome = submit_at(
@@ -4988,7 +5001,10 @@ mod tests {
         assert_eq!(step.step, "judge");
         let batch = progress_at(&store, 1).batch;
         assert_eq!(
-            batch.iter().map(|listed| listed.finding).collect::<Vec<_>>(),
+            batch
+                .iter()
+                .map(|listed| listed.finding)
+                .collect::<Vec<_>>(),
             vec![0]
         );
         let outcome = submit_at(
@@ -6063,7 +6079,11 @@ mod tests {
                     decision_json(3, "changed", Some(&session_handle(&batch, 3, 2))),
                     decision_json(4, "same", Some(&session_handle(&batch, 4, 2))),
                 ],
-                [4] => vec![decision_json(4, "same", Some(&session_handle(&batch, 4, 3)))],
+                [4] => vec![decision_json(
+                    4,
+                    "same",
+                    Some(&session_handle(&batch, 4, 3)),
+                )],
                 other => panic!("unexpected judge batch {other:?}"),
             };
             let outcome = submit_at(
