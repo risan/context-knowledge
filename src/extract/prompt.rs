@@ -45,6 +45,7 @@ For each finding, decide against its candidates:
 
 Answer with one JSON object (plain json, no Markdown) and nothing else, shaped like this example:
 {"decisions": [{"finding": 0, "relation": "same", "record": "R2"}, {"finding": 1, "relation": "new", "record": null}]}
+A finding of the input can also appear as a candidate of a later finding. Never answer that a finding is the same as, or changed by, its own copy: compare each finding only with the candidates listed under it.
 Give exactly one decision for every finding in the input. "record" names one of that finding's candidates for "same" and "changed", and is null for "new".
 "#;
 
@@ -786,6 +787,25 @@ mod tests {
         assert_eq!(value["already_extracted"][0], titles[0].title);
         assert_eq!(value["session"]["harness"], "claude");
         assert_eq!(value["session"]["repo"], "github.com/acme/widgets");
+    }
+
+    #[test]
+    fn judge_system_forbids_matching_a_finding_with_its_own_copy() {
+        let sentence = "A finding of the input can also appear as a candidate of a later finding. \
+                        Never answer that a finding is the same as, or changed by, its own copy: \
+                        compare each finding only with the candidates listed under it.";
+        let ask = "Give exactly one decision for every finding in the input.";
+
+        let position = JUDGE_SYSTEM
+            .find(sentence)
+            .expect("the self-copy sentence is missing");
+        let ask_position = JUDGE_SYSTEM.find(ask).expect("the one-decision sentence is missing");
+        assert!(position < ask_position, "the sentence comes after the ask");
+        assert_eq!(
+            &JUDGE_SYSTEM[position + sentence.len()..ask_position],
+            "\n",
+            "the sentence must sit directly before the ask"
+        );
     }
 
     #[test]

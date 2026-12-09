@@ -4148,6 +4148,72 @@ mod tests {
     }
 
     #[test]
+    fn self_copy_handle_under_another_finding_stays_invalid() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_record(
+            &mut store,
+            "ck server port",
+            "port 7878",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        let settings = settings();
+        judge_job_with(
+            &mut store,
+            &settings,
+            &[
+                ("ck server port", "the ck server port is 8000"),
+                ("ck server port", "the ck server port is 8001"),
+            ],
+        );
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 100_000)]), at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+
+        // Job 11's shape: finding 0 lists only `R` candidates, and its own
+        // copy is `S1` under finding 1 with target `Finding(0)`.
+        let batch = progress_at(&store, 1).batch;
+        assert!(
+            batch[0]
+                .handles
+                .iter()
+                .all(|(_, target)| matches!(target, Target::Record(_))),
+            "{:?}",
+            batch[0].handles
+        );
+        let own_copy = session_handle(&batch, 1, 0);
+        assert_eq!(own_copy, "S1");
+
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([
+                decision_json(0, "same", Some(&own_copy)),
+                decision_json(1, "new", None),
+            ])),
+            &settings,
+            at(T3),
+        );
+
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        assert_eq!(outcome.step, "judge");
+        let progress = progress_at(&store, 1);
+        assert_eq!(progress.decided[0], None);
+        assert_eq!(progress.decided[1], Some(Decision::New));
+        assert_eq!(progress.judge_invalid[0], 1);
+        assert_eq!(progress.judge_invalid[1], 0);
+        assert_eq!(progress.rejudges, 0);
+        assert_eq!(failure_events(&store), 0);
+
+        // Finding 0 is asked again with the same candidates.
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 100_000)]), at(T3)).unwrap();
+        assert_eq!(step.step, "judge");
+        let batch = progress_at(&store, 1).batch;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].finding, 0);
+    }
+
+    #[test]
     fn one_invalid_decision_keeps_the_valid_ones() {
         let mut store = Store::open_in_memory().unwrap();
         let settings = settings();
