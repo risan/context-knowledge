@@ -1,0 +1,13 @@
+No Blocker, Major, or Minor findings. No fixes required.
+
+- **AC1 met:** The exact sentence sits directly before “Give exactly one decision…”. The new test pins both wording and placement. [prompt.rs:48](/home/risan/code/context-knowledge/.claude/worktrees/judge-self-match/src/extract/prompt.rs:48), [test:793](/home/risan/code/context-knowledge/.claude/worktrees/judge-self-match/src/extract/prompt.rs:793).
+- **AC2 met:** The fixture seeds a matching record, checks finding 0 has only record targets, and obtains `S1` specifically from finding 1’s `Finding(0)` target. It submits finding 0=`same/S1` through `submit_at → Store::submit_step`, then asserts undecided, invalid count **1**, rejudges **0**, finding 1’s valid decision retained, and finding 0 re-asked **alone**. [jobs.rs:4151](/home/risan/code/context-knowledge/.claude/worktrees/judge-self-match/src/store/jobs.rs:4151). Both `same` and `changed` use the same per-finding handle lookup; cumulative fallback at three remains unchanged and covered by the existing retry/restart test. [output.rs:344](/home/risan/code/context-knowledge/.claude/worktrees/judge-self-match/src/extract/output.rs:344), [jobs.rs:4812](/home/risan/code/context-knowledge/.claude/worktrees/judge-self-match/src/store/jobs.rs:4812).
+- **AC3 met:** `judge_budget` subtracts the current `JUDGE_SYSTEM` character count; the existing budget test derives its expectation from that same constant. [prompt.rs:257](/home/risan/code/context-knowledge/.claude/worktrees/judge-self-match/src/extract/prompt.rs:257), [test:924](/home/risan/code/context-knowledge/.claude/worktrees/judge-self-match/src/extract/prompt.rs:924).
+
+**Must-not-change preserved:** The sole production change is the prompt sentence. Parsing, freshness, duplicate handling, stale accounting, counters, fallback, legacy progress, extraction, writes, dedupe, and scope rules have no implementation changes.
+
+The prompt preserves valid earlier-finding matches: it explicitly identifies `S` handles as candidates and restricts comparison to candidates **listed under the finding being answered**. The self-copy prohibition concerns that finding’s copy beneath a later finding; it does not prohibit choosing an earlier finding listed beneath the current one.
+
+Read-only review completed. No tests, builds, network commands, skills, or file writes. The 1273 passing tests and clean clippy/fmt remain build-report evidence, not independently rerun results.
+
+VERDICT: merge

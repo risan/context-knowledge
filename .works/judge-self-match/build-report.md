@@ -49,3 +49,6 @@ target; the rest across the integration targets).
 
 - `cargo clippy --all-targets -j 2 -- -D warnings`: clean (exit 0).
 - `cargo fmt --check`: clean after formatting the new prompt test (exit 0).
+
+## Check (orchestrator)
+Quick-change check: independent full suite rerun in the sandbox, 1273 passed, 0 failed; clippy `-D warnings` and fmt clean. Codex sol check gate and final diff review in one pass (`codex/final-diff-review.md`): no findings, VERDICT merge.
