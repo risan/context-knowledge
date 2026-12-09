@@ -766,6 +766,9 @@ pub struct JobsStatus {
     /// Providers no claim is routed to until their next try.
     #[serde(default)]
     pub paused_providers: Vec<ProviderPauseView>,
+    /// Extracted jobs that wait for an earlier session's job to finish.
+    #[serde(default)]
+    pub waiting_for_earlier: i64,
     pub pending: Vec<JobView>,
     pub running: Vec<JobView>,
     pub failed: Vec<JobView>,

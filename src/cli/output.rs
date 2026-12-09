@@ -392,6 +392,12 @@ pub fn jobs_text(status: &JobsStatus) -> String {
         "tokens: {} input ({} cached), {} output\n",
         status.tokens.input_tokens, status.tokens.cached_input_tokens, status.tokens.output_tokens
     ));
+    if status.waiting_for_earlier > 0 {
+        text.push_str(&format!(
+            "waiting for an earlier session: {} jobs\n",
+            status.waiting_for_earlier
+        ));
+    }
     for pause in &status.paused_providers {
         text.push_str(&format!(
             "provider {} paused: out of credit (HTTP 402); next try at {}\n",
@@ -1147,6 +1153,7 @@ mod tests {
                 output_tokens: 600,
             },
             paused_providers: Vec::new(),
+            waiting_for_earlier: 0,
             pending: vec![pending],
             running: vec![running],
             failed: vec![failed_retry, failed_manual],
@@ -1196,6 +1203,24 @@ mod tests {
             text.ends_with(
                 "tokens: 0 input (0 cached), 0 output\n\
                  provider fake paused: out of credit (HTTP 402); next try at 2026-12-09T10:05:00Z\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn jobs_text_prints_the_waiting_line() {
+        let status = JobsStatus {
+            waiting_for_earlier: 1,
+            ..JobsStatus::default()
+        };
+
+        let text = jobs_text(&status);
+
+        assert!(
+            text.ends_with(
+                "tokens: 0 input (0 cached), 0 output\n\
+                 waiting for an earlier session: 1 jobs\n"
             ),
             "{text}"
         );

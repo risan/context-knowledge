@@ -626,9 +626,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
+        // Admission is queue bookkeeping that a failure ends, not domain state.
         let (step, progress) = conn
             .query_row(
-                "SELECT step, progress FROM jobs WHERE id = ?1",
+                "SELECT step, json_remove(progress, '$.admitted') FROM jobs WHERE id = ?1",
                 [job],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

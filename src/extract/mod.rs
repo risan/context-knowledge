@@ -52,6 +52,9 @@ pub struct Progress {
     /// Smaller parts while redoing turns whose answer overflowed or was cut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shrink: Option<Shrink>,
+    /// The job is in progress: started and neither done nor failed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub admitted: bool,
 }
 
 /// Parts take at most `max_turns` turns while `next_turn < until_turn`.

@@ -226,7 +226,10 @@ fn insert_head(
 fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
     transaction.execute(
         "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
-         worker = NULL WHERE state = 'running'",
+         worker = NULL,
+         progress = CASE WHEN job_type = 'extraction'
+                         THEN json_set(progress, '$.admitted', json('true')) ELSE progress END
+         WHERE state = 'running'",
         [],
     )?;
 
@@ -251,13 +254,19 @@ fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
         progress.retarget.clear();
 
         let _ = session_seq;
-        crate::store::jobs::decide(transaction, None, &mut progress)?;
+        // A job waiting for an earlier session decides when it may finalize.
+        let step = if crate::store::jobs::blocked(transaction, id)? {
+            "finalize"
+        } else {
+            crate::store::jobs::decide(transaction, None, &mut progress)?;
+            "judge"
+        };
 
         let text = serde_json::to_string(&progress)
             .map_err(|error| StoreError::Data(format!("cannot serialize progress: {error}")))?;
         transaction.execute(
-            "UPDATE jobs SET progress = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, text, now.to_string()],
+            "UPDATE jobs SET progress = ?2, step = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, text, step, now.to_string()],
         )?;
     }
 
@@ -917,6 +926,98 @@ mod tests {
 
         let progress = job_progress(&fixture.store, fixture.job);
         assert!(progress.decided[0].is_none());
+        assert_eq!(
+            progress.decided[1],
+            Some(Decision::Same(Target::Record("bbbbbbbbbb".to_string())))
+        );
+    }
+
+    #[test]
+    fn replace_import_defers_decide_for_blocked_jobs() {
+        let mut fixture = judge_fixture(false);
+        let step = claim(&mut fixture.store, &fixture.settings, &fixture.offers);
+        let outcome = submit(
+            &mut fixture.store,
+            &step,
+            &judge_output(&[(0, "same", Some("R1"))]),
+            &fixture.settings,
+        );
+        assert_eq!(outcome.step, "judge");
+        assert!(job_progress(&fixture.store, fixture.job).decided[0].is_some());
+        let earlier = SessionMeta {
+            harness: Harness::Claude,
+            native_id: "s-0".to_string(),
+            parent: None,
+            cwd: "/work/api".to_string(),
+            repo: Some(REPO.to_string()),
+            started_at: at(T1),
+        };
+        fixture
+            .store
+            .append_turns(
+                "laptop",
+                &earlier,
+                0,
+                &[Turn {
+                    author: Author::User,
+                    at: Some(at(T1)),
+                    text: "an earlier session".to_string(),
+                }],
+                at(T0),
+            )
+            .unwrap();
+        fixture.store.job_tick(&fixture.settings, at(T2)).unwrap();
+        let a = claim(&mut fixture.store, &fixture.settings, &offers(100_000));
+        assert_ne!(a.job, fixture.job);
+        let beta = RecordHistory {
+            id: "bbbbbbbbbb".to_string(),
+            created_at: at(T1),
+            versions: vec![StoredRecord {
+                id: "bbbbbbbbbb".to_string(),
+                version: 1,
+                current_version: 1,
+                state: RecordState {
+                    content: content("Beta", "beta", REPO),
+                    status: Status::Confirmed,
+                    sources: Vec::new(),
+                    links: Vec::new(),
+                },
+                created_at: at(T1),
+                updated_at: at(T1),
+                change: add_change(),
+            }],
+        };
+        let candidate_id = fixture.candidate.id.clone();
+
+        replace_with(
+            &mut fixture,
+            vec![
+                imported_history(
+                    &candidate_id,
+                    at(T1),
+                    &[("Candidate", "alpha beta imported content")],
+                    Status::Confirmed,
+                ),
+                beta,
+            ],
+        );
+
+        let after = fixture.store.job(fixture.job).unwrap().unwrap();
+        assert_eq!(after.step, "finalize");
+        let progress = job_progress(&fixture.store, fixture.job);
+        assert!(progress.decided.iter().all(Option::is_none), "{progress:?}");
+
+        let a = claim(&mut fixture.store, &fixture.settings, &offers(100_000));
+        assert_eq!(a.step, "extract");
+        submit(
+            &mut fixture.store,
+            &a,
+            &extract_output(&[]),
+            &fixture.settings,
+        );
+        let judge = claim(&mut fixture.store, &fixture.settings, &fixture.offers);
+        assert_eq!((judge.job, judge.step.as_str()), (fixture.job, "judge"));
+        let progress = job_progress(&fixture.store, fixture.job);
         assert_eq!(
             progress.decided[1],
             Some(Decision::Same(Target::Record("bbbbbbbbbb".to_string())))

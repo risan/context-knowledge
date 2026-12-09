@@ -548,6 +548,77 @@ fn build_judge_items(
     Ok(items)
 }
 
+/// An extraction job is in progress while it runs, or waits in the queue
+/// after it was admitted; failing ends it (D10).
+const IN_PROGRESS: &str = "job_type = 'extraction' AND (state = 'running'
+     OR (state = 'pending' AND json_extract(progress, '$.admitted') = 1))";
+
+pub(crate) fn in_progress_count(conn: &Connection) -> Result<i64, StoreError> {
+    let count = conn.query_row(
+        &format!("SELECT COUNT(*) FROM jobs WHERE {IN_PROGRESS}"),
+        [],
+        |row| row.get(0),
+    )?;
+
+    Ok(count)
+}
+
+/// The earliest in-progress extraction job, in claim order; it is never
+/// blocked.
+fn earliest_in_progress(conn: &Connection) -> Result<Option<(i64, String)>, StoreError> {
+    let earliest = conn
+        .query_row(
+            &format!(
+                "SELECT id, order_at FROM jobs WHERE {IN_PROGRESS} ORDER BY order_at, id LIMIT 1"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    Ok(earliest)
+}
+
+/// A job may decide, judge or apply only when no extraction job before it in
+/// claim order is in progress (R6). Compares the stored `order_at` text, as the
+/// claim order does.
+pub(crate) fn blocked(conn: &Connection, job: i64) -> Result<bool, StoreError> {
+    let blocked = conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM jobs j, jobs e
+             WHERE j.id = ?1 AND e.id <> j.id AND e.job_type = 'extraction'
+               AND (e.state = 'running'
+                    OR (e.state = 'pending' AND json_extract(e.progress, '$.admitted') = 1))
+               AND (e.order_at < j.order_at OR (e.order_at = j.order_at AND e.id < j.id)))",
+        [job],
+        |row| row.get(0),
+    )?;
+
+    Ok(blocked)
+}
+
+fn waiting_outcome(
+    conn: &Connection,
+    row: &mut JobRow,
+    progress: &Progress,
+    step: &str,
+    now: Timestamp,
+) -> Result<StepOutcome, StoreError> {
+    apply_outcome(
+        conn,
+        row,
+        progress,
+        CheckOutcome::Pending {
+            step: step.to_string(),
+            message: format!(
+                "{} findings; waiting for an earlier session to finish",
+                progress.findings.len()
+            ),
+        },
+        now,
+    )
+}
+
 /// Adds a lease-validated report's usage to an extraction job, in the report's
 /// transaction: every outcome clears the lease, so a resend cannot add twice.
 fn record_report(
@@ -557,6 +628,7 @@ fn record_report(
     usage: Option<TokenUsage>,
 ) -> Result<(), StoreError> {
     progress.usage.add(usage);
+    progress.admitted = true;
     write_progress(conn, row.id, progress)
 }
 
@@ -611,7 +683,10 @@ pub(crate) fn set_failed(
     )?;
     conn.execute(
         "UPDATE jobs SET state = 'failed', failures = ?2, last_error = ?3, retry_at = ?4,
-         lease = NULL, lease_expires_at = NULL, updated_at = ?5 WHERE id = ?1",
+         lease = NULL, lease_expires_at = NULL, updated_at = ?5,
+         progress = CASE WHEN job_type = 'extraction'
+                         THEN json_remove(progress, '$.admitted') ELSE progress END
+         WHERE id = ?1",
         params![
             row.id,
             failures,
@@ -1074,12 +1149,28 @@ fn claim_attempt(
         return Ok(attempt);
     }
 
+    // Only runnable rows enter the window, so blocked jobs never hide work
+    // (D13): admitted rows at `extract` or the earliest in-progress job, and,
+    // while there is room, new rows at `extract` or before that job.
+    let earliest = earliest_in_progress(conn)?;
+    let room = in_progress_count(conn)? < 2 * settings.workers as i64;
     let mut statement = conn.prepare(&format!(
         "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' AND job_type = 'extraction'
+         AND CASE WHEN json_extract(progress, '$.admitted') = 1
+                  THEN (step = 'extract' OR id = ?1)
+                  ELSE (?2 AND (step = 'extract' OR ?1 IS NULL OR order_at < ?3
+                                OR (order_at = ?3 AND id < ?1))) END
          ORDER BY order_at, id LIMIT 200"
     ))?;
     let rows: Vec<JobRow> = statement
-        .query_map([], job_row)?
+        .query_map(
+            params![
+                earliest.as_ref().map(|(id, _)| *id),
+                room,
+                earliest.as_ref().map(|(_, order_at)| order_at.clone())
+            ],
+            job_row,
+        )?
         .collect::<Result<_, _>>()?;
     drop(statement);
 
@@ -1098,6 +1189,19 @@ fn claim_attempt(
         let to_turn = row
             .to_turn
             .ok_or_else(|| job_error(format!("job {} has no to_turn", row.id)))?;
+        if row.step != "extract" && blocked(conn, row.id)? {
+            continue;
+        }
+        progress.admitted = true;
+
+        if row.step == "finalize" {
+            decide(conn, semantic, &mut progress).map_err(|error| error.in_job(row.id))?;
+            let outcome = final_check(conn, semantic, &row, &mut progress, &session, now)
+                .map_err(|error| error.in_job(row.id))?;
+            apply_outcome(conn, &mut row, &progress, outcome, now)?;
+
+            return Ok(ClaimAttempt::Again);
+        }
 
         let (step, system, prompt) = if row.step == "extract" {
             let offered = session.offered();
@@ -1138,6 +1242,11 @@ fn claim_attempt(
             if turns.is_empty() {
                 progress.next_turn = to_turn;
                 write_progress(conn, row.id, &progress)?;
+                if blocked(conn, row.id)? {
+                    waiting_outcome(conn, &mut row, &progress, "finalize", now)?;
+
+                    return Ok(ClaimAttempt::Again);
+                }
                 decide(conn, semantic, &mut progress).map_err(|error| error.in_job(row.id))?;
                 let outcome = final_check(conn, semantic, &row, &mut progress, &session, now)
                     .map_err(|error| error.in_job(row.id))?;
@@ -1345,7 +1454,9 @@ impl Store {
 
         let released = transaction.execute(
             "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
-             worker = NULL, updated_at = ?2
+             worker = NULL, updated_at = ?2,
+             progress = CASE WHEN job_type = 'extraction'
+                             THEN json_set(progress, '$.admitted', json('true')) ELSE progress END
              WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
             params![now_text, now_text],
         )? as i64;
@@ -1768,7 +1879,10 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let updated = self.conn.execute(
             "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
-             updated_at = ?2 WHERE state = 'running' AND worker = ?1",
+             updated_at = ?2,
+             progress = CASE WHEN job_type = 'extraction'
+                             THEN json_set(progress, '$.admitted', json('true')) ELSE progress END
+             WHERE state = 'running' AND worker = ?1",
             params![worker, now.to_string()],
         )?;
 
@@ -1844,6 +1958,20 @@ impl Store {
                 })
             },
         )?;
+        let waiting_for_earlier: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs j
+             WHERE j.job_type = 'extraction' AND j.state = 'pending'
+               AND j.step IN ('finalize', 'judge')
+               AND EXISTS (SELECT 1 FROM jobs e
+                           WHERE e.id <> j.id AND e.job_type = 'extraction'
+                             AND (e.state = 'running'
+                                  OR (e.state = 'pending'
+                                      AND json_extract(e.progress, '$.admitted') = 1))
+                             AND (e.order_at < j.order_at
+                                  OR (e.order_at = j.order_at AND e.id < j.id)))",
+            [],
+            |row| row.get(0),
+        )?;
         let mut status = JobsStatus {
             counts,
             waiting_sessions,
@@ -1855,6 +1983,7 @@ impl Store {
             failure_events,
             tokens,
             paused_providers: self.pauses.views(),
+            waiting_for_earlier,
             pending: Vec::new(),
             running: Vec::new(),
             failed: Vec::new(),
@@ -2033,6 +2162,11 @@ fn submit_extract(
         });
     }
 
+    // The extracted state is stored before finalizing, whichever way it goes.
+    write_progress(conn, row.id, progress)?;
+    if blocked(conn, row.id)? {
+        return waiting_outcome(conn, row, progress, "finalize", now);
+    }
     decide(conn, semantic, progress)?;
     let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
@@ -2106,6 +2240,9 @@ fn submit_judge(
         progress.rejudges += 1;
     }
     progress.batch = Vec::new();
+    if blocked(conn, row.id)? {
+        return waiting_outcome(conn, row, progress, "judge", now);
+    }
 
     let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
@@ -8638,5 +8775,678 @@ mod tests {
         }
 
         assert_eq!(parts, vec![vec![0], vec![1], vec![2, 3, 4, 5]]);
+    }
+
+    fn seed_at_time(store: &mut Store, id: &str, time: &'static str, text: &'static str) {
+        seed_session(
+            store,
+            Harness::Claude,
+            id,
+            None,
+            &[(Author::User, Some(time), text)],
+        );
+    }
+
+    fn port_finding(port: &str) -> String {
+        extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "ck server port",
+                &format!("The ck server listens on port {port}."),
+                json!([quote_json(
+                    0,
+                    &format!("the ck server listens on port {port}"),
+                    true
+                )])
+            )]),
+        )
+    }
+
+    fn in_progress(store: &Store) -> i64 {
+        in_progress_count(&store.conn).unwrap()
+    }
+
+    #[test]
+    fn later_job_waits_to_finalize_until_the_earlier_is_done() {
+        for needs_judge in [false, true] {
+            let mut store = Store::open_in_memory().unwrap();
+            if needs_judge {
+                seed_record(
+                    &mut store,
+                    "ck server port",
+                    "The ck server listens on port 7878.",
+                    "global",
+                    Status::Confirmed,
+                    T0,
+                );
+            }
+            seed_at_time(&mut store, "a", T1, "first session");
+            seed_at_time(
+                &mut store,
+                "b",
+                T2,
+                "We decided the ck server listens on port 9999.",
+            );
+            let settings = settings();
+            let fake = offers(&[("fake", 150_000)]);
+            store.job_tick(&settings, at(T3)).unwrap();
+            let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            assert!(a.job < b.job);
+            let records = store.counts().unwrap().total;
+
+            let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+
+            assert_eq!(outcome.state, JobState::Pending);
+            assert_eq!(outcome.step, "finalize");
+            assert!(
+                outcome.message.contains("waiting for an earlier session"),
+                "{}",
+                outcome.message
+            );
+            assert_eq!(store.counts().unwrap().total, records);
+            assert!(claim_at(&mut store, &settings, &fake, at(T3)).is_none());
+
+            let outcome = submit_at(
+                &mut store,
+                &a,
+                &extract_json("s", json!([])),
+                &settings,
+                at(T3),
+            );
+            assert_eq!(outcome.state, JobState::Done);
+            let next = claim_at(&mut store, &settings, &fake, at(T3));
+            if needs_judge {
+                let judge = next.unwrap();
+                assert_eq!((judge.job, judge.step.as_str()), (b.job, "judge"));
+            } else {
+                assert!(next.is_none());
+                assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+                assert_eq!(store.counts().unwrap().total, records + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn later_job_finalizes_when_the_earlier_failed() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        assert_eq!(outcome.step, "finalize");
+
+        store
+            .fail_step(a.job, &a.lease, "provider down", &settings, at(T3))
+            .unwrap();
+        assert!(job_row_of(&store, a.job).retry_at.is_some());
+
+        assert!(claim_at(&mut store, &settings, &fake, at(T3)).is_none());
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+        assert_eq!(store.counts().unwrap().total, 1);
+    }
+
+    #[test]
+    fn blocked_judge_submit_keeps_its_decisions() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            "The ck server listens on port 7878.",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        store
+            .fail_step(a.job, &a.lease, "provider down", &settings, at(T3))
+            .unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        assert_eq!(b.step, "extract");
+        let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        assert_eq!(outcome.step, "judge");
+        let judge = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        assert_eq!((judge.job, judge.step.as_str()), (b.job, "judge"));
+        let retry_at = at(T3) + SignedDuration::from_secs(60);
+        store.job_tick(&settings, retry_at).unwrap();
+        let again = claim_at(&mut store, &settings, &fake, retry_at).unwrap();
+        assert_eq!(again.job, a.job);
+
+        let answer = judge_json(json!([decision_json(0, "changed", Some("R1"))]));
+        let outcome = submit_at(&mut store, &judge, &answer, &settings, retry_at);
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "judge");
+        assert!(progress_at(&store, b.job).decided[0].is_some());
+        assert_eq!(store.counts().unwrap().total, 1);
+        assert!(claim_at(&mut store, &settings, &fake, retry_at).is_none());
+        submit_at(
+            &mut store,
+            &again,
+            &extract_json("s", json!([])),
+            &settings,
+            retry_at,
+        );
+        assert!(claim_at(&mut store, &settings, &fake, retry_at).is_none());
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+        let old = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(old.state.status, Status::Outdated);
+    }
+
+    fn record_statuses(store: &Store) -> Vec<(String, Status)> {
+        let mut statement = store
+            .conn
+            .prepare("SELECT id FROM records ORDER BY id")
+            .unwrap();
+        let ids: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut statuses: Vec<(String, Status)> = ids
+            .iter()
+            .map(|id| {
+                let record = store.get_record(id).unwrap().unwrap();
+                (record.state.content.body.clone(), record.state.status)
+            })
+            .collect();
+        statuses.sort_by(|a, b| a.0.cmp(&b.0));
+
+        statuses
+    }
+
+    fn run_port_sessions(reverse: bool) -> Vec<(String, Status)> {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(
+            &mut store,
+            "a",
+            T1,
+            "We decided the ck server listens on port 7878.",
+        );
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        if reverse {
+            let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+            submit_at(&mut store, &a, &port_finding("7878"), &settings, at(T3));
+        } else {
+            submit_at(&mut store, &a, &port_finding("7878"), &settings, at(T3));
+            let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        }
+        while let Some(step) = claim_at(&mut store, &settings, &fake, at(T3)) {
+            assert_eq!(step.step, "judge");
+            let answer = judge_json(json!([decision_json(0, "changed", Some("R1"))]));
+            submit_at(&mut store, &step, &answer, &settings, at(T3));
+        }
+
+        record_statuses(&store)
+    }
+
+    #[test]
+    fn reverse_completion_matches_sequential_statuses() {
+        let sequential = run_port_sessions(false);
+        let reverse = run_port_sessions(true);
+
+        assert_eq!(
+            sequential,
+            vec![
+                (
+                    "The ck server listens on port 7878.".to_string(),
+                    Status::Outdated
+                ),
+                (
+                    "The ck server listens on port 9999.".to_string(),
+                    Status::Confirmed
+                ),
+            ]
+        );
+        assert_eq!(reverse, sequential);
+    }
+
+    #[test]
+    fn claim_finds_runnable_work_behind_201_blocked_jobs() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "e", T1, "earliest");
+        for index in 0..201 {
+            seed_session(
+                &mut store,
+                Harness::Claude,
+                &format!("blocked{index}"),
+                None,
+                &[(Author::User, Some(T2), "blocked")],
+            );
+        }
+        seed_at_time(&mut store, "x", T3, "runnable");
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T4)).unwrap();
+        let e = claim_at(&mut store, &settings, &fake, at(T4)).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = json_set(progress, '$.admitted', json('true')),
+                 step = CASE WHEN id = (SELECT MAX(id) FROM jobs) THEN 'extract' ELSE 'finalize' END
+                 WHERE state = 'pending'",
+                [],
+            )
+            .unwrap();
+        let x: i64 = store
+            .conn
+            .query_row("SELECT MAX(id) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+
+        let step = claim_at(&mut store, &settings, &fake, at(T4)).unwrap();
+
+        assert_eq!((step.job, step.step.as_str()), (x, "extract"));
+        store
+            .job_tick(&settings, at(T4) + SignedDuration::from_secs(121))
+            .unwrap();
+        let step = claim_at(
+            &mut store,
+            &settings,
+            &fake,
+            at(T4) + SignedDuration::from_secs(121),
+        )
+        .unwrap();
+        assert_eq!(step.job, e.job);
+    }
+
+    #[test]
+    fn earliest_job_is_claimable_after_its_lease_expires() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        let later = at(T3) + SignedDuration::from_secs(121);
+
+        store.job_tick(&settings, later).unwrap();
+
+        assert_eq!(job_row_of(&store, a.job).state, JobState::Pending);
+        assert_eq!(in_progress(&store), 2);
+        let again = claim_at(&mut store, &settings, &fake, later).unwrap();
+        assert_eq!(again.job, a.job);
+        assert_eq!(job_row_of(&store, b.job).step, "finalize");
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Pending);
+    }
+
+    fn strip_admitted(store: &Store) {
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = json_remove(progress, '$.admitted')",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_lease_stays_in_progress_after_release() {
+        for release in ["expiry", "restart"] {
+            let mut store = Store::open_in_memory().unwrap();
+            seed_at_time(&mut store, "a", T1, "first session");
+            seed_at_time(
+                &mut store,
+                "b",
+                T2,
+                "We decided the ck server listens on port 9999.",
+            );
+            let settings = settings();
+            let fake = offers(&[("fake", 150_000)]);
+            store.job_tick(&settings, at(T3)).unwrap();
+            let a = store
+                .claim_step(BUILTIN_WORKER, &fake, &settings, at(T3))
+                .unwrap()
+                .unwrap();
+            let later = at(T3) + SignedDuration::from_secs(100);
+            let b = claim_at(&mut store, &settings, &fake, later).unwrap();
+            strip_admitted(&store);
+
+            let released = at(T3) + SignedDuration::from_secs(121);
+            if release == "expiry" {
+                store.job_tick(&settings, released).unwrap();
+            } else {
+                store
+                    .release_worker_leases(BUILTIN_WORKER, released)
+                    .unwrap();
+            }
+            assert_eq!(job_row_of(&store, a.job).state, JobState::Pending);
+            let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, released);
+
+            assert_eq!(outcome.step, "finalize", "{release}");
+            assert_eq!(job_row_of(&store, b.job).state, JobState::Pending);
+        }
+    }
+
+    #[test]
+    fn legacy_remote_lease_partial_result_stays_in_progress() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = long_turn("first");
+        let second = long_turn("second");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "a",
+            None,
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T1), second.as_str()),
+            ],
+        );
+        seed_at_time(&mut store, "b", T2, "short");
+        let settings = settings();
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &part_offers(), at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &part_offers(), at(T3)).unwrap();
+        strip_admitted(&store);
+
+        let outcome = submit_at(
+            &mut store,
+            &a,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(
+            (outcome.state, outcome.step.as_str()),
+            (JobState::Pending, "extract")
+        );
+        assert!(progress_at(&store, a.job).admitted);
+
+        let outcome = submit_at(
+            &mut store,
+            &b,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.step, "finalize");
+    }
+
+    #[test]
+    fn last_part_findings_are_written_before_finalizing() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TABLE capture (job INTEGER, progress TEXT);
+                 CREATE TEMP TRIGGER capture_progress AFTER UPDATE OF progress ON jobs
+                 BEGIN INSERT INTO capture VALUES (NEW.id, NEW.progress); END;",
+            )
+            .unwrap();
+        let first = long_turn("alpha");
+        let second = long_turn("beta");
+        seed_at_time(
+            &mut store,
+            "one",
+            T1,
+            "We decided the ck server listens on port 9999.",
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "two",
+            None,
+            &[
+                (Author::User, Some(T2), first.as_str()),
+                (Author::User, Some(T2), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T3)).unwrap();
+        let fake = offers(&[("fake", 150_000)]);
+        let one = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        submit_at(&mut store, &one, &port_finding("9999"), &settings, at(T3));
+        let mut two = 0;
+        let quotes = ["alpha", "beta"];
+        let facts = [
+            (
+                "Widgets deploy Mondays",
+                "Production deploys happen weekly.",
+            ),
+            (
+                "Store runs Postgres",
+                "Database engine chosen: Postgres seventeen.",
+            ),
+        ];
+        let mut part = 0;
+        while let Some(step) = claim_at(&mut store, &settings, &part_offers(), at(T3)) {
+            assert_eq!(step.step, "extract");
+            two = step.job;
+            let turn = turns_of(&step.prompt)[0];
+            let output = extract_json(
+                "s",
+                json!([finding_json(
+                    "fact",
+                    facts[part].0,
+                    facts[part].1,
+                    json!([quote_json(turn, quotes[part], false)])
+                )]),
+            );
+            submit_at(&mut store, &step, &output, &settings, at(T3));
+            part += 1;
+        }
+        assert_eq!(part, 2);
+
+        for (job, expected) in [(one.job, 1), (two, 2)] {
+            assert_eq!(job_row_of(&store, job).state, JobState::Done);
+            let mut statement = store
+                .conn
+                .prepare("SELECT progress FROM capture WHERE job = ?1 ORDER BY rowid")
+                .unwrap();
+            let captured: Vec<String> = statement
+                .query_map([job], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(captured.last().map(String::as_str), Some("{}"));
+            let last: Progress = serde_json::from_str(&captured[captured.len() - 2]).unwrap();
+            assert_eq!(last.findings.len(), expected, "job {job}");
+        }
+    }
+
+    #[test]
+    fn in_progress_jobs_never_exceed_twice_workers() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = long_turn("first");
+        let second = long_turn("second");
+        for index in 0..12 {
+            seed_session(
+                &mut store,
+                Harness::Claude,
+                &format!("s{index:02}"),
+                None,
+                &[
+                    (Author::User, Some(T1), first.as_str()),
+                    (Author::User, Some(T1), second.as_str()),
+                ],
+            );
+        }
+        let settings = JobSettings {
+            workers: 4,
+            step_timeout_secs: 3_600,
+            ..settings()
+        };
+        let mut now = at(T2);
+        store.job_tick(&settings, now).unwrap();
+        let mut failed: Vec<i64> = Vec::new();
+        let mut requeued = false;
+        // The earliest job's last part stays in flight, so later jobs pile up
+        // waiting to finalize until the cap is full.
+        let mut held: Option<ClaimedStep> = None;
+        for round in 0..100 {
+            let mut steps = Vec::new();
+            for _ in 0..4 {
+                if let Some(step) = claim_at(&mut store, &settings, &part_offers(), now) {
+                    steps.push(step);
+                }
+                assert!(in_progress(&store) <= 8, "round {round}");
+            }
+            if steps.is_empty() {
+                let Some(step) = held.take() else {
+                    break;
+                };
+                submit_at(
+                    &mut store,
+                    &step,
+                    &extract_json("s", json!([])),
+                    &settings,
+                    now,
+                );
+                continue;
+            }
+            for (index, step) in steps.into_iter().enumerate() {
+                if round == 0 && index < 2 {
+                    store
+                        .fail_step(step.job, &step.lease, "provider down", &settings, now)
+                        .unwrap();
+                    failed.push(step.job);
+                } else if round == 1 && index == 0 {
+                    held = Some(step);
+                } else {
+                    submit_at(
+                        &mut store,
+                        &step,
+                        &extract_json("s", json!([])),
+                        &settings,
+                        now,
+                    );
+                }
+                assert!(in_progress(&store) <= 8, "round {round}");
+            }
+            if !requeued && in_progress(&store) == 8 {
+                store.retry_job(failed[0], now).unwrap();
+                now += SignedDuration::from_secs(61);
+                store.job_tick(&settings, now).unwrap();
+                assert_eq!(job_row_of(&store, failed[1]).state, JobState::Pending);
+                assert!(in_progress(&store) <= 8);
+                requeued = true;
+            }
+        }
+
+        assert!(requeued);
+        let jobs = all_jobs(&store);
+        assert_eq!(jobs.len(), 12);
+        assert!(
+            jobs.iter().all(|job| job.state == JobState::Done),
+            "{jobs:?}"
+        );
+    }
+
+    #[test]
+    fn equal_order_at_orders_by_id() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(
+            &mut store,
+            "a",
+            T1,
+            "We decided the ck server listens on port 7878.",
+        );
+        seed_at_time(&mut store, "b", T1, "We decided the store is Postgres 17.");
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        assert!(a.job < b.job);
+
+        let outcome = submit_at(
+            &mut store,
+            &b,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.step, "finalize");
+        let outcome = submit_at(
+            &mut store,
+            &a,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        assert!(claim_at(&mut store, &settings, &fake, at(T3)).is_none());
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+    }
+
+    #[test]
+    fn jobs_status_counts_jobs_waiting_for_an_earlier_session() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(&mut store, "b", T2, "second session");
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        submit_at(
+            &mut store,
+            &b,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+
+        assert_eq!(
+            store
+                .jobs_status(&settings, at(T3))
+                .unwrap()
+                .waiting_for_earlier,
+            1
+        );
+        submit_at(
+            &mut store,
+            &a,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        claim_at(&mut store, &settings, &fake, at(T3));
+        assert_eq!(
+            store
+                .jobs_status(&settings, at(T3))
+                .unwrap()
+                .waiting_for_earlier,
+            0
+        );
     }
 }
