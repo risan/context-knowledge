@@ -601,6 +601,24 @@ fn build_judge_items(
 const IN_PROGRESS: &str = "job_type = 'extraction' AND (state = 'running'
      OR (state = 'pending' AND json_extract(progress, '$.admitted') = 1))";
 
+/// A skipped job (R2): a pending extraction job of a sub-agent session that was
+/// never admitted, while `[jobs] subagents` is off. No worker claims it, and it
+/// takes no admission slot. Columns are unqualified: the fragment reads the one
+/// outer `jobs` table of each query.
+const SKIPPED_SUBAGENT: &str = "job_type = 'extraction' AND state = 'pending'
+     AND json_extract(progress, '$.admitted') IS NOT 1
+     AND session_seq IN (SELECT seq FROM sessions WHERE parent_native_id IS NOT NULL)";
+
+/// The skipped-job condition for `settings`; `0` (no job) while sub-agents are
+/// extracted.
+fn skipped_subagent(settings: &JobSettings) -> &'static str {
+    if settings.subagents {
+        "0"
+    } else {
+        SKIPPED_SUBAGENT
+    }
+}
+
 pub(crate) fn in_progress_count(conn: &Connection) -> Result<i64, StoreError> {
     let count = conn.query_row(
         &format!("SELECT COUNT(*) FROM jobs WHERE {IN_PROGRESS}"),
@@ -1199,11 +1217,14 @@ fn claim_attempt(
 
     // Only runnable rows enter the window, so blocked jobs never hide work
     // (D13): admitted rows at `extract` or the earliest in-progress job, and,
-    // while there is room, new rows at `extract` or before that job.
+    // while there is room, new rows at `extract` or before that job. Skipped
+    // sub-agent jobs never enter it (R4).
     let earliest = earliest_in_progress(conn)?;
     let room = in_progress_count(conn)? < 2 * settings.workers as i64;
+    let skipped = skipped_subagent(settings);
     let mut statement = conn.prepare(&format!(
         "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' AND job_type = 'extraction'
+         AND NOT ({skipped})
          AND CASE WHEN json_extract(progress, '$.admitted') = 1
                   THEN (step = 'extract' OR id = ?1)
                   ELSE (?2 AND (step = 'extract' OR ?1 IS NULL OR order_at < ?3
@@ -8883,6 +8904,58 @@ mod tests {
         );
     }
 
+    fn seed_child_at_time(store: &mut Store, id: &str, time: &'static str, text: &'static str) {
+        seed_child(store, id, &[(Author::User, Some(time), text)]);
+    }
+
+    fn seed_child(store: &mut Store, id: &str, turns: &[(Author, Option<&str>, &str)]) {
+        let started_at = turns.first().and_then(|turn| turn.1).map_or(at(T0), at);
+        let meta = SessionMeta {
+            harness: Harness::Claude,
+            native_id: id.to_string(),
+            parent: Some("parent".to_string()),
+            cwd: format!("/work/{id}"),
+            repo: None,
+            started_at,
+        };
+        let turns: Vec<Turn> = turns
+            .iter()
+            .map(|(author, time, text)| Turn {
+                author: *author,
+                at: time.map(at),
+                text: text.to_string(),
+            })
+            .collect();
+        store
+            .append_turns("laptop", &meta, 0, &turns, at(T0))
+            .unwrap();
+    }
+
+    /// The latest extraction job of the session `native_id`.
+    fn job_of(store: &Store, native_id: &str) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT j.id FROM jobs j JOIN sessions s ON s.seq = j.session_seq
+                 WHERE s.native_id = ?1 AND j.job_type = 'extraction'
+                 ORDER BY j.id DESC LIMIT 1",
+                [native_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn subagents_on() -> JobSettings {
+        JobSettings {
+            subagents: true,
+            ..settings()
+        }
+    }
+
+    fn empty_answer() -> String {
+        extract_json("s", json!([]))
+    }
+
     fn port_finding(port: &str) -> String {
         extract_json(
             "s",
@@ -9174,6 +9247,245 @@ mod tests {
         )
         .unwrap();
         assert_eq!(step.job, e.job);
+    }
+
+    #[test]
+    fn skipped_subagent_job_never_blocks_a_main_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_child_at_time(&mut store, "c", T1, "child session");
+        seed_at_time(&mut store, "m", T2, "main session");
+        let off = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&off, at(T3)).unwrap();
+
+        let step = claim_at(&mut store, &off, &fake, at(T3)).unwrap();
+
+        assert_eq!(step.job, job_of(&store, "m"));
+        assert_eq!(in_progress(&store), 1);
+        let outcome = submit_at(&mut store, &step, &empty_answer(), &off, at(T3));
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(
+            job_row_of(&store, job_of(&store, "c")).state,
+            JobState::Pending
+        );
+    }
+
+    #[test]
+    fn claim_finds_main_work_behind_201_skipped_jobs() {
+        let mut store = Store::open_in_memory().unwrap();
+        for index in 0..201 {
+            seed_child_at_time(&mut store, &format!("c{index}"), T1, "child");
+        }
+        seed_at_time(&mut store, "m1", T2, "first main");
+        seed_at_time(&mut store, "m2", T3, "second main");
+        let off = JobSettings {
+            workers: 1,
+            ..settings()
+        };
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&off, at(T4)).unwrap();
+
+        let first = claim_at(&mut store, &off, &fake, at(T4)).unwrap();
+        let second = claim_at(&mut store, &off, &fake, at(T4)).unwrap();
+
+        assert_eq!(first.job, job_of(&store, "m1"));
+        assert_eq!(second.job, job_of(&store, "m2"));
+        assert_eq!(in_progress(&store), 2);
+    }
+
+    #[test]
+    fn settled_subagent_session_gets_a_job_that_is_never_claimed() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_child(&mut store, "c", &[user("one"), assistant("two")]);
+        let off = settings();
+
+        let report = store.job_tick(&off, at(T2)).unwrap();
+
+        assert_eq!(report.enqueued, 1);
+        let job = job_row_of(&store, job_of(&store, "c"));
+        assert_eq!(job.state, JobState::Pending);
+        assert_eq!(job.step, "extract");
+        assert_eq!((job.from_turn, job.to_turn), (Some(0), Some(2)));
+        assert_eq!(store.job_tick(&off, at(T2)).unwrap().enqueued, 0);
+        assert!(claim_at(&mut store, &off, &offers(&[("fake", 150_000)]), at(T2)).is_none());
+        assert_eq!(job_row_of(&store, job.id).attempts, 0);
+    }
+
+    #[test]
+    fn admitted_subagent_job_holds_its_place_while_off() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "e", T1, "earliest main");
+        seed_child_at_time(&mut store, "c", T2, "child");
+        seed_at_time(&mut store, "m", T3, "later main");
+        let (off, on) = (settings(), subagents_on());
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&on, at(T4)).unwrap();
+        let e = claim_at(&mut store, &on, &fake, at(T4)).unwrap();
+        let c = claim_at(&mut store, &on, &fake, at(T4)).unwrap();
+        let m = claim_at(&mut store, &on, &fake, at(T4)).unwrap();
+        assert_eq!(
+            (e.job, c.job, m.job),
+            (
+                job_of(&store, "e"),
+                job_of(&store, "c"),
+                job_of(&store, "m")
+            )
+        );
+
+        for step in [&c, &m] {
+            let outcome = submit_at(&mut store, step, &empty_answer(), &off, at(T4));
+            assert_eq!(
+                (outcome.state, outcome.step.as_str()),
+                (JobState::Pending, "finalize")
+            );
+        }
+        assert_eq!(in_progress(&store), 3);
+        assert!(claim_at(&mut store, &off, &fake, at(T4)).is_none());
+
+        let outcome = submit_at(&mut store, &e, &empty_answer(), &off, at(T4));
+        assert_eq!(outcome.state, JobState::Done);
+        assert!(blocked(&store.conn, m.job).unwrap());
+
+        assert!(claim_at(&mut store, &off, &fake, at(T4)).is_none());
+        assert_eq!(job_row_of(&store, c.job).state, JobState::Done);
+        assert_eq!(job_row_of(&store, m.job).state, JobState::Done);
+    }
+
+    #[test]
+    fn expired_subagent_lease_is_claimed_again_while_off() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_child_at_time(&mut store, "c", T1, "child");
+        let (off, on) = (settings(), subagents_on());
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&on, at(T2)).unwrap();
+        let first = claim_at(&mut store, &on, &fake, at(T2)).unwrap();
+        let later = at(T2) + SignedDuration::from_secs(2 * off.step_timeout_secs as i64 + 1);
+
+        let report = store.job_tick(&off, later).unwrap();
+
+        assert_eq!(report.released, 1);
+        assert!(progress_at(&store, first.job).admitted);
+        let again = claim_at(&mut store, &off, &fake, later).unwrap();
+        assert_eq!((again.job, again.step.as_str()), (first.job, "extract"));
+        let outcome = submit_at(&mut store, &again, &empty_answer(), &off, later);
+        assert_eq!(outcome.state, JobState::Done);
+    }
+
+    #[test]
+    fn failed_subagent_job_is_skipped_after_retry() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_child_at_time(&mut store, "c1", T1, "first child");
+        seed_child_at_time(&mut store, "c2", T2, "second child");
+        let (off, on) = (settings(), subagents_on());
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&on, at(T3)).unwrap();
+        let c1 = claim_at(&mut store, &on, &fake, at(T3)).unwrap();
+        let c2 = claim_at(&mut store, &on, &fake, at(T3)).unwrap();
+        for step in [&c1, &c2] {
+            store
+                .fail_step(step.job, &step.lease, "provider down", &on, at(T3))
+                .unwrap();
+        }
+        assert_eq!(in_progress(&store), 0);
+
+        store.retry_job(c2.job, at(T3)).unwrap();
+        let later = at(T3) + SignedDuration::from_secs(61);
+        let report = store.job_tick(&off, later).unwrap();
+
+        assert_eq!(report.requeued, 1);
+        for job in [c1.job, c2.job] {
+            assert_eq!(job_row_of(&store, job).state, JobState::Pending);
+        }
+        assert!(claim_at(&mut store, &off, &fake, later).is_none());
+        let step = claim_at(&mut store, &on, &fake, later).unwrap();
+        assert_eq!(step.job, c1.job);
+    }
+
+    #[test]
+    fn reenabled_subagent_jobs_take_free_slots_in_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_child_at_time(&mut store, "c1", T1, "first child");
+        seed_child_at_time(&mut store, "c2", T1, "second child");
+        seed_at_time(&mut store, "m1", T2, "first main");
+        seed_at_time(&mut store, "m2", T3, "second main");
+        let off = JobSettings {
+            workers: 1,
+            ..settings()
+        };
+        let on = JobSettings {
+            subagents: true,
+            ..off.clone()
+        };
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&off, at(T4)).unwrap();
+        let m1 = claim_at(&mut store, &off, &fake, at(T4)).unwrap();
+        let m2 = claim_at(&mut store, &off, &fake, at(T4)).unwrap();
+        assert_eq!(
+            (m1.job, m2.job),
+            (job_of(&store, "m1"), job_of(&store, "m2"))
+        );
+
+        assert!(claim_at(&mut store, &on, &fake, at(T4)).is_none());
+        let outcome = submit_at(&mut store, &m1, &empty_answer(), &on, at(T4));
+        assert_eq!(outcome.state, JobState::Done);
+        let first_child = job_of(&store, "c1").min(job_of(&store, "c2"));
+        let other_child = job_of(&store, "c1").max(job_of(&store, "c2"));
+        let child = claim_at(&mut store, &on, &fake, at(T4)).unwrap();
+        assert_eq!(child.job, first_child);
+        assert!(claim_at(&mut store, &on, &fake, at(T4)).is_none());
+        let outcome = submit_at(&mut store, &child, &empty_answer(), &on, at(T4));
+        assert_eq!(outcome.state, JobState::Done);
+
+        seed_at_time(&mut store, "m0", T0, "earliest main");
+        store.job_tick(&on, at(T4)).unwrap();
+        let m0 = claim_at(&mut store, &on, &fake, at(T4)).unwrap();
+        assert_eq!(m0.job, job_of(&store, "m0"));
+        let outcome = submit_at(&mut store, &m0, &empty_answer(), &on, at(T4));
+        assert_eq!(outcome.state, JobState::Done);
+        let child = claim_at(&mut store, &on, &fake, at(T4)).unwrap();
+        assert_eq!(child.job, other_child);
+        for step in [&child, &m2] {
+            let outcome = submit_at(&mut store, step, &empty_answer(), &on, at(T4));
+            assert_eq!(outcome.state, JobState::Done);
+        }
+        assert!(claim_at(&mut store, &on, &fake, at(T4)).is_none());
+        assert!(pending_jobs(&store).is_empty());
+    }
+
+    #[test]
+    fn skipped_subagent_turns_are_kept() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_child_at_time(&mut store, "c", T1, "child");
+        seed_at_time(&mut store, "m", T1, "main");
+        let off = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&off, at(T2)).unwrap();
+        let m = claim_at(&mut store, &off, &fake, at(T2)).unwrap();
+        submit_at(&mut store, &m, &empty_answer(), &off, at(T2));
+        assert_eq!(job_row_of(&store, m.job).state, JobState::Done);
+        let turns_of = |store: &Store, native_id: &str| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM session_turns t JOIN sessions s ON s.seq = t.session_seq
+                     WHERE s.native_id = ?1",
+                    [native_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        let report = store
+            .job_tick(&off, at(T2) + SignedDuration::from_secs(31 * 24 * 3600))
+            .unwrap();
+
+        assert_eq!(report.purged_turns, 1);
+        assert_eq!(turns_of(&store, "m"), 0);
+        assert_eq!(turns_of(&store, "c"), 1);
+        assert_eq!(
+            job_row_of(&store, job_of(&store, "c")).state,
+            JobState::Pending
+        );
     }
 
     #[test]

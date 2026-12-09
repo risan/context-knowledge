@@ -175,6 +175,9 @@ fn settings(keep: usize) -> Result<JobSettings, String> {
     Ok(JobSettings {
         settle_minutes: 0,
         tool_results,
+        // The measured job ids are a frozen list; a sub-agent job among them
+        // must still be measured.
+        subagents: true,
         ..JobSettings::default()
     })
 }
