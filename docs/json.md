@@ -244,8 +244,10 @@ other route.
 - Both bodies may also carry, each optional and left out when unknown:
   `usage` (`{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":300}`,
   what the provider reported for this step; counted once per report on
-  extraction jobs), `answered` (`true` when the provider sent an answer, even an
-  unusable one; `false` when it sent none) and, on a failure only, `kind`:
+  extraction jobs), `answered` (`true` when the provider returned a 2xx response
+  whose body was read in full, even when its model output is then rejected;
+  `false` for any other status, a timeout, or a connection or read error) and,
+  on a failure only, `kind`:
   `out_of_credit` (HTTP 402) or `truncated` (the answer hit the output limit).
   An unknown `kind` is treated as an ordinary failure.
 - A failure with `kind` `out_of_credit` returns the job to `pending` without
