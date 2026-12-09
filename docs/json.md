@@ -35,7 +35,7 @@ A refused HTTP request answers with:
 ## `ck status --json`
 
 ```json
-{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"failure_events":0,"tokens":{"input_tokens":52000,"cached_input_tokens":31000,"output_tokens":6400},"paused_providers":[],"waiting_for_earlier":0,"pending":[],"running":[],"failed":[]}}
+{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"failure_events":0,"tokens":{"input_tokens":52000,"cached_input_tokens":31000,"output_tokens":6400},"paused_providers":[],"waiting_for_earlier":0,"skipped_subagent_jobs":0,"pending":[],"running":[],"failed":[]}}
 ```
 
 - `server` — the configured server URL.
@@ -64,7 +64,8 @@ A refused HTTP request answers with:
     (why the report could not be posted, or `null`). A run's `result` is
     `failed` when it stopped early, for example with the server unreachable.
 - `jobs` — the job queue: `counts` (`pending`, `running`, `failed`, `done`),
-  `waiting_sessions` (sessions with unextracted turns and no open job),
+  `waiting_sessions` (sessions with unextracted turns and no open job; while
+  `[jobs] subagents` is off, sub-agent sessions are left out),
   `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs, and
   `failure_events` (every job failure since the store was created; unlike a
   job's `failures`, it never resets), and `tokens` (`input_tokens`,
@@ -76,10 +77,12 @@ A refused HTTP request answers with:
   `next_try_at` (no step is routed to it before then; the entry goes once a
   step claimed after that time gets an answer), and `waiting_for_earlier`
   (extraction jobs whose turns are extracted, waiting at step `finalize` or
-  `judge` for an earlier session's job to finish before they decide and apply).
-  The
-  `pending`, `running` and `failed` arrays hold `JobView` objects, described
-  under `Job API`.
+  `judge` for an earlier session's job to finish before they decide and apply),
+  and `skipped_subagent_jobs` (pending jobs of sub-agent sessions that no
+  worker takes while `[jobs] subagents` is off; `0` while it is on). Skipped
+  jobs are not in `counts.pending` or the `pending` array; a sub-agent job that
+  had already started counts as usual. The `pending`, `running` and `failed`
+  arrays hold `JobView` objects, described under `Job API`.
 - `embedding` — the embedding engine: `model` (the installed model's id, or the
   configured name before it loads), `state` (`disabled`, `missing`, `loading`,
   `indexing`, `ready` or `failed`), `error` (the failure, or `null`), `dims`

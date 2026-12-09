@@ -1284,9 +1284,12 @@ pub struct JobSettings {
     pub step_timeout_secs: u64,
     /// Steps the built-in worker runs at once.
     pub workers: usize,
-    /// Chars kept at each end of a long tool result in an extract prompt; 0
-    /// sends tool results whole.
-    pub tool_result_keep: usize,
+    /// How tool results appear in an extract prompt (`[jobs]
+    /// tool_result_keep`); default a 2,000-char cut.
+    pub tool_results: ToolResults,
+    /// Extract sessions stored with a parent session; off skips their pending
+    /// jobs.
+    pub subagents: bool,
 }
 
 impl Default for JobSettings {
@@ -1297,9 +1300,21 @@ impl Default for JobSettings {
             poll_secs: 10,
             step_timeout_secs: 900,
             workers: 4,
-            tool_result_keep: 0,
+            tool_results: ToolResults::Cut(2_000),
+            subagents: false,
         }
     }
+}
+
+/// How tool results appear in an extract prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolResults {
+    /// Sent whole (`tool_result_keep = 0`).
+    Whole,
+    /// A long result keeps this many chars at each end around a marker.
+    Cut(usize),
+    /// Every result becomes a marker (`tool_result_keep = "none"`).
+    LeftOut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -1638,7 +1653,18 @@ struct RawJobSettings {
     poll_secs: Option<u64>,
     step_timeout_secs: Option<u64>,
     workers: Option<i64>,
-    tool_result_keep: Option<i64>,
+    tool_result_keep: Option<RawToolResultKeep>,
+    subagents: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "tool_result_keep must be 0 or 500 to 20000, or \"none\""
+)]
+enum RawToolResultKeep {
+    Chars(i64),
+    Word(String),
 }
 
 fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, String> {
@@ -1718,13 +1744,22 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
         settings.workers = workers as usize;
     }
     if let Some(keep) = raw.tool_result_keep {
-        if keep != 0 && !(500..=20_000).contains(&keep) {
-            return Err(format!(
-                "invalid [jobs] tool_result_keep in {}: must be 0 or 500 to 20000",
-                path.display()
-            ));
-        }
-        settings.tool_result_keep = keep as usize;
+        settings.tool_results = match keep {
+            RawToolResultKeep::Chars(0) => ToolResults::Whole,
+            RawToolResultKeep::Chars(keep) if (500..=20_000).contains(&keep) => {
+                ToolResults::Cut(keep as usize)
+            }
+            RawToolResultKeep::Word(word) if word == "none" => ToolResults::LeftOut,
+            _ => {
+                return Err(format!(
+                    "invalid [jobs] tool_result_keep in {}: must be 0 or 500 to 20000, or \"none\"",
+                    path.display()
+                ));
+            }
+        };
+    }
+    if let Some(subagents) = raw.subagents {
+        settings.subagents = subagents;
     }
 
     Ok(settings)
@@ -2080,9 +2115,27 @@ mod provider_tests {
         let config = server(temp.path(), "[jobs]\nsettle_minutes = 5\n").unwrap();
 
         assert_eq!(config.jobs.workers, 4);
-        assert_eq!(config.jobs.tool_result_keep, 0);
+        assert_eq!(config.jobs.tool_results, ToolResults::Cut(2_000));
         assert_eq!(JobSettings::default().workers, 4);
-        assert_eq!(JobSettings::default().tool_result_keep, 0);
+        assert_eq!(JobSettings::default().tool_results, ToolResults::Cut(2_000));
+    }
+
+    #[test]
+    fn jobs_subagents_are_off_by_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "[jobs]\nsettle_minutes = 5\n").unwrap();
+
+        assert!(!config.jobs.subagents);
+        assert!(!JobSettings::default().subagents);
+
+        let config = server(temp.path(), "[jobs]\nsubagents = true\n").unwrap();
+        assert!(config.jobs.subagents);
+
+        for value in ["\"yes\"", "1"] {
+            let error = server(temp.path(), &format!("[jobs]\nsubagents = {value}\n")).unwrap_err();
+
+            assert!(error.starts_with("invalid [jobs] in "), "{error}");
+        }
     }
 
     #[test]
@@ -2104,18 +2157,36 @@ mod provider_tests {
     #[test]
     fn jobs_tool_result_keep_range_is_checked() {
         let temp = tempfile::tempdir().unwrap();
-        for keep in [0, 500, 20_000] {
+        for (keep, expected) in [
+            ("0", ToolResults::Whole),
+            ("500", ToolResults::Cut(500)),
+            ("20000", ToolResults::Cut(20_000)),
+            ("\"none\"", ToolResults::LeftOut),
+        ] {
             let config =
                 server(temp.path(), &format!("[jobs]\ntool_result_keep = {keep}\n")).unwrap();
 
-            assert_eq!(config.jobs.tool_result_keep, keep);
+            assert_eq!(config.jobs.tool_results, expected, "{keep}");
         }
-        for keep in [499, 20_001] {
+        for keep in ["499", "20001", "-1", "\"all\""] {
             let error =
                 server(temp.path(), &format!("[jobs]\ntool_result_keep = {keep}\n")).unwrap_err();
 
             assert!(error.contains("invalid [jobs] tool_result_keep"), "{error}");
-            assert!(error.contains("must be 0 or 500 to 20000"), "{error}");
+            assert!(
+                error.contains("must be 0 or 500 to 20000, or \"none\""),
+                "{error}"
+            );
+        }
+        for keep in ["true", "2000.5", "[1]"] {
+            let error =
+                server(temp.path(), &format!("[jobs]\ntool_result_keep = {keep}\n")).unwrap_err();
+
+            assert!(error.starts_with("invalid [jobs] in "), "{error}");
+            assert!(
+                error.contains("tool_result_keep must be 0 or 500 to 20000, or \"none\""),
+                "{error}"
+            );
         }
     }
 

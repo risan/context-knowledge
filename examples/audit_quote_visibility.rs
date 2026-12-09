@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use ck::config::ToolResults;
 use ck::extract::PartTurn;
 use ck::extract::output::collapse_whitespace;
 use ck::extract::trim;
@@ -259,7 +260,7 @@ fn run() -> Result<(), String> {
 
         for keep in &args.keeps {
             let mut shown = turns.clone();
-            trim::mark_shown(&mut shown, None, *keep);
+            trim::mark_shown(&mut shown, None, ToolResults::Cut(*keep));
             let visible: Vec<String> = shown
                 .iter()
                 .map(|turn| collapse_whitespace(turn.shown.as_deref().unwrap_or(&turn.text)))

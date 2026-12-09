@@ -412,14 +412,15 @@ jobs: 2 pending, 1 running, 0 failed, 3 done; 0 sessions settling
 findings: 7 accepted, 1 rejected (quote not found), 0 invalid
 tokens: 182340 input (40960 cached), 9120 output
 waiting for an earlier session: 1 jobs
+skipped sub-agent sessions: 12 jobs
 provider deepseek paused: out of credit (HTTP 402); next try at 2026-12-08T10:10:00Z
   running 4 extraction claude ses_1 extract on @server (deepseek)
   pending 5 extraction codex ses_2 finalize since 2026-12-08T10:00:00Z (provider deepseek)
 ```
 
 The `tokens` line sums what the providers reported for extraction jobs (zero
-for CLI providers and older workers, which report none). The waiting and pause
-lines appear only when they apply.
+for CLI providers and older workers, which report none). The waiting, skipped
+and pause lines appear only when they apply.
 
 - A failed job shows its error and either `retry at <time>` or
   `ck jobs retry <id>` once automatic retries are exhausted. Automatic retries
@@ -449,12 +450,21 @@ lines appear only when they apply.
   limit (`finish_reason` `length`), is redone as smaller parts over the same
   turns, so no findings are dropped; a one-turn part that still overflows keeps
   its first 50, and one that is still cut off fails as before.
-- `tool_result_keep` (off by default) shortens long tool results in extract
+- `tool_result_keep` (default 2000) shortens long tool results in extract
   prompts: a result longer than twice the setting plus 200 chars shows its
   first and last `tool_result_keep` chars around a marker naming how many
-  chars were left out, so fewer, cheaper parts cover a session. Tool calls,
-  user and assistant turns stay whole. Quotes are still verified against the
-  full stored turns, which never change.
+  chars were left out, so fewer, cheaper parts cover a session. `0` sends tool
+  results whole. `"none"` leaves tool output out: each result becomes a marker
+  such as `[ck: 4800 chars of tool output left out]`, and the model is told
+  so. Tool calls, user and assistant turns stay whole in every mode. Quotes are
+  still verified against the full stored turns, which never change.
+- `subagents` (off by default) decides whether sub-agent sessions are
+  extracted. A sub-agent session is one collected with a parent session; while
+  the setting is off, its pending jobs wait unclaimed, `ck status` counts them
+  on the skipped line, and nothing is deleted. A sub-agent job that had already
+  started finishes. Turning it on and restarting the server queues the skipped
+  jobs in session order. Both settings need a server restart and apply to the
+  built-in worker and to remote `ck worker`s alike.
 - The server deletes each uploaded turn 30 days after the extraction that
   processed it. Later turns do not extend older turns' retention; summaries and
   findings keep their quoted lines.
@@ -484,7 +494,8 @@ api_key = "sk-..."
 # poll_secs = 10
 # step_timeout_secs = 900
 # workers = 4                     # 1 to 16; steps the built-in worker runs at once
-# tool_result_keep = 0            # 0, or 500 to 20000 chars kept at each end of a long tool result
+# subagents = false               # true also extracts sub-agent sessions
+# tool_result_keep = 2000         # 0 (whole), 500 to 20000 chars kept at each end of a long tool result, or "none"
 
 [consolidation]
 every = "24h"                     # "<n>s|m|h|d" or "off"; default 24h

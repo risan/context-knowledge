@@ -3,14 +3,17 @@ mod common;
 use ck::api::{ClaimRequest, JobState, ProviderOffer};
 use ck::client::Client;
 use ck::config::JobSettings;
+use ck::extract::prompt::{EXTRACT_SYSTEM, EXTRACT_TRIM_RULES};
 use ck::model::{Author, Harness};
-use common::provider::{extract_json, finding_json, quote_json, seed_session};
+use common::provider::{extract_json, finding_json, quote_json, seed_child_session, seed_session};
 use common::{TEST_DEVICE, TestServer, wait_until};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
 const CONFIG: &str = "[jobs]\nsettle_minutes = 0\npoll_secs = 1\n";
 const T1: &str = "2026-12-01T00:00:00Z";
+const T2: &str = "2026-12-02T00:00:00Z";
+const T3: &str = "2026-12-03T00:00:00Z";
 
 fn at(text: &str) -> Timestamp {
     text.parse().unwrap()
@@ -442,4 +445,188 @@ fn claim_accepts_repos_and_keeps_the_provider_rule() {
         Some(json!({"providers": [], "repos": seventeen})),
     );
     assert_eq!(status, 400);
+}
+
+/// The latest extraction job of the session `native_id`.
+fn job_of(server: &TestServer, native_id: &str) -> i64 {
+    let conn = rusqlite::Connection::open(server.db_path()).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    conn.query_row(
+        "SELECT j.id FROM jobs j JOIN sessions s ON s.seq = j.session_seq
+         WHERE s.native_id = ?1 AND j.job_type = 'extraction'
+         ORDER BY j.id DESC LIMIT 1",
+        [native_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn job_state_of(server: &TestServer, native_id: &str) -> JobState {
+    server
+        .store()
+        .job(job_of(server, native_id))
+        .unwrap()
+        .unwrap()
+        .state
+}
+
+/// Rewrites `server.toml` and restarts the server on the same database.
+fn restart_with(server: &mut TestServer, config: &str) {
+    let path = server.root().join("config").join("ck").join("server.toml");
+    std::fs::write(path, config).unwrap();
+    server.restart();
+}
+
+fn empty_answer() -> String {
+    extract_json("Nothing to keep.", json!([]))
+}
+
+#[test]
+fn subagent_jobs_follow_the_server_setting() {
+    let on = format!("{CONFIG}subagents = true\n");
+    let mut server = TestServer::start_with_config(&on);
+    let result = "r".repeat(10_000);
+    {
+        let mut store = server.store();
+        for (id, time) in [("c1", T1), ("c2", T2)] {
+            seed_child_session(
+                &mut store,
+                Harness::Claude,
+                id,
+                "parent",
+                &[(Author::User, Some(at(time)), "CHILD-TURN")],
+            );
+        }
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "m",
+            None,
+            &[
+                (Author::Tool, Some(at(T3)), result.as_str()),
+                (Author::User, Some(at(T3)), "MAIN-TURN"),
+            ],
+        );
+    }
+    enqueue(&server);
+    let c1 = claim(&server, 150_000);
+    assert_eq!(c1["job"], json!(job_of(&server, "c1")));
+
+    restart_with(&mut server, CONFIG);
+    let m = claim(&server, 150_000);
+
+    assert_eq!(m["job"], json!(job_of(&server, "m")));
+    let prompt = m["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("[ck: 6000 chars of tool output left out]"),
+        "{prompt}"
+    );
+    assert!(m["system"].as_str().unwrap().contains(EXTRACT_TRIM_RULES));
+    let (code, body) = submit(
+        &server,
+        m["job"].as_i64().unwrap(),
+        m["lease"].as_str().unwrap(),
+        &empty_answer(),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        (&body["state"], &body["step"]),
+        (&json!("pending"), &json!("finalize"))
+    );
+    let (code, body) = submit(
+        &server,
+        c1["job"].as_i64().unwrap(),
+        c1["lease"].as_str().unwrap(),
+        &empty_answer(),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["state"], "done");
+    assert!(claim(&server, 150_000).is_null());
+    assert_eq!(job_state_of(&server, "m"), JobState::Done);
+    assert_eq!(job_state_of(&server, "c2"), JobState::Pending);
+    let jobs = &status(&server)["jobs"];
+    assert_eq!(jobs["skipped_subagent_jobs"], 1);
+    assert_eq!(jobs["counts"]["pending"], 0);
+
+    restart_with(&mut server, &on);
+    let c2 = claim(&server, 150_000);
+
+    assert_eq!(c2["job"], json!(job_of(&server, "c2")));
+}
+
+#[test]
+fn left_out_tool_output_resumes_a_piece_after_restart() {
+    let mut server = TestServer::start_with_config(&format!("{CONFIG}tool_result_keep = 0\n"));
+    let result = "r".repeat(60_000);
+    seed_session(
+        &mut server.store(),
+        Harness::Claude,
+        "s1",
+        None,
+        &[
+            (Author::Tool, Some(at(T1)), result.as_str()),
+            (Author::User, Some(at(T1)), "We ship on Mondays."),
+        ],
+    );
+    enqueue(&server);
+    let piece = claim(&server, 32_000);
+    let prompt: Value = serde_json::from_str(piece["prompt"].as_str().unwrap()).unwrap();
+    assert_eq!(prompt["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(prompt["turns"][0]["turn"], 0);
+    assert_eq!(prompt["turns"][0]["piece"]["from_char"], 0);
+    assert_eq!(piece["system"], EXTRACT_SYSTEM);
+
+    restart_with(
+        &mut server,
+        &format!("{CONFIG}tool_result_keep = \"none\"\n"),
+    );
+    let job = piece["job"].as_i64().unwrap();
+    let (code, body) = submit(
+        &server,
+        job,
+        piece["lease"].as_str().unwrap(),
+        &empty_answer(),
+    );
+
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        (&body["state"], &body["step"]),
+        (&json!("pending"), &json!("extract"))
+    );
+    let step = claim(&server, 32_000);
+    assert_eq!(step["job"], job);
+    let prompt: Value = serde_json::from_str(step["prompt"].as_str().unwrap()).unwrap();
+    let turns = prompt["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["turn"], 0);
+    assert_eq!(
+        turns[0]["text"],
+        "[ck: 60000 chars of tool output left out]"
+    );
+    assert!(turns[0]["piece"].is_null());
+    assert_eq!(turns[1]["turn"], 1);
+    assert!(!step["prompt"].as_str().unwrap().contains(&"r".repeat(10)));
+    assert!(
+        step["system"]
+            .as_str()
+            .unwrap()
+            .contains("Tool output is left out")
+    );
+    let (code, body) = submit(
+        &server,
+        job,
+        step["lease"].as_str().unwrap(),
+        &empty_answer(),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["state"], "done");
+    let summary = server
+        .store()
+        .session_summary(Harness::Claude, "s1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.through_turn, 2);
+    assert!(claim(&server, 32_000).is_null());
 }

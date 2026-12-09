@@ -277,7 +277,7 @@ fn reset_record_work(transaction: &Transaction<'_>) -> Result<(), StoreError> {
 mod tests {
     use super::*;
     use crate::api::{ClaimedStep, JobState, ProviderOffer, StepOutcome};
-    use crate::config::JobSettings;
+    use crate::config::{JobSettings, ToolResults};
     use crate::extract::prompt::{JUDGE_SYSTEM, JudgeItem, judge_item_cost};
     use crate::extract::{Decision, Target};
     use crate::model::{
@@ -626,7 +626,8 @@ mod tests {
             poll_secs: 1,
             step_timeout_secs: 60,
             workers: 4,
-            tool_result_keep: 0,
+            tool_results: ToolResults::Whole,
+            subagents: false,
         }
     }
 

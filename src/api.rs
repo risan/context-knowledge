@@ -777,6 +777,10 @@ pub struct JobsStatus {
     /// Extracted jobs that wait for an earlier session's job to finish.
     #[serde(default)]
     pub waiting_for_earlier: i64,
+    /// Pending sub-agent jobs no worker takes while `[jobs] subagents` is
+    /// off; they are not in `counts.pending` or `pending`.
+    #[serde(default)]
+    pub skipped_subagent_jobs: i64,
     pub pending: Vec<JobView>,
     pub running: Vec<JobView>,
     pub failed: Vec<JobView>,
@@ -884,5 +888,6 @@ mod tests {
         .unwrap();
 
         assert!(status.tokens.is_zero());
+        assert_eq!(status.skipped_subagent_jobs, 0);
     }
 }

@@ -398,6 +398,12 @@ pub fn jobs_text(status: &JobsStatus) -> String {
             status.waiting_for_earlier
         ));
     }
+    if status.skipped_subagent_jobs > 0 {
+        text.push_str(&format!(
+            "skipped sub-agent sessions: {} jobs\n",
+            status.skipped_subagent_jobs
+        ));
+    }
     for pause in &status.paused_providers {
         text.push_str(&format!(
             "provider {} paused: out of credit (HTTP 402); next try at {}\n",
@@ -1154,6 +1160,7 @@ mod tests {
             },
             paused_providers: Vec::new(),
             waiting_for_earlier: 0,
+            skipped_subagent_jobs: 0,
             pending: vec![pending],
             running: vec![running],
             failed: vec![failed_retry, failed_manual],
@@ -1182,6 +1189,24 @@ mod tests {
             "jobs: 0 pending, 0 running, 0 failed, 0 done; 0 sessions settling\n\
              findings: 0 accepted, 0 rejected (quote not found), 0 invalid\n\
              tokens: 0 input (0 cached), 0 output\n"
+        );
+    }
+
+    #[test]
+    fn jobs_text_prints_the_skipped_line() {
+        let status = JobsStatus {
+            skipped_subagent_jobs: 3,
+            ..JobsStatus::default()
+        };
+
+        let text = jobs_text(&status);
+
+        assert!(
+            text.ends_with(
+                "tokens: 0 input (0 cached), 0 output\n\
+                 skipped sub-agent sessions: 3 jobs\n"
+            ),
+            "{text}"
         );
     }
 

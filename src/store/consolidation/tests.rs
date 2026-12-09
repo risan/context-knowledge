@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::api::{ClaimRequest, ClaimedStep, ProviderOffer};
-use crate::config::JobSettings;
+use crate::config::{JobSettings, ToolResults};
 use crate::consolidate::{
     BODY_CUT, Base, ConsolidationProgress, ItemInput, MAX_RECOMPUTES, Op, Proposal, StoredReport,
 };
@@ -51,7 +51,8 @@ fn settings() -> JobSettings {
         step_timeout_secs: 60,
         routes: BTreeMap::new(),
         workers: 4,
-        tool_result_keep: 0,
+        tool_results: ToolResults::Whole,
+        subagents: false,
     }
 }
 

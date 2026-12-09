@@ -6,7 +6,8 @@ use ck::api::{JobState, ProviderOffer};
 use ck::config::JobSettings;
 use ck::model::{Author, Harness};
 use common::provider::{
-    FakeProvider, StubCli, deepseek_config, extract_json, finding_json, quote_json, seed_session,
+    FakeProvider, StubCli, deepseek_config, extract_json, finding_json, quote_json,
+    seed_child_session, seed_session,
 };
 use common::sessions::CollectHome;
 use common::{TestServer, run_with_timeout, wait_until};
@@ -698,4 +699,47 @@ fn builtin_worker_runs_four_steps_at_once() {
 #[test]
 fn builtin_worker_with_one_slot_runs_one_step_at_a_time() {
     assert_eq!(max_in_flight_with(1), 1);
+}
+
+#[test]
+fn builtin_worker_skips_subagent_sessions() {
+    let fake = FakeProvider::start();
+    fake.on(
+        "FIXTURE-TURN",
+        &answer("FIXTURE-TURN the ck server listens on port 7878"),
+    );
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    seed_child_session(
+        &mut server.store(),
+        Harness::Claude,
+        "child",
+        "s1",
+        &[(Author::User, Some(at(T1)), "CHILD-TURN nothing here")],
+    );
+    seed_session(
+        &mut server.store(),
+        Harness::Claude,
+        "s1",
+        Some("github.com/acme/widgets"),
+        &[(
+            Author::User,
+            Some(at(T1) + jiff::SignedDuration::from_mins(1)),
+            "FIXTURE-TURN the ck server listens on port 7878",
+        )],
+    );
+    enqueue(&server);
+
+    wait_until(20, "the built-in worker to finish the main job", || {
+        job_state(&server, 2) == Some(JobState::Done)
+    });
+
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|request| { !request.body.to_string().contains("CHILD-TURN") })
+    );
+    let child = server.store().job(1).unwrap().unwrap();
+    assert_eq!(child.session.as_deref(), Some("child"));
+    assert_eq!(child.state, JobState::Pending);
+    assert_eq!(child.attempts, 0);
 }
