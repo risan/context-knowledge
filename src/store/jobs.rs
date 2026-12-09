@@ -4452,6 +4452,23 @@ mod tests {
             parsed.contains(&(3, Decision::Same(Target::Finding(1)))),
             "{parsed:?}"
         );
+
+        let session_handles: Vec<&str> = batch
+            .iter()
+            .flat_map(|listed| listed.handles.iter())
+            .filter(|(_, target)| matches!(target, Target::Finding(_)))
+            .map(|(handle, _)| handle.as_str())
+            .collect();
+        let unique: BTreeSet<&str> = session_handles.iter().copied().collect();
+        assert_eq!(unique.len(), session_handles.len(), "{session_handles:?}");
+
+        let borrowed = judge_json(json!([decision_json(
+            3,
+            "same",
+            Some(&session_handle(&batch, 2, 1))
+        )]));
+        let parsed = parse_judge(&borrowed, &batch).unwrap();
+        assert!(parsed.is_empty(), "{parsed:?}");
     }
 
     #[test]
