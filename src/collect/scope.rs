@@ -131,6 +131,19 @@ impl ScopeRules {
         lines.join("\n")
     }
 
+    /// The key persisted beside each session's touched counts: the touched-path
+    /// detection version and every effective exclusion. A change of either
+    /// counts the session again.
+    pub fn rules_key(&self) -> String {
+        let version = format!("touched-detection\t{}", super::touched::DETECTION_VERSION);
+        let exclusions = self.exclusion_key();
+        if exclusions.is_empty() {
+            return version;
+        }
+
+        format!("{version}\n{exclusions}")
+    }
+
     // The collection run passes each decision input explicitly (C7); bundling
     // them would only rename the same arguments.
     #[allow(clippy::too_many_arguments)]
@@ -1755,6 +1768,30 @@ mod tests {
         assert!(rules.excludes_identity("github.com/other/x"));
         assert!(!rules.excludes_identity("github.com/acme/a"));
         assert!(!rules.excludes_identity("github.com/otherx/y"));
+    }
+
+    #[test]
+    fn rules_key_carries_the_detection_version_beside_the_exclusions() {
+        let rules = |exclude_repos: &[&str]| ScopeRules {
+            job_dir: forms("/work/jobs"),
+            exclude_paths: Vec::new(),
+            exclude_repos: exclude_repos.iter().map(|repo| repo.to_string()).collect(),
+            exclude_owners: Vec::new(),
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
+        };
+        let version = format!(
+            "touched-detection\t{}",
+            crate::collect::touched::DETECTION_VERSION
+        );
+
+        assert_eq!(rules(&[]).rules_key(), version);
+        assert_eq!(
+            rules(&["github.com/x/y"]).rules_key(),
+            format!("{version}\nrepo\tgithub.com/x/y")
+        );
+        assert_ne!(rules(&[]).rules_key(), rules(&[]).exclusion_key());
     }
 
     #[test]

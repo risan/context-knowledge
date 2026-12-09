@@ -623,7 +623,7 @@ pub fn run(
     }
 
     let rules = ScopeRules::new(paths, config);
-    let key = rules.exclusion_key();
+    let key = rules.rules_key();
     let mut finder = RepoFinder::new(&rules);
     let mut harness_runs = Vec::new();
     for harness in Harness::ALL {
