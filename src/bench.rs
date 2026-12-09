@@ -1382,6 +1382,7 @@ mod tests {
                 author: turn.author,
                 at: turn.at,
                 text: turn.text.clone(),
+                shown: None,
             })
             .collect();
         let words: Vec<String> = questions

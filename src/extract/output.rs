@@ -64,7 +64,7 @@ struct RawDecision {
     record: Option<String>,
 }
 
-pub(crate) fn collapse_whitespace(text: &str) -> String {
+pub fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -381,18 +381,21 @@ mod tests {
                 author: Author::User,
                 at: Some(ts("2026-12-01T10:00:01Z")),
                 text: "We decided: the ck server listens on port 7878.".to_string(),
+                shown: None,
             },
             PartTurn {
                 turn: 1,
                 author: Author::Assistant,
                 at: Some(ts("2026-12-01T10:00:02Z")),
                 text: "I recommend Postgres 17 for the store.".to_string(),
+                shown: None,
             },
             PartTurn {
                 turn: 2,
                 author: Author::Tool,
                 at: None,
                 text: "error: port 7878 already in use".to_string(),
+                shown: None,
             },
         ]
     }

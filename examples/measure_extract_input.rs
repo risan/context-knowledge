@@ -163,12 +163,13 @@ fn placeholder_summary() -> String {
 }
 
 fn settings(keep: usize) -> Result<JobSettings, String> {
-    if keep != 0 {
-        return Err("this revision has no tool_result_keep; only --keep 0 is accepted".to_string());
+    if keep != 0 && !(500..=20_000).contains(&keep) {
+        return Err("--keep must be 0 or 500 to 20000, as [jobs] tool_result_keep".to_string());
     }
 
     Ok(JobSettings {
         settle_minutes: 0,
+        tool_result_keep: keep,
         ..JobSettings::default()
     })
 }

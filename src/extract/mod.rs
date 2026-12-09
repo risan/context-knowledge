@@ -9,6 +9,7 @@ use crate::model::{Author, Quote, RecordContent};
 pub mod merge;
 pub mod output;
 pub mod prompt;
+pub mod trim;
 
 /// Bytes of model output a step may return; larger output fails the step.
 pub const MAX_STEP_OUTPUT: usize = 1_048_576;
@@ -144,4 +145,8 @@ pub struct PartTurn {
     pub author: Author,
     pub at: Option<Timestamp>,
     pub text: String,
+    /// The text the extract prompt shows when it differs from `text` (a
+    /// trimmed tool result); never stored or sent back.
+    #[serde(skip)]
+    pub shown: Option<String>,
 }

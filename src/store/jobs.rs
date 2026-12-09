@@ -17,6 +17,7 @@ use crate::extract::prompt::{
     extract_prompt, extract_system, judge_budget, judge_item_cost, judge_prompt, offered_prefix,
     plan_part,
 };
+use crate::extract::trim;
 use crate::extract::{
     Decision, Finding, Listed, MAX_STEP_OUTPUT, PartSpan, PartTurn, Progress, Shrink, Target,
 };
@@ -320,6 +321,7 @@ fn load_turns(
             author,
             at: optional_time(at, "turn at")?,
             text,
+            shown: None,
         });
     }
 
@@ -336,11 +338,35 @@ fn turn_from_row(row: (i64, String, Option<String>, String)) -> Result<PartTurn,
         author,
         at: optional_time(at, "turn at")?,
         text,
+        shown: None,
     })
 }
 
 /// Reads the session range only as far as the next part needs it: one turn
 /// while a piece is in progress, else whole turns while they fit the budget.
+/// The class `first` takes when it continues a turn collect split: walks back
+/// over the stored chunks it continues and classifies the chain's head.
+fn inherited_class(
+    conn: &Connection,
+    session_seq: i64,
+    first: &PartTurn,
+) -> Result<Option<bool>, StoreError> {
+    let mut current = first.clone();
+    let mut class = None;
+    while let Some(previous) = load_turns(conn, session_seq, current.turn - 1, current.turn)?.pop()
+    {
+        if !trim::continues_split(&previous, &current) {
+            break;
+        }
+        class = Some(trim::is_call(&previous.text));
+        current = previous;
+    }
+
+    Ok(class)
+}
+
+/// The turns a claim may cover, with `shown` set on the tool results cut to
+/// `keep` chars at each end, so the budget walk counts what is sent.
 fn load_claim_turns(
     conn: &Connection,
     session_seq: i64,
@@ -348,6 +374,7 @@ fn load_claim_turns(
     to: i64,
     next_char: usize,
     budget: usize,
+    keep: usize,
 ) -> Result<Vec<PartTurn>, StoreError> {
     let mut statement = conn.prepare(
         "SELECT seq, author, at, text FROM session_turns
@@ -362,10 +389,24 @@ fn load_claim_turns(
         ))
     })?;
 
-    let mut turns = Vec::new();
+    let mut turns: Vec<PartTurn> = Vec::new();
     let mut used = 0usize;
+    let mut previous_call = false;
     for row in rows {
-        let turn = turn_from_row(row?)?;
+        let mut turn = turn_from_row(row?)?;
+        // A piece in progress finishes over the full text (R2), so it is
+        // never cut.
+        if keep > 0 && next_char == 0 {
+            let call = match turns.last() {
+                Some(previous) => trim::class_after(Some((previous, previous_call)), &turn),
+                None => match inherited_class(conn, session_seq, &turn)? {
+                    Some(class) => class,
+                    None => trim::is_call(&turn.text),
+                },
+            };
+            trim::set_shown(&mut turn, call, keep);
+            previous_call = call;
+        }
         if turns.is_empty() {
             used = crate::extract::prompt::turn_cost(&turn);
         } else {
@@ -1210,6 +1251,7 @@ fn claim_attempt(
                 repo: session.repo.clone(),
                 repos: offered.clone(),
                 started_at: session.started_at,
+                tool_result_keep: settings.tool_result_keep,
             };
             let previous = match progress.summary.clone() {
                 Some(summary) => Some(summary),
@@ -1233,6 +1275,7 @@ fn claim_attempt(
                 to_turn,
                 progress.next_char,
                 context.budget,
+                settings.tool_result_keep,
             )?;
             if let Some(shrink) = &progress.shrink
                 && progress.next_turn < shrink.until_turn
@@ -3532,6 +3575,7 @@ mod tests {
             repo: None,
             repos: None,
             started_at: at(T1),
+            tool_result_keep: 0,
         };
         let base = crate::extract::prompt::extract_prompt(&session_prompt, None, &[], &[], None);
         let budget =
@@ -3541,6 +3585,7 @@ mod tests {
             author: Author::User,
             at: Some(at(T1)),
             text: filler.clone(),
+            shown: None,
         };
         let first = plan_part(&[probe], 0, budget);
         let boundary = first.chars.unwrap().1;
@@ -9448,5 +9493,538 @@ mod tests {
                 .waiting_for_earlier,
             0
         );
+    }
+
+    fn keep_settings(keep: usize) -> JobSettings {
+        JobSettings {
+            tool_result_keep: keep,
+            ..settings()
+        }
+    }
+
+    fn tool_at(text: &str) -> (Author, Option<&'static str>, &str) {
+        (Author::Tool, Some(T1), text)
+    }
+
+    fn left_out(chars: usize) -> String {
+        format!("\n[ck: {chars} chars of tool output left out]\n")
+    }
+
+    fn prompt_turns(step: &ClaimedStep) -> Vec<Value> {
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+
+        prompt["turns"].as_array().unwrap().clone()
+    }
+
+    fn step_chars(step: &ClaimedStep) -> usize {
+        step.system.chars().count() + step.prompt.chars().count()
+    }
+
+    /// Answers every extract step with no findings, until the job leaves
+    /// `extract`; returns the extract steps.
+    fn extract_steps(
+        store: &mut Store,
+        settings: &JobSettings,
+        offers: &[ProviderOffer],
+    ) -> Vec<ClaimedStep> {
+        let mut steps = Vec::new();
+        while let Some(step) = claim_at(store, settings, offers, at(T2)) {
+            if step.step != "extract" {
+                break;
+            }
+            submit_at(
+                store,
+                &step,
+                &extract_json("s", json!([])),
+                settings,
+                at(T2),
+            );
+            steps.push(step);
+        }
+
+        steps
+    }
+
+    /// Per turn: the stored length each piece names and the end of the last
+    /// piece seen.
+    fn pieces_by_turn(steps: &[ClaimedStep]) -> BTreeMap<i64, (u64, u64)> {
+        let mut pieces = BTreeMap::new();
+        for step in steps {
+            for turn in prompt_turns(step) {
+                let piece = &turn["piece"];
+                if piece.is_null() {
+                    continue;
+                }
+                let entry = pieces
+                    .entry(turn["turn"].as_i64().unwrap())
+                    .or_insert((0, 0));
+                entry.0 = piece["of_chars"].as_u64().unwrap();
+                entry.1 = entry.1.max(piece["to_char"].as_u64().unwrap());
+            }
+        }
+
+        pieces
+    }
+
+    #[test]
+    fn tool_results_are_trimmed_in_the_extract_prompt() {
+        let mut store = Store::open_in_memory().unwrap();
+        let long = format!(
+            "{}{}{}",
+            "h".repeat(1_000),
+            "m".repeat(48_000),
+            "t".repeat(1_000)
+        );
+        let exact = "e".repeat(2_200);
+        let over = format!(
+            "{}{}{}",
+            "a".repeat(1_000),
+            "b".repeat(201),
+            "c".repeat(1_000)
+        );
+        let wide = format!(
+            "{}{}{}",
+            "é".repeat(1_100),
+            "ü".repeat(500),
+            "日".repeat(1_100)
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                tool_at(&long),
+                tool_at(&exact),
+                tool_at(&over),
+                tool_at(&wide),
+            ],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let turns = prompt_turns(&step);
+        assert_eq!(turns.len(), 4);
+        assert_eq!(
+            turns[0]["text"],
+            json!(format!(
+                "{}{}{}",
+                "h".repeat(1_000),
+                left_out(48_000),
+                "t".repeat(1_000)
+            ))
+        );
+        assert_eq!(turns[1]["text"], json!(exact));
+        assert_eq!(
+            turns[2]["text"],
+            json!(format!(
+                "{}{}{}",
+                "a".repeat(1_000),
+                left_out(201),
+                "c".repeat(1_000)
+            ))
+        );
+        assert_eq!(
+            turns[3]["text"],
+            json!(format!(
+                "{}{}{}",
+                "é".repeat(1_000),
+                left_out(700),
+                "日".repeat(1_000)
+            ))
+        );
+        assert!(step.system.contains("never include the marker"));
+    }
+
+    #[test]
+    fn long_calls_and_user_turns_render_whole() {
+        let mut store = Store::open_in_memory().unwrap();
+        let write = format!("Write {{\"content\":\"{}\"}}", "w".repeat(49_980));
+        let patch = format!("apply_patch *** Begin Patch\n{}", "p".repeat(49_972));
+        let said = "u".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                tool_at(&write),
+                tool_at(&patch),
+                (Author::User, Some(T1), said.as_str()),
+            ],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 32_000)]));
+
+        for step in &steps {
+            assert!(step_chars(step) <= 32_000);
+            assert!(!step.prompt.contains("chars of tool output left out"));
+        }
+        let pieces = pieces_by_turn(&steps);
+        for (turn, text) in [(0, &write), (1, &patch), (2, &said)] {
+            let length = text.chars().count() as u64;
+            assert_eq!(pieces.get(&turn), Some(&(length, length)), "turn {turn}");
+        }
+    }
+
+    #[test]
+    fn split_call_chunks_render_whole_across_claims() {
+        let mut store = Store::open_in_memory().unwrap();
+        let head = format!("Write {{\"content\":\"{}", "a".repeat(65_535 - 18));
+        assert_eq!(head.len(), 65_535);
+        let chunk = format!("é{}", "b".repeat(5_000));
+        let result = "c".repeat(5_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&head), tool_at(&chunk), tool_at(&result)],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let job = pending_jobs(&store)[0].id;
+        edit_progress(&store, job, |progress| progress.next_turn = 1);
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let turns = prompt_turns(&step);
+        assert_eq!(turns[0]["turn"], json!(1));
+        assert_eq!(turns[0]["text"], json!(chunk));
+        assert_eq!(
+            turns[1]["text"],
+            json!(format!(
+                "{}{}{}",
+                "c".repeat(1_000),
+                left_out(3_000),
+                "c".repeat(1_000)
+            ))
+        );
+    }
+
+    #[test]
+    fn zero_keep_claim_prompt_is_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        let long = "r".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&long), user("We ship on Mondays.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let session = PromptSession {
+            harness: Harness::Claude,
+            repo: None,
+            repos: None,
+            started_at: at(T1),
+            tool_result_keep: 0,
+        };
+        let turns = vec![
+            PartTurn {
+                turn: 0,
+                author: Author::Tool,
+                at: Some(at(T1)),
+                text: long.clone(),
+                shown: None,
+            },
+            PartTurn {
+                turn: 1,
+                author: Author::User,
+                at: Some(at(T1)),
+                text: "We ship on Mondays.".to_string(),
+                shown: None,
+            },
+        ];
+        let span = progress_at(&store, step.job).part.unwrap();
+        assert_eq!((span.first, span.end), (0, 2));
+        assert_eq!(
+            step.prompt,
+            extract_prompt(&session, None, &[], &turns, Some(&span))
+        );
+        assert_eq!(step.system, EXTRACT_SYSTEM);
+        assert!(!step.prompt.contains("[ck: "));
+    }
+
+    fn parts_for_keep(keep: usize) -> usize {
+        let mut store = Store::open_in_memory().unwrap();
+        let texts: Vec<String> = (0..100)
+            .map(|index| format!("result {index} {}", "r".repeat(19_990)))
+            .collect();
+        let turns: Vec<(Author, Option<&str>, &str)> =
+            texts.iter().map(|text| tool_at(text)).collect();
+        seed_session(&mut store, Harness::Claude, "s1", None, &turns);
+        let settings = keep_settings(keep);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 150_000)]));
+
+        for step in &steps {
+            assert!(step_chars(step) <= 150_000, "keep {keep}");
+        }
+        let last = steps.last().unwrap();
+        let covered = prompt_turns(last).last().unwrap()["turn"].as_i64().unwrap();
+        assert_eq!(covered, 99);
+
+        steps.len()
+    }
+
+    #[test]
+    fn trimmed_tool_results_need_fewer_parts() {
+        let trimmed = parts_for_keep(1_000);
+        let whole = parts_for_keep(0);
+
+        assert!(trimmed < whole, "{trimmed} parts trimmed, {whole} whole");
+    }
+
+    #[test]
+    fn escape_heavy_tool_result_at_minimum_budget_stays_in_budget() {
+        let mut store = Store::open_in_memory().unwrap();
+        let control = "\u{1}".repeat(20_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("we keep notes here"), tool_at(&control)],
+        );
+        let settings = keep_settings(5_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let offers = offers(&[("fake", 32_000)]);
+        let first = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        assert_eq!(prompt_turns(&first).len(), 1);
+        let findings: Vec<Value> = (0..40)
+            .map(|index| {
+                finding_json(
+                    "fact",
+                    &format!("Known title {index:02} {}", "k".repeat(100)),
+                    &format!("Fact number {index}."),
+                    json!([quote_json(0, "we keep notes here", false)]),
+                )
+            })
+            .collect();
+        submit_at(
+            &mut store,
+            &first,
+            &extract_json("s", json!(findings)),
+            &settings,
+            at(T2),
+        );
+        edit_progress(&store, first.job, |progress| {
+            progress.summary = Some("s".repeat(4_000));
+        });
+
+        let steps = extract_steps(&mut store, &settings, &offers);
+
+        let prompt: Value = serde_json::from_str(&steps[0].prompt).unwrap();
+        assert_eq!(
+            prompt["previous_summary"].as_str().unwrap().chars().count(),
+            4_000
+        );
+        for step in &steps {
+            assert!(step_chars(step) <= 32_000, "{}", step_chars(step));
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            assert!(!prompt["already_extracted"].as_array().unwrap().is_empty());
+            assert!(!step.prompt.contains("chars of tool output left out"));
+        }
+        assert_eq!(pieces_by_turn(&steps).get(&1), Some(&(20_000, 20_000)));
+    }
+
+    #[test]
+    fn piece_in_progress_finishes_untrimmed_then_trims() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = "f".repeat(50_000);
+        let second = "g".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&first), tool_at(&second)],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let job = pending_jobs(&store)[0].id;
+        edit_progress(&store, job, |progress| progress.next_char = 10_000);
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 32_000)]));
+
+        let (pieces, rest): (Vec<_>, Vec<_>) = steps
+            .iter()
+            .partition(|step| prompt_turns(step)[0]["turn"] == json!(0));
+        assert!(pieces.len() > 1);
+        for step in &pieces {
+            let turn = &prompt_turns(step)[0];
+            assert_eq!(turn["piece"]["of_chars"], json!(50_000));
+            assert!(!step.prompt.contains("chars of tool output left out"));
+        }
+        assert_eq!(pieces_by_turn(&steps).get(&0), Some(&(50_000, 50_000)));
+        assert_eq!(rest.len(), 1);
+        let turn = &prompt_turns(rest[0])[0];
+        assert!(turn["piece"].is_null());
+        assert_eq!(
+            turn["text"],
+            json!(format!(
+                "{}{}{}",
+                "g".repeat(1_000),
+                left_out(48_000),
+                "g".repeat(1_000)
+            ))
+        );
+    }
+
+    #[test]
+    fn quotes_from_trimmed_turns_verify_against_stored_text() {
+        let mut store = Store::open_in_memory().unwrap();
+        let head = format!("alpha head fact {}", "h".repeat(984));
+        let middle = format!("middle secret fact {}", "m".repeat(2_981));
+        let tail = format!("{} omega tail fact", "t".repeat(984));
+        let text = format!("{head}{middle}{tail}");
+        assert_eq!(text.chars().count(), 5_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                tool_at(&text),
+                user("Note: [ck: 5 chars of tool output left out] is literal text here."),
+            ],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert!(
+            step.prompt
+                .contains("[ck: 3000 chars of tool output left out]")
+        );
+        let across = format!(
+            "{}\n[ck: 3000 chars of tool output left out]",
+            "h".repeat(20)
+        );
+        let output = extract_json(
+            "s",
+            json!([
+                finding_json(
+                    "fact",
+                    "Deploy windows",
+                    "Deploy windows open at dawn.",
+                    json!([quote_json(0, "alpha head fact", false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Backup rotation",
+                    "Backups rotate every Sunday.",
+                    json!([quote_json(0, "omega tail fact", false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Across the cut",
+                    "Quotes across the cut marker.",
+                    json!([quote_json(0, &across, false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Payroll exports",
+                    "Payroll exports use CSV files.",
+                    json!([quote_json(0, "middle secret fact", false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Literal brackets",
+                    "Literal brackets appear in notes.",
+                    json!([quote_json(
+                        1,
+                        "[ck: 5 chars of tool output left out]",
+                        false
+                    )])
+                ),
+            ]),
+        );
+
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Done);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        let mut titles: Vec<String> = summary
+            .record_ids
+            .iter()
+            .map(|id| store.get_record(id).unwrap().unwrap().state.content.title)
+            .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            [
+                "Backup rotation",
+                "Deploy windows",
+                "Literal brackets",
+                "Payroll exports"
+            ]
+        );
+        assert_eq!(
+            store
+                .jobs_status(&settings, at(T2))
+                .unwrap()
+                .findings
+                .rejected,
+            1
+        );
+    }
+
+    #[test]
+    fn trimming_never_changes_stored_turns() {
+        let mut store = Store::open_in_memory().unwrap();
+        let long = format!("{}{}", "q".repeat(30_000), "z".repeat(20_000));
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&long), user("We ship on Mondays.")],
+        );
+        let stored = |store: &Store| -> Vec<(i64, i64, String, Option<String>, String)> {
+            let mut statement = store
+                .conn
+                .prepare(
+                    "SELECT session_seq, seq, author, at, text FROM session_turns
+                     ORDER BY session_seq, seq",
+                )
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>();
+
+            rows.unwrap()
+        };
+        let before = stored(&store);
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 150_000)]));
+
+        assert!(steps[0].prompt.contains("chars of tool output left out"));
+        assert_eq!(job_row_of(&store, steps[0].job).state, JobState::Done);
+        assert_eq!(stored(&store), before);
     }
 }
