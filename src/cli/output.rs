@@ -388,6 +388,10 @@ pub fn jobs_text(status: &JobsStatus) -> String {
         "findings: {} accepted, {} rejected (quote not found), {} invalid\n",
         status.findings.accepted, status.findings.rejected, status.findings.invalid
     ));
+    text.push_str(&format!(
+        "tokens: {} input ({} cached), {} output\n",
+        status.tokens.input_tokens, status.tokens.cached_input_tokens, status.tokens.output_tokens
+    ));
     for job in &status.failed {
         let mut line = format!(
             "  failed {} {} {}: {} (attempts {}; ",
@@ -1131,6 +1135,11 @@ mod tests {
                 invalid: 1,
             },
             failure_events: 0,
+            tokens: crate::api::TokenUsage {
+                input_tokens: 3000,
+                cached_input_tokens: 1800,
+                output_tokens: 600,
+            },
             pending: vec![pending],
             running: vec![running],
             failed: vec![failed_retry, failed_manual],
@@ -1142,10 +1151,23 @@ mod tests {
             text,
             "jobs: 1 pending, 1 running, 2 failed, 4 done; 2 sessions settling\n\
              findings: 3 accepted, 2 rejected (quote not found), 1 invalid\n\
+             tokens: 3000 input (1800 cached), 600 output\n\
              \x20 failed 7 extraction claude s7: provider fake: HTTP 503 (attempts 2; retry at 2026-12-08T10:15:00Z)\n\
              \x20 failed 8 extraction codex s8: timeout (attempts 1; ck jobs retry 8)\n\
              \x20 running 9 extraction claude s9 extract on @server (fake)\n\
              \x20 pending 10 extraction omp s10 judge since 2026-12-08T10:00:00Z (provider claude)\n"
+        );
+    }
+
+    #[test]
+    fn jobs_text_prints_zero_token_totals() {
+        let text = jobs_text(&JobsStatus::default());
+
+        assert_eq!(
+            text,
+            "jobs: 0 pending, 0 running, 0 failed, 0 done; 0 sessions settling\n\
+             findings: 0 accepted, 0 rejected (quote not found), 0 invalid\n\
+             tokens: 0 input (0 cached), 0 output\n"
         );
     }
 

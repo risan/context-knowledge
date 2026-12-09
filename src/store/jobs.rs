@@ -1722,6 +1722,26 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        let tokens = self.conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN state = 'done'
+                                      THEN json_extract(stats, '$.input_tokens')
+                                      ELSE json_extract(progress, '$.usage.input_tokens') END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'done'
+                                      THEN json_extract(stats, '$.cached_input_tokens')
+                                      ELSE json_extract(progress, '$.usage.cached_input_tokens') END), 0),
+                    COALESCE(SUM(CASE WHEN state = 'done'
+                                      THEN json_extract(stats, '$.output_tokens')
+                                      ELSE json_extract(progress, '$.usage.output_tokens') END), 0)
+             FROM jobs WHERE job_type = 'extraction'",
+            [],
+            |row| {
+                Ok(TokenUsage {
+                    input_tokens: row.get::<_, i64>(0)?.max(0) as u64,
+                    cached_input_tokens: row.get::<_, i64>(1)?.max(0) as u64,
+                    output_tokens: row.get::<_, i64>(2)?.max(0) as u64,
+                })
+            },
+        )?;
         let mut status = JobsStatus {
             counts,
             waiting_sessions,
@@ -1731,6 +1751,7 @@ impl Store {
                 invalid: findings.2,
             },
             failure_events,
+            tokens,
             pending: Vec::new(),
             running: Vec::new(),
             failed: Vec::new(),
@@ -7793,5 +7814,55 @@ mod tests {
 
         assert!(progress.usage.is_zero());
         assert!(!job_row_of(&store, 1).progress.contains("usage"));
+    }
+
+    #[test]
+    fn jobs_status_sums_tokens_over_done_and_unfinished() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        seed_session(&mut store, Harness::Claude, "s2", None, &[user("two")]);
+        seed_session(&mut store, Harness::Claude, "s3", None, &[user("three")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let done = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .submit_result(
+                done.job,
+                &result_of(&done, &extract_json("s", json!([])), tokens(1000, 600, 200)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        let failed =
+            claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .fail_report(
+                failed.job,
+                &failure_of(&failed, "boom", tokens(2000, 1200, 400), None, Some(true)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        // A job done before token counts has no token keys in its stats.
+        let old = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        submit_at(
+            &mut store,
+            &old,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T2),
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET stats = json_remove(stats, '$.input_tokens',
+                 '$.cached_input_tokens', '$.output_tokens') WHERE id = ?1",
+                [old.job],
+            )
+            .unwrap();
+
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+
+        assert_eq!(status.tokens, tokens(3000, 1800, 600).unwrap());
     }
 }

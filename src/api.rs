@@ -751,6 +751,9 @@ pub struct JobsStatus {
     pub findings: FindingCounts,
     #[serde(default)]
     pub failure_events: i64,
+    /// Reported tokens over all extraction jobs, done and unfinished.
+    #[serde(default)]
+    pub tokens: TokenUsage,
     pub pending: Vec<JobView>,
     pub running: Vec<JobView>,
     pub failed: Vec<JobView>,
@@ -825,5 +828,17 @@ mod tests {
             serde_json::from_str(r#"{"lease":"l1","error":"x","kind":"later"}"#).unwrap();
 
         assert_eq!(failure.kind, Some(FailureKind::Other));
+    }
+
+    #[test]
+    fn older_jobs_status_without_tokens_parses() {
+        let status: JobsStatus = serde_json::from_str(
+            r#"{"counts":{"pending":0,"running":0,"failed":0,"done":1},"waiting_sessions":0,
+                "findings":{"accepted":1,"rejected":0,"invalid":0},
+                "pending":[],"running":[],"failed":[]}"#,
+        )
+        .unwrap();
+
+        assert!(status.tokens.is_zero());
     }
 }
