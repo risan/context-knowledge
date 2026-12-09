@@ -616,6 +616,8 @@ mod tests {
             settle_minutes: 0,
             poll_secs: 1,
             step_timeout_secs: 60,
+            workers: 4,
+            tool_result_keep: 0,
         }
     }
 

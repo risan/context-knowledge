@@ -2031,6 +2031,8 @@ mod tests {
             poll_secs: 1,
             step_timeout_secs: 60,
             routes: BTreeMap::new(),
+            workers: 4,
+            tool_result_keep: 0,
         }
     }
 
