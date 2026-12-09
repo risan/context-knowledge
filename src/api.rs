@@ -495,16 +495,75 @@ impl std::fmt::Debug for ClaimedStep {
     }
 }
 
+/// Tokens a provider reported for one model answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn is_zero(&self) -> bool {
+        *self == TokenUsage::default()
+    }
+
+    pub fn add(&mut self, other: Option<TokenUsage>) {
+        let Some(other) = other else {
+            return;
+        };
+        self.input_tokens = capped_sum(self.input_tokens, other.input_tokens);
+        self.cached_input_tokens = capped_sum(self.cached_input_tokens, other.cached_input_tokens);
+        self.output_tokens = capped_sum(self.output_tokens, other.output_tokens);
+    }
+}
+
+/// Stored counts stay SQLite integers, so a bogus report cannot break the
+/// status totals.
+const MAX_TOKEN_COUNT: u64 = i64::MAX as u64;
+
+fn capped_sum(total: u64, more: u64) -> u64 {
+    total.saturating_add(more).min(MAX_TOKEN_COUNT)
+}
+
+/// Why a step failed, when the worker knows; a newer worker's kind this server
+/// does not know is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// The provider answered HTTP 402.
+    OutOfCredit,
+    /// The provider cut the answer at its output limit.
+    Truncated,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepResult {
     pub lease: String,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    /// The provider returned a completed HTTP success; `None` is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepFailure {
     pub lease: String,
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FailureKind>,
+    /// The provider returned a completed HTTP success; `None` is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -693,6 +752,15 @@ pub struct FindingCounts {
     pub invalid: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPauseView {
+    pub provider: String,
+    /// `out_of_credit`: the provider answered HTTP 402.
+    pub reason: String,
+    pub since: Timestamp,
+    pub next_try_at: Timestamp,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JobsStatus {
     pub counts: JobCounts,
@@ -700,7 +768,121 @@ pub struct JobsStatus {
     pub findings: FindingCounts,
     #[serde(default)]
     pub failure_events: i64,
+    /// Reported tokens over all extraction jobs, done and unfinished.
+    #[serde(default)]
+    pub tokens: TokenUsage,
+    /// Providers no claim is routed to until their next try.
+    #[serde(default)]
+    pub paused_providers: Vec<ProviderPauseView>,
+    /// Extracted jobs that wait for an earlier session's job to finish.
+    #[serde(default)]
+    pub waiting_for_earlier: i64,
     pub pending: Vec<JobView>,
     pub running: Vec<JobView>,
     pub failed: Vec<JobView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_step_reports_still_parse() {
+        let result: StepResult = serde_json::from_str(r#"{"lease":"l1","output":"{}"}"#).unwrap();
+        let failure: StepFailure =
+            serde_json::from_str(r#"{"lease":"l1","error":"HTTP 402: no"}"#).unwrap();
+
+        assert_eq!(result.usage, None);
+        assert_eq!(result.answered, None);
+        assert_eq!(failure.usage, None);
+        assert_eq!(failure.kind, None);
+        assert_eq!(failure.answered, None);
+    }
+
+    #[test]
+    fn absent_report_fields_are_not_sent() {
+        let result = StepResult {
+            lease: "l1".to_string(),
+            output: "{}".to_string(),
+            usage: None,
+            answered: None,
+        };
+        let failure = StepFailure {
+            lease: "l1".to_string(),
+            error: "boom".to_string(),
+            usage: None,
+            kind: None,
+            answered: None,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&result).unwrap(),
+            r#"{"lease":"l1","output":"{}"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&failure).unwrap(),
+            r#"{"lease":"l1","error":"boom"}"#
+        );
+    }
+
+    #[test]
+    fn report_fields_round_trip() {
+        let failure = StepFailure {
+            lease: "l1".to_string(),
+            error: "HTTP 402".to_string(),
+            usage: Some(TokenUsage {
+                input_tokens: 1000,
+                cached_input_tokens: 600,
+                output_tokens: 200,
+            }),
+            kind: Some(FailureKind::OutOfCredit),
+            answered: Some(false),
+        };
+        let text = serde_json::to_string(&failure).unwrap();
+
+        assert!(text.contains(r#""kind":"out_of_credit""#), "{text}");
+        assert!(text.contains(r#""cached_input_tokens":600"#), "{text}");
+        assert_eq!(serde_json::from_str::<StepFailure>(&text).unwrap(), failure);
+    }
+
+    #[test]
+    fn token_counts_saturate_at_the_largest_sqlite_integer() {
+        let mut usage = TokenUsage {
+            input_tokens: 5,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+        };
+        let huge = TokenUsage {
+            input_tokens: u64::MAX,
+            cached_input_tokens: i64::MAX as u64,
+            output_tokens: 7,
+        };
+
+        usage.add(Some(huge));
+        usage.add(Some(huge));
+
+        assert_eq!(usage.input_tokens, i64::MAX as u64);
+        assert_eq!(usage.cached_input_tokens, i64::MAX as u64);
+        assert_eq!(usage.output_tokens, 14);
+    }
+
+    #[test]
+    fn unknown_failure_kind_is_other() {
+        let failure: StepFailure =
+            serde_json::from_str(r#"{"lease":"l1","error":"x","kind":"later"}"#).unwrap();
+
+        assert_eq!(failure.kind, Some(FailureKind::Other));
+    }
+
+    #[test]
+    fn older_jobs_status_without_tokens_parses() {
+        let status: JobsStatus = serde_json::from_str(
+            r#"{"counts":{"pending":0,"running":0,"failed":0,"done":1},"waiting_sessions":0,
+                "findings":{"accepted":1,"rejected":0,"invalid":0},
+                "pending":[],"running":[],"failed":[]}"#,
+        )
+        .unwrap();
+
+        assert!(status.tokens.is_zero());
+    }
 }

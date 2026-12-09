@@ -5,8 +5,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::api::{
-    ClaimedStep, FindingCounts, JobCounts, JobState, JobView, JobsStatus, MAX_TOUCHED_REPOS,
-    ProviderOffer, StepOutcome,
+    ClaimedStep, FailureKind, FindingCounts, JobCounts, JobState, JobView, JobsStatus,
+    MAX_TOUCHED_REPOS, ProviderOffer, StepFailure, StepOutcome, StepResult, TokenUsage,
 };
 use crate::config::JobSettings;
 use crate::embedding::{Semantic, record_text};
@@ -17,8 +17,9 @@ use crate::extract::prompt::{
     extract_prompt, extract_system, judge_budget, judge_item_cost, judge_prompt, offered_prefix,
     plan_part,
 };
+use crate::extract::trim;
 use crate::extract::{
-    Decision, Finding, Listed, MAX_STEP_OUTPUT, PartSpan, PartTurn, Progress, Target,
+    Decision, Finding, Listed, MAX_STEP_OUTPUT, PartSpan, PartTurn, Progress, Shrink, Target,
 };
 use crate::ids;
 use crate::model::{Action, Change, Harness, Link, Status};
@@ -320,6 +321,7 @@ fn load_turns(
             author,
             at: optional_time(at, "turn at")?,
             text,
+            shown: None,
         });
     }
 
@@ -336,11 +338,35 @@ fn turn_from_row(row: (i64, String, Option<String>, String)) -> Result<PartTurn,
         author,
         at: optional_time(at, "turn at")?,
         text,
+        shown: None,
     })
+}
+
+/// The class `first` takes when it continues a turn collect split: walks back
+/// over the stored chunks it continues and classifies the chain's head.
+fn inherited_class(
+    conn: &Connection,
+    session_seq: i64,
+    first: &PartTurn,
+) -> Result<Option<bool>, StoreError> {
+    let mut current = first.clone();
+    let mut class = None;
+    while let Some(previous) = load_turns(conn, session_seq, current.turn - 1, current.turn)?.pop()
+    {
+        if !trim::continues_split(&previous, &current) {
+            break;
+        }
+        class = Some(trim::is_call(&previous.text));
+        current = previous;
+    }
+
+    Ok(class)
 }
 
 /// Reads the session range only as far as the next part needs it: one turn
 /// while a piece is in progress, else whole turns while they fit the budget.
+/// With `keep` > 0, tool results get `shown` cut to `keep` chars at each end,
+/// so the budget walk counts what is sent.
 fn load_claim_turns(
     conn: &Connection,
     session_seq: i64,
@@ -348,6 +374,7 @@ fn load_claim_turns(
     to: i64,
     next_char: usize,
     budget: usize,
+    keep: usize,
 ) -> Result<Vec<PartTurn>, StoreError> {
     let mut statement = conn.prepare(
         "SELECT seq, author, at, text FROM session_turns
@@ -362,10 +389,24 @@ fn load_claim_turns(
         ))
     })?;
 
-    let mut turns = Vec::new();
+    let mut turns: Vec<PartTurn> = Vec::new();
     let mut used = 0usize;
+    let mut previous_call = false;
     for row in rows {
-        let turn = turn_from_row(row?)?;
+        let mut turn = turn_from_row(row?)?;
+        // A piece in progress finishes over the full text (R2), so it is
+        // never cut.
+        if keep > 0 && next_char == 0 {
+            let call = match turns.last() {
+                Some(previous) => trim::class_after(Some((previous, previous_call)), &turn),
+                None => match inherited_class(conn, session_seq, &turn)? {
+                    Some(class) => class,
+                    None => trim::is_call(&turn.text),
+                },
+            };
+            trim::set_shown(&mut turn, call, keep);
+            previous_call = call;
+        }
         if turns.is_empty() {
             used = crate::extract::prompt::turn_cost(&turn);
         } else {
@@ -548,6 +589,90 @@ fn build_judge_items(
     Ok(items)
 }
 
+/// An extraction job is in progress while it runs, or waits in the queue
+/// after it was admitted; failing ends it (D10).
+const IN_PROGRESS: &str = "job_type = 'extraction' AND (state = 'running'
+     OR (state = 'pending' AND json_extract(progress, '$.admitted') = 1))";
+
+pub(crate) fn in_progress_count(conn: &Connection) -> Result<i64, StoreError> {
+    let count = conn.query_row(
+        &format!("SELECT COUNT(*) FROM jobs WHERE {IN_PROGRESS}"),
+        [],
+        |row| row.get(0),
+    )?;
+
+    Ok(count)
+}
+
+/// The earliest in-progress extraction job, in claim order; it is never
+/// blocked.
+fn earliest_in_progress(conn: &Connection) -> Result<Option<(i64, String)>, StoreError> {
+    let earliest = conn
+        .query_row(
+            &format!(
+                "SELECT id, order_at FROM jobs WHERE {IN_PROGRESS} ORDER BY order_at, id LIMIT 1"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    Ok(earliest)
+}
+
+/// A job may decide, judge or apply only when no extraction job before it in
+/// claim order is in progress (R6). Compares the stored `order_at` text, as the
+/// claim order does.
+pub(crate) fn blocked(conn: &Connection, job: i64) -> Result<bool, StoreError> {
+    let blocked = conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM jobs j, jobs e
+             WHERE j.id = ?1 AND e.id <> j.id AND e.job_type = 'extraction'
+               AND (e.state = 'running'
+                    OR (e.state = 'pending' AND json_extract(e.progress, '$.admitted') = 1))
+               AND (e.order_at < j.order_at OR (e.order_at = j.order_at AND e.id < j.id)))",
+        [job],
+        |row| row.get(0),
+    )?;
+
+    Ok(blocked)
+}
+
+fn waiting_outcome(
+    conn: &Connection,
+    row: &mut JobRow,
+    progress: &Progress,
+    step: &str,
+    now: Timestamp,
+) -> Result<StepOutcome, StoreError> {
+    apply_outcome(
+        conn,
+        row,
+        progress,
+        CheckOutcome::Pending {
+            step: step.to_string(),
+            message: format!(
+                "{} findings; waiting for an earlier session to finish",
+                progress.findings.len()
+            ),
+        },
+        now,
+    )
+}
+
+/// Adds a lease-validated report's usage to an extraction job, in the report's
+/// transaction: every outcome clears the lease, so a resend cannot add twice.
+fn record_report(
+    conn: &Connection,
+    row: &JobRow,
+    progress: &mut Progress,
+    usage: Option<TokenUsage>,
+) -> Result<(), StoreError> {
+    progress.usage.add(usage);
+    progress.admitted = true;
+    write_progress(conn, row.id, progress)
+}
+
 fn write_progress(conn: &Connection, id: i64, progress: &Progress) -> Result<(), StoreError> {
     let text = serde_json::to_string(progress)
         .map_err(|error| StoreError::Data(format!("cannot serialize the job progress: {error}")))?;
@@ -599,7 +724,10 @@ pub(crate) fn set_failed(
     )?;
     conn.execute(
         "UPDATE jobs SET state = 'failed', failures = ?2, last_error = ?3, retry_at = ?4,
-         lease = NULL, lease_expires_at = NULL, updated_at = ?5 WHERE id = ?1",
+         lease = NULL, lease_expires_at = NULL, updated_at = ?5,
+         progress = CASE WHEN job_type = 'extraction'
+                         THEN json_remove(progress, '$.admitted') ELSE progress END
+         WHERE id = ?1",
         params![
             row.id,
             failures,
@@ -854,6 +982,9 @@ fn final_check(
     stats["rejected"] = json!(progress.rejected);
     stats["invalid"] = json!(progress.invalid);
     stats["judge_fallbacks"] = json!(progress.judge_fallbacks.len());
+    stats["input_tokens"] = json!(progress.usage.input_tokens);
+    stats["cached_input_tokens"] = json!(progress.usage.cached_input_tokens);
+    stats["output_tokens"] = json!(progress.usage.output_tokens);
 
     Ok(CheckOutcome::Done { message, stats })
 }
@@ -1059,12 +1190,28 @@ fn claim_attempt(
         return Ok(attempt);
     }
 
+    // Only runnable rows enter the window, so blocked jobs never hide work
+    // (D13): admitted rows at `extract` or the earliest in-progress job, and,
+    // while there is room, new rows at `extract` or before that job.
+    let earliest = earliest_in_progress(conn)?;
+    let room = in_progress_count(conn)? < 2 * settings.workers as i64;
     let mut statement = conn.prepare(&format!(
         "SELECT {JOB_COLUMNS} FROM jobs WHERE state = 'pending' AND job_type = 'extraction'
+         AND CASE WHEN json_extract(progress, '$.admitted') = 1
+                  THEN (step = 'extract' OR id = ?1)
+                  ELSE (?2 AND (step = 'extract' OR ?1 IS NULL OR order_at < ?3
+                                OR (order_at = ?3 AND id < ?1))) END
          ORDER BY order_at, id LIMIT 200"
     ))?;
     let rows: Vec<JobRow> = statement
-        .query_map([], job_row)?
+        .query_map(
+            params![
+                earliest.as_ref().map(|(id, _)| *id),
+                room,
+                earliest.as_ref().map(|(_, order_at)| order_at.clone())
+            ],
+            job_row,
+        )?
         .collect::<Result<_, _>>()?;
     drop(statement);
 
@@ -1083,6 +1230,19 @@ fn claim_attempt(
         let to_turn = row
             .to_turn
             .ok_or_else(|| job_error(format!("job {} has no to_turn", row.id)))?;
+        if row.step != "extract" && blocked(conn, row.id)? {
+            continue;
+        }
+        progress.admitted = true;
+
+        if row.step == "finalize" {
+            decide(conn, semantic, &mut progress).map_err(|error| error.in_job(row.id))?;
+            let outcome = final_check(conn, semantic, &row, &mut progress, &session, now)
+                .map_err(|error| error.in_job(row.id))?;
+            apply_outcome(conn, &mut row, &progress, outcome, now)?;
+
+            return Ok(ClaimAttempt::Again);
+        }
 
         let (step, system, prompt) = if row.step == "extract" {
             let offered = session.offered();
@@ -1091,6 +1251,7 @@ fn claim_attempt(
                 repo: session.repo.clone(),
                 repos: offered.clone(),
                 started_at: session.started_at,
+                tool_result_keep: settings.tool_result_keep,
             };
             let previous = match progress.summary.clone() {
                 Some(summary) => Some(summary),
@@ -1107,17 +1268,28 @@ fn claim_attempt(
                 &titles,
                 max_input_chars,
             );
-            let turns = load_claim_turns(
+            let mut turns = load_claim_turns(
                 conn,
                 session.seq,
                 progress.next_turn,
                 to_turn,
                 progress.next_char,
                 context.budget,
+                settings.tool_result_keep,
             )?;
+            if let Some(shrink) = &progress.shrink
+                && progress.next_turn < shrink.until_turn
+            {
+                turns.truncate(shrink.max_turns.max(1) as usize);
+            }
             if turns.is_empty() {
                 progress.next_turn = to_turn;
                 write_progress(conn, row.id, &progress)?;
+                if blocked(conn, row.id)? {
+                    waiting_outcome(conn, &mut row, &progress, "finalize", now)?;
+
+                    return Ok(ClaimAttempt::Again);
+                }
                 decide(conn, semantic, &mut progress).map_err(|error| error.in_job(row.id))?;
                 let outcome = final_check(conn, semantic, &row, &mut progress, &session, now)
                     .map_err(|error| error.in_job(row.id))?;
@@ -1325,7 +1497,9 @@ impl Store {
 
         let released = transaction.execute(
             "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
-             worker = NULL, updated_at = ?2
+             worker = NULL, updated_at = ?2,
+             progress = CASE WHEN job_type = 'extraction'
+                             THEN json_set(progress, '$.admitted', json('true')) ELSE progress END
              WHERE state = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
             params![now_text, now_text],
         )? as i64;
@@ -1422,6 +1596,15 @@ impl Store {
     ) -> Result<Option<ClaimedStep>, StoreError> {
         self.job_tick(settings, now)?;
         let semantic = self.semantic.clone();
+        self.pauses.prune(
+            now,
+            SignedDuration::from_secs(2 * settings.step_timeout_secs as i64),
+        );
+        let offers: Vec<ProviderOffer> = offers
+            .iter()
+            .filter(|offer| !self.pauses.is_paused(&offer.name, now))
+            .cloned()
+            .collect();
 
         loop {
             let transaction = self.conn.unchecked_transaction()?;
@@ -1429,14 +1612,18 @@ impl Store {
                 &transaction,
                 semantic.as_deref(),
                 worker,
-                offers,
+                &offers,
                 repos,
                 settings,
                 now,
             )?;
             transaction.commit()?;
             match attempt {
-                ClaimAttempt::Claimed(step) => return Ok(Some(*step)),
+                ClaimAttempt::Claimed(step) => {
+                    self.pauses.record_claim(&step.lease, now);
+
+                    return Ok(Some(*step));
+                }
                 ClaimAttempt::Again => {}
                 ClaimAttempt::None => return Ok(None),
             }
@@ -1451,10 +1638,56 @@ impl Store {
         settings: &JobSettings,
         now: Timestamp,
     ) -> Result<StepOutcome, StoreError> {
+        let result = StepResult {
+            lease: lease.to_string(),
+            output: output.to_string(),
+            usage: None,
+            answered: None,
+        };
+
+        self.submit_result(job, &result, settings, now)
+    }
+
+    pub fn submit_result(
+        &mut self,
+        job: i64,
+        result: &StepResult,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<StepOutcome, StoreError> {
+        let (outcome, provider) = self.apply_result(job, result, settings, now)?;
+        self.note_answer(provider.as_deref(), &result.lease, result.answered);
+
+        Ok(outcome)
+    }
+
+    /// After a committed report: a completed answer from a step claimed after
+    /// a pause's wait clears that pause; the lease's claim time is done.
+    fn note_answer(&mut self, provider: Option<&str>, lease: &str, answered: Option<bool>) {
+        let claimed_at = self.pauses.claimed_at(lease);
+        if answered == Some(true)
+            && let Some(provider) = provider
+        {
+            self.pauses.answered(provider, claimed_at);
+        }
+        self.pauses.forget(lease);
+    }
+
+    /// Applies a result in one transaction; answers the outcome and the
+    /// provider the step was claimed with.
+    fn apply_result(
+        &mut self,
+        job: i64,
+        result: &StepResult,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<(StepOutcome, Option<String>), StoreError> {
+        let output = result.output.as_str();
         let transaction = self.conn.unchecked_transaction()?;
         let mut row = load_job(&transaction, job)?
             .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
-        check_lease(&row, lease)?;
+        check_lease(&row, &result.lease)?;
+        let provider = row.provider.clone();
 
         if row.job_type == "correction" {
             if output.len() > MAX_STEP_OUTPUT {
@@ -1466,13 +1699,13 @@ impl Store {
                 )?;
                 transaction.commit()?;
 
-                return Ok(outcome);
+                return Ok((outcome, provider));
             }
             let outcome =
                 crate::store::corrections::submit_correction(&transaction, job, output, now)?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
         if row.job_type == "repo_check" {
@@ -1480,7 +1713,7 @@ impl Store {
                 crate::store::repo_checks::submit_repo_check(&transaction, &mut row, output, now)?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
         if row.job_type == "consolidation" {
@@ -1493,16 +1726,17 @@ impl Store {
             )?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
+        let mut progress = progress_of(&row)?;
+        record_report(&transaction, &row, &mut progress, result.usage)?;
         let Some(session_seq) = row.session_seq else {
             return Err(job_error(format!("job {job} has no session")));
         };
         let Some(session) = load_session(&transaction, session_seq)? else {
             return Err(job_error(format!("job {job} has no session")));
         };
-        let mut progress = progress_of(&row)?;
         let fallbacks_before = progress.judge_fallbacks.clone();
         let semantic = self.semantic.clone();
 
@@ -1515,7 +1749,7 @@ impl Store {
             )?;
             transaction.commit()?;
 
-            return Ok(outcome);
+            return Ok((outcome, provider));
         }
 
         let outcome = if row.step == "extract" {
@@ -1548,7 +1782,7 @@ impl Store {
             eprintln!("{line}");
         }
 
-        Ok(outcome)
+        Ok((outcome, provider))
     }
 
     pub fn fail_step(
@@ -1556,17 +1790,95 @@ impl Store {
         job: i64,
         lease: &str,
         error: &str,
+        settings: &JobSettings,
+        now: Timestamp,
+    ) -> Result<StepOutcome, StoreError> {
+        let failure = StepFailure {
+            lease: lease.to_string(),
+            error: error.to_string(),
+            usage: None,
+            kind: None,
+            answered: None,
+        };
+
+        self.fail_report(job, &failure, settings, now)
+    }
+
+    /// Records a failed step. Out of credit (HTTP 402) is not the job's
+    /// failure: the job goes back to the queue as it was and the provider
+    /// pauses for every claim.
+    pub fn fail_report(
+        &mut self,
+        job: i64,
+        failure: &StepFailure,
         _settings: &JobSettings,
         now: Timestamp,
     ) -> Result<StepOutcome, StoreError> {
         let transaction = self.conn.unchecked_transaction()?;
         let mut row = load_job(&transaction, job)?
             .ok_or_else(|| StoreError::NotFound(format!("no job {job}")))?;
-        check_lease(&row, lease)?;
-        let outcome = set_failed(&transaction, &mut row, error, now)?;
+        check_lease(&row, &failure.lease)?;
+        if row.job_type == "extraction" {
+            let mut progress = progress_of(&row)?;
+            record_report(&transaction, &row, &mut progress, failure.usage)?;
+            if failure.kind == Some(FailureKind::Truncated)
+                && let Some(part) = redo_truncated_part(&row, &progress)
+            {
+                shrink_part(&mut progress, &part);
+                set_pending(&transaction, &row, &progress, "extract", now)?;
+                transaction.commit()?;
+                self.note_answer(row.provider.as_deref(), &failure.lease, failure.answered);
+
+                return Ok(StepOutcome {
+                    job: row.id,
+                    state: JobState::Pending,
+                    step: "extract".to_string(),
+                    message: format!(
+                        "turns {}-{}: the answer was cut at the output limit; redoing them as smaller parts",
+                        part.first, part.end
+                    ),
+                });
+            }
+        }
+        let out_of_credit = failure.kind == Some(FailureKind::OutOfCredit);
+        let failed = if out_of_credit {
+            transaction.execute(
+                "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
+                 updated_at = ?2 WHERE id = ?1",
+                params![row.id, now.to_string()],
+            )?;
+            None
+        } else {
+            Some(set_failed(&transaction, &mut row, &failure.error, now)?)
+        };
         transaction.commit()?;
 
-        Ok(outcome)
+        if let Some(outcome) = failed {
+            self.note_answer(row.provider.as_deref(), &failure.lease, failure.answered);
+
+            return Ok(outcome);
+        }
+        if let Some(provider) = &row.provider {
+            let claimed_at = self.pauses.claimed_at(&failure.lease);
+            self.pauses.out_of_credit(provider, claimed_at, now);
+        }
+        self.pauses.forget(&failure.lease);
+
+        let provider = row.provider.clone().unwrap_or_else(|| "-".to_string());
+        let next_try = self
+            .pauses
+            .next_try(&provider)
+            .map(|time| time.to_string())
+            .unwrap_or_else(|| "-".to_string());
+
+        Ok(StepOutcome {
+            job: row.id,
+            state: JobState::Pending,
+            step: row.step.clone(),
+            message: format!(
+                "provider {provider} is out of credit (HTTP 402); next try at {next_try}"
+            ),
+        })
     }
 
     pub fn retry_job(&mut self, job: i64, now: Timestamp) -> Result<JobView, StoreError> {
@@ -1610,7 +1922,10 @@ impl Store {
     ) -> Result<i64, StoreError> {
         let updated = self.conn.execute(
             "UPDATE jobs SET state = 'pending', lease = NULL, lease_expires_at = NULL,
-             updated_at = ?2 WHERE state = 'running' AND worker = ?1",
+             updated_at = ?2,
+             progress = CASE WHEN job_type = 'extraction'
+                             THEN json_set(progress, '$.admitted', json('true')) ELSE progress END
+             WHERE state = 'running' AND worker = ?1",
             params![worker, now.to_string()],
         )?;
 
@@ -1666,6 +1981,42 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        let tokens = self.conn.query_row(
+            // TOTAL sums as a float: it never overflows, and the cast back
+            // saturates.
+            "SELECT TOTAL(CASE WHEN state = 'done'
+                               THEN json_extract(stats, '$.input_tokens')
+                               ELSE json_extract(progress, '$.usage.input_tokens') END),
+                    TOTAL(CASE WHEN state = 'done'
+                               THEN json_extract(stats, '$.cached_input_tokens')
+                               ELSE json_extract(progress, '$.usage.cached_input_tokens') END),
+                    TOTAL(CASE WHEN state = 'done'
+                               THEN json_extract(stats, '$.output_tokens')
+                               ELSE json_extract(progress, '$.usage.output_tokens') END)
+             FROM jobs WHERE job_type = 'extraction'",
+            [],
+            |row| {
+                Ok(TokenUsage {
+                    input_tokens: row.get::<_, f64>(0)?.max(0.0) as u64,
+                    cached_input_tokens: row.get::<_, f64>(1)?.max(0.0) as u64,
+                    output_tokens: row.get::<_, f64>(2)?.max(0.0) as u64,
+                })
+            },
+        )?;
+        let waiting_for_earlier: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs j
+             WHERE j.job_type = 'extraction' AND j.state = 'pending'
+               AND j.step IN ('finalize', 'judge')
+               AND EXISTS (SELECT 1 FROM jobs e
+                           WHERE e.id <> j.id AND e.job_type = 'extraction'
+                             AND (e.state = 'running'
+                                  OR (e.state = 'pending'
+                                      AND json_extract(e.progress, '$.admitted') = 1))
+                             AND (e.order_at < j.order_at
+                                  OR (e.order_at = j.order_at AND e.id < j.id)))",
+            [],
+            |row| row.get(0),
+        )?;
         let mut status = JobsStatus {
             counts,
             waiting_sessions,
@@ -1675,6 +2026,9 @@ impl Store {
                 invalid: findings.2,
             },
             failure_events,
+            tokens,
+            paused_providers: self.pauses.views(),
+            waiting_for_earlier,
             pending: Vec::new(),
             running: Vec::new(),
             failed: Vec::new(),
@@ -1775,6 +2129,23 @@ fn submit_extract(
         }
     };
 
+    if parsed.overflow && part.chars.is_none() && part.end - part.first > 1 {
+        shrink_part(progress, &part);
+        set_pending(conn, row, progress, "extract", now)?;
+        row.state = JobState::Pending;
+        row.updated_at = now.to_string();
+
+        return Ok(StepOutcome {
+            job: row.id,
+            state: JobState::Pending,
+            step: "extract".to_string(),
+            message: format!(
+                "turns {}-{}: more findings than one answer keeps; redoing them as smaller parts",
+                part.first, part.end
+            ),
+        });
+    }
+
     let offset = progress.findings.len();
     let added = parsed.findings.len();
     for mut finding in parsed.findings {
@@ -1810,6 +2181,13 @@ fn submit_extract(
         progress.next_turn = part.end;
         progress.next_char = 0;
     }
+    if progress
+        .shrink
+        .as_ref()
+        .is_some_and(|shrink| progress.next_turn >= shrink.until_turn)
+    {
+        progress.shrink = None;
+    }
 
     let to_turn = row.to_turn.unwrap_or(0);
     if progress.next_turn < to_turn {
@@ -1829,6 +2207,11 @@ fn submit_extract(
         });
     }
 
+    // The extracted state is stored before finalizing, whichever way it goes.
+    write_progress(conn, row.id, progress)?;
+    if blocked(conn, row.id)? {
+        return waiting_outcome(conn, row, progress, "finalize", now);
+    }
     decide(conn, semantic, progress)?;
     let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
@@ -1902,9 +2285,37 @@ fn submit_judge(
         progress.rejudges += 1;
     }
     progress.batch = Vec::new();
+    if blocked(conn, row.id)? {
+        return waiting_outcome(conn, row, progress, "judge", now);
+    }
 
     let outcome = final_check(conn, semantic, row, progress, session, now)?;
     apply_outcome(conn, row, progress, outcome, now)
+}
+
+/// Redo a whole-turn part as parts of at most half its turns, until the
+/// cursor passes its end; repeated overflows halve again.
+fn shrink_part(progress: &mut Progress, part: &PartSpan) {
+    let until_turn = match &progress.shrink {
+        Some(shrink) => shrink.until_turn.max(part.end),
+        None => part.end,
+    };
+    progress.shrink = Some(Shrink {
+        until_turn,
+        max_turns: ((part.end - part.first) / 2).max(1),
+    });
+}
+
+/// A truncated answer for an extract part of several whole turns.
+fn redo_truncated_part(row: &JobRow, progress: &Progress) -> Option<PartSpan> {
+    if row.job_type != "extraction" || row.step != "extract" {
+        return None;
+    }
+
+    progress
+        .part
+        .clone()
+        .filter(|part| part.chars.is_none() && part.end - part.first > 1)
 }
 
 /// The server log lines for findings that fell back for the first time in a
@@ -2031,6 +2442,8 @@ mod tests {
             poll_secs: 1,
             step_timeout_secs: 60,
             routes: BTreeMap::new(),
+            workers: 4,
+            tool_result_keep: 0,
         }
     }
 
@@ -3164,6 +3577,7 @@ mod tests {
             repo: None,
             repos: None,
             started_at: at(T1),
+            tool_result_keep: 0,
         };
         let base = crate::extract::prompt::extract_prompt(&session_prompt, None, &[], &[], None);
         let budget =
@@ -3173,6 +3587,7 @@ mod tests {
             author: Author::User,
             at: Some(at(T1)),
             text: filler.clone(),
+            shown: None,
         };
         let first = plan_part(&[probe], 0, budget);
         let boundary = first.chars.unwrap().1;
@@ -7420,5 +7835,2229 @@ mod tests {
                 "global".to_string(),
             ]
         );
+    }
+
+    fn tokens(input: u64, cached: u64, output: u64) -> Option<crate::api::TokenUsage> {
+        Some(crate::api::TokenUsage {
+            input_tokens: input,
+            cached_input_tokens: cached,
+            output_tokens: output,
+        })
+    }
+
+    fn result_of(
+        step: &ClaimedStep,
+        output: &str,
+        usage: Option<crate::api::TokenUsage>,
+    ) -> crate::api::StepResult {
+        crate::api::StepResult {
+            lease: step.lease.clone(),
+            output: output.to_string(),
+            usage,
+            answered: Some(true),
+        }
+    }
+
+    fn failure_of(
+        step: &ClaimedStep,
+        error: &str,
+        usage: Option<crate::api::TokenUsage>,
+        kind: Option<crate::api::FailureKind>,
+        answered: Option<bool>,
+    ) -> crate::api::StepFailure {
+        crate::api::StepFailure {
+            lease: step.lease.clone(),
+            error: error.to_string(),
+            usage,
+            kind,
+            answered,
+        }
+    }
+
+    fn stats_tokens(store: &Store, job: i64) -> (i64, i64, i64) {
+        let stats = job_stats(store, job);
+
+        (
+            stats["input_tokens"].as_i64().unwrap(),
+            stats["cached_input_tokens"].as_i64().unwrap(),
+            stats["output_tokens"].as_i64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn usage_from_two_steps_lands_in_done_stats() {
+        let mut store = Store::open_in_memory().unwrap();
+        let scope = "github.com/acme/widgets";
+        seed_record(
+            &mut store,
+            "ck server port",
+            "The ck server listens on port 7878.",
+            scope,
+            Status::Confirmed,
+            T0,
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            Some(scope),
+            &[user("We decided the ck server listens on port 8000.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let output = extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "ck server port",
+                "The ck server listens on port 8000.",
+                json!([quote_json(0, "the ck server listens on port 8000", true)])
+            )]),
+        );
+        let outcome = store
+            .submit_result(
+                step.job,
+                &result_of(&step, &output, tokens(1000, 600, 200)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        assert_eq!(outcome.step, "judge");
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let answer = judge_json(json!([decision_json(0, "changed", Some("R1"))]));
+
+        let outcome = store
+            .submit_result(
+                judge.job,
+                &result_of(&judge, &answer, tokens(1000, 600, 200)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(stats_tokens(&store, step.job), (2000, 1200, 400));
+    }
+
+    #[test]
+    fn report_without_usage_adds_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (_, job) = judge_case(&mut store);
+        let row = job_row_of(&store, job);
+        assert_eq!(row.state, JobState::Pending);
+        let progress: Value = serde_json::from_str(&row.progress).unwrap();
+        assert!(progress.get("usage").is_none(), "{progress}");
+
+        let settings = settings();
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let answer = judge_json(json!([decision_json(0, "new", None)]));
+        let outcome = store
+            .submit_result(
+                judge.job,
+                &result_of(&judge, &answer, None),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(stats_tokens(&store, job), (0, 0, 0));
+    }
+
+    #[test]
+    fn usage_counts_for_rejected_answers() {
+        let oversized = "a".repeat(MAX_STEP_OUTPUT + 1);
+        let no_summary = json!({"findings": []}).to_string();
+        for output in [oversized.as_str(), "not json at all", no_summary.as_str()] {
+            let mut store = Store::open_in_memory().unwrap();
+            seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+            let settings = settings();
+            store.job_tick(&settings, at(T2)).unwrap();
+            let step =
+                claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+            let outcome = store
+                .submit_result(
+                    step.job,
+                    &result_of(&step, output, tokens(1000, 600, 200)),
+                    &settings,
+                    at(T2),
+                )
+                .unwrap();
+
+            assert_eq!(outcome.state, JobState::Failed);
+            assert_eq!(
+                progress_at(&store, step.job).usage,
+                tokens(1000, 600, 200).unwrap()
+            );
+        }
+
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let outcome = store
+            .fail_report(
+                step.job,
+                &failure_of(
+                    &step,
+                    "provider fake: output truncated (finish_reason length)",
+                    tokens(1000, 600, 200),
+                    Some(crate::api::FailureKind::Truncated),
+                    Some(true),
+                ),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        assert_eq!(outcome.state, JobState::Failed);
+        assert_eq!(
+            progress_at(&store, step.job).usage,
+            tokens(1000, 600, 200).unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_lease_report_adds_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let first = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(121))
+            .unwrap();
+
+        let submitted = store.submit_result(
+            first.job,
+            &result_of(
+                &first,
+                &extract_json("s", json!([])),
+                tokens(1000, 600, 200),
+            ),
+            &settings,
+            at(T2),
+        );
+        let failed = store.fail_report(
+            first.job,
+            &failure_of(&first, "boom", tokens(1000, 600, 200), None, Some(true)),
+            &settings,
+            at(T2),
+        );
+
+        assert!(
+            matches!(submitted, Err(StoreError::LeaseLost(_))),
+            "{submitted:?}"
+        );
+        assert!(
+            matches!(failed, Err(StoreError::LeaseLost(_))),
+            "{failed:?}"
+        );
+        assert!(progress_at(&store, first.job).usage.is_zero());
+    }
+
+    #[test]
+    fn resent_result_adds_once() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = long_turn("first");
+        let second = long_turn("second");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T1), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &part_offers(), at(T2)).unwrap();
+        let result = result_of(&step, &extract_json("s", json!([])), tokens(1000, 600, 200));
+
+        let first = store.submit_result(step.job, &result, &settings, at(T2));
+        let second = store.submit_result(step.job, &result, &settings, at(T2));
+
+        assert_eq!(first.unwrap().state, JobState::Pending);
+        assert!(
+            matches!(second, Err(StoreError::LeaseLost(_))),
+            "{second:?}"
+        );
+        assert_eq!(
+            progress_at(&store, step.job).usage,
+            tokens(1000, 600, 200).unwrap()
+        );
+    }
+
+    #[test]
+    fn failed_and_retried_job_keeps_its_counts() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        let mut now = at(T2);
+        store.job_tick(&settings, now).unwrap();
+        let mut job = 0;
+        for _ in 0..6 {
+            let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), now).unwrap();
+            job = step.job;
+            store
+                .fail_report(
+                    step.job,
+                    &failure_of(
+                        &step,
+                        "provider down",
+                        tokens(100, 10, 1),
+                        None,
+                        Some(false),
+                    ),
+                    &settings,
+                    now,
+                )
+                .unwrap();
+            now += SignedDuration::from_secs(60 * 60 * 5);
+            store.job_tick(&settings, now).unwrap();
+        }
+        let row = job_row_of(&store, job);
+        assert_eq!(row.state, JobState::Failed);
+        assert_eq!(row.retry_at, None);
+        store.retry_job(job, now).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), now).unwrap();
+
+        let outcome = store
+            .submit_result(
+                step.job,
+                &result_of(&step, &extract_json("s", json!([])), tokens(100, 10, 1)),
+                &settings,
+                now,
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Done);
+        assert_eq!(stats_tokens(&store, job), (700, 70, 7));
+    }
+
+    #[test]
+    fn old_progress_loads_with_zero_usage() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let progress = progress_at(&store, 1);
+
+        assert!(progress.usage.is_zero());
+        assert!(!job_row_of(&store, 1).progress.contains("usage"));
+    }
+
+    #[test]
+    fn jobs_status_sums_tokens_over_done_and_unfinished() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        seed_session(&mut store, Harness::Claude, "s2", None, &[user("two")]);
+        seed_session(&mut store, Harness::Claude, "s3", None, &[user("three")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let done = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .submit_result(
+                done.job,
+                &result_of(&done, &extract_json("s", json!([])), tokens(1000, 600, 200)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        let failed =
+            claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .fail_report(
+                failed.job,
+                &failure_of(&failed, "boom", tokens(2000, 1200, 400), None, Some(true)),
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+        // A job done before token counts has no token keys in its stats.
+        let old = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        submit_at(
+            &mut store,
+            &old,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T2),
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET stats = json_remove(stats, '$.input_tokens',
+                 '$.cached_input_tokens', '$.output_tokens') WHERE id = ?1",
+                [old.job],
+            )
+            .unwrap();
+
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+
+        assert_eq!(status.tokens, tokens(3000, 1800, 600).unwrap());
+    }
+
+    #[test]
+    fn huge_reported_token_counts_keep_the_status_working() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        seed_session(&mut store, Harness::Claude, "s2", None, &[user("two")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        for _ in 0..2 {
+            let step =
+                claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+            store
+                .submit_result(
+                    step.job,
+                    &result_of(
+                        &step,
+                        &extract_json("s", json!([])),
+                        tokens(u64::MAX, u64::MAX, 1),
+                    ),
+                    &settings,
+                    at(T2),
+                )
+                .unwrap();
+        }
+
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+
+        assert!(status.tokens.input_tokens >= i64::MAX as u64);
+        assert!(status.tokens.cached_input_tokens >= i64::MAX as u64);
+        assert_eq!(status.tokens.output_tokens, 2);
+    }
+
+    fn out_of_credit(step: &ClaimedStep) -> crate::api::StepFailure {
+        failure_of(
+            step,
+            "provider fake: HTTP 402: Insufficient Balance",
+            None,
+            Some(crate::api::FailureKind::OutOfCredit),
+            Some(false),
+        )
+    }
+
+    fn minutes_after(time: &str, minutes: i64) -> Timestamp {
+        at(time) + SignedDuration::from_mins(minutes)
+    }
+
+    fn assert_out_of_credit_keeps_the_job(store: &mut Store, step: &ClaimedStep) {
+        let before = job_row_of(store, step.job);
+        let progress_before = progress_at(store, step.job);
+        let events = failure_events(store);
+
+        let outcome = store
+            .fail_report(step.job, &out_of_credit(step), &settings(), at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, before.step);
+        assert!(
+            outcome.message.contains("out of credit (HTTP 402)"),
+            "{}",
+            outcome.message
+        );
+        let row = job_row_of(store, step.job);
+        assert_eq!(row.state, JobState::Pending);
+        assert_eq!(row.step, before.step);
+        assert_eq!(row.failures, before.failures);
+        assert_eq!(row.retry_at, before.retry_at);
+        assert_eq!(row.last_error, before.last_error);
+        assert_eq!(row.lease, None);
+        assert_eq!(progress_at(store, step.job), progress_before);
+        assert_eq!(failure_events(store), events);
+    }
+
+    #[test]
+    fn out_of_credit_returns_the_job_to_pending_without_a_failure() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(step.step, "extract");
+        assert_out_of_credit_keeps_the_job(&mut store, &step);
+
+        let mut store = Store::open_in_memory().unwrap();
+        judge_case(&mut store);
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(judge.step, "judge");
+        assert_out_of_credit_keeps_the_job(&mut store, &judge);
+    }
+
+    fn seed_correction(store: &mut Store) {
+        let record = seed_record(
+            store,
+            "ck server port",
+            "port 7878",
+            "global",
+            Status::Unverified,
+            T0,
+        );
+        let request = crate::store::corrections::CorrectionRequest {
+            record: record.id.clone(),
+            base_version: record.version,
+            base_fingerprint: None,
+            marks: crate::correct::MarkRequest::Lines {
+                title: false,
+                lines: vec![1],
+            },
+            note: "this line is wrong".to_string(),
+            origin: crate::correct::Origin::Owner,
+        };
+        store.enqueue_correction(&request, at(T2)).unwrap();
+    }
+
+    #[test]
+    fn paused_provider_is_not_claimed_for_any_job_type() {
+        for correction_route in ["spare", "fake"] {
+            let mut store = Store::open_in_memory().unwrap();
+            seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+            let settings = JobSettings {
+                routes: BTreeMap::from([
+                    ("extraction".to_string(), "fake".to_string()),
+                    ("correction".to_string(), correction_route.to_string()),
+                ]),
+                ..settings()
+            };
+            let both = offers(&[("fake", 150_000), ("spare", 150_000)]);
+            store.job_tick(&settings, at(T2)).unwrap();
+            let step = claim_at(&mut store, &settings, &both, at(T2)).unwrap();
+            store
+                .fail_report(step.job, &out_of_credit(&step), &settings, at(T2))
+                .unwrap();
+            seed_correction(&mut store);
+
+            let during = minutes_after(T2, 4);
+            if correction_route == "spare" {
+                let correction = claim_at(&mut store, &settings, &both, during).unwrap();
+                assert_eq!(correction.job_type, "correction");
+                assert_eq!(correction.provider, "spare");
+            }
+            assert!(claim_at(&mut store, &settings, &both, during).is_none());
+
+            let after = minutes_after(T2, 5);
+            let next = claim_at(&mut store, &settings, &both, after).unwrap();
+            assert_eq!(next.provider, "fake");
+            if correction_route == "spare" {
+                assert_eq!(next.job, step.job);
+            } else {
+                assert_eq!(next.job_type, "correction");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_lease_out_of_credit_changes_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        store
+            .job_tick(&settings, at(T2) + SignedDuration::from_secs(121))
+            .unwrap();
+        let before = job_row_of(&store, step.job);
+
+        let result = store.fail_report(step.job, &out_of_credit(&step), &settings, at(T2));
+
+        assert!(
+            matches!(result, Err(StoreError::LeaseLost(_))),
+            "{result:?}"
+        );
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.state, before.state);
+        assert_eq!(row.progress, before.progress);
+        assert_eq!(row.updated_at, before.updated_at);
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+        assert!(status.paused_providers.is_empty());
+    }
+
+    fn seed_sessions(store: &mut Store, count: usize) {
+        for index in 0..count {
+            seed_session(
+                store,
+                Harness::Claude,
+                &format!("s{index}"),
+                None,
+                &[user("one")],
+            );
+        }
+    }
+
+    fn next_try(store: &Store) -> Option<Timestamp> {
+        let status = store.jobs_status(&settings(), at(T2)).unwrap();
+
+        status
+            .paused_providers
+            .iter()
+            .find(|view| view.provider == "fake")
+            .map(|view| view.next_try_at)
+    }
+
+    #[test]
+    fn pause_timing_follows_r13() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_sessions(&mut store, 6);
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let early: Vec<ClaimedStep> = (0..4)
+            .map(|_| claim_at(&mut store, &settings, &fake, at(T2)).unwrap())
+            .collect();
+
+        // Three 402s from steps claimed before the pause start it once.
+        for (index, step) in early[..3].iter().enumerate() {
+            let now = minutes_after(T2, 1 + index as i64);
+            store
+                .fail_report(step.job, &out_of_credit(step), &settings, now)
+                .unwrap();
+        }
+        assert_eq!(next_try(&store), Some(minutes_after(T2, 6)));
+        // A late success from a step claimed before the pause keeps it.
+        store
+            .submit_result(
+                early[3].job,
+                &result_of(&early[3], &extract_json("s", json!([])), None),
+                &settings,
+                minutes_after(T2, 4),
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), Some(minutes_after(T2, 6)));
+        assert!(claim_at(&mut store, &settings, &fake, minutes_after(T2, 5)).is_none());
+
+        // Each 402 from a step claimed after the wait waits longer.
+        let mut now = minutes_after(T2, 6);
+        for wait in [10, 20, 40, 60, 60] {
+            let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+            store
+                .fail_report(step.job, &out_of_credit(&step), &settings, now)
+                .unwrap();
+            assert_eq!(
+                next_try(&store),
+                Some(now + SignedDuration::from_mins(wait))
+            );
+            assert!(
+                claim_at(
+                    &mut store,
+                    &settings,
+                    &fake,
+                    now + SignedDuration::from_mins(wait - 1)
+                )
+                .is_none()
+            );
+            now += SignedDuration::from_mins(wait);
+        }
+
+        // A success after the wait clears the pause; the next 402 waits 5 minutes.
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .submit_result(
+                step.job,
+                &result_of(&step, &extract_json("s", json!([])), None),
+                &settings,
+                now,
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), None);
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(step.job, &out_of_credit(&step), &settings, now)
+            .unwrap();
+        assert_eq!(next_try(&store), Some(now + SignedDuration::from_mins(5)));
+
+        // An HTTP 200 with empty content clears it too.
+        now += SignedDuration::from_mins(5);
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(
+                step.job,
+                &failure_of(
+                    &step,
+                    "provider fake: empty response",
+                    None,
+                    None,
+                    Some(true),
+                ),
+                &settings,
+                now,
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), None);
+
+        // A timeout does not.
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(step.job, &out_of_credit(&step), &settings, now)
+            .unwrap();
+        let paused_until = now + SignedDuration::from_mins(5);
+        now = paused_until;
+        let step = claim_at(&mut store, &settings, &fake, now).unwrap();
+        store
+            .fail_report(
+                step.job,
+                &failure_of(
+                    &step,
+                    "provider fake: timed out after 60 s",
+                    None,
+                    None,
+                    Some(false),
+                ),
+                &settings,
+                now,
+            )
+            .unwrap();
+        assert_eq!(next_try(&store), Some(paused_until));
+    }
+
+    #[test]
+    fn old_worker_402_is_an_ordinary_failure() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let events = failure_events(&store);
+
+        let outcome = store
+            .fail_step(
+                step.job,
+                &step.lease,
+                "provider fake: HTTP 402: Insufficient Balance",
+                &settings,
+                at(T2),
+            )
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 1);
+        assert_eq!(row.retry_at.as_deref(), Some("2026-12-02T00:01:00Z"));
+        assert_eq!(failure_events(&store), events + 1);
+        assert_eq!(next_try(&store), None);
+    }
+
+    #[test]
+    fn jobs_status_lists_a_paused_provider() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_sessions(&mut store, 2);
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+        store
+            .fail_report(step.job, &out_of_credit(&step), &settings, at(T2))
+            .unwrap();
+
+        let status = store.jobs_status(&settings, at(T2)).unwrap();
+
+        assert_eq!(status.paused_providers.len(), 1);
+        let view = &status.paused_providers[0];
+        assert_eq!(view.provider, "fake");
+        assert_eq!(view.reason, "out_of_credit");
+        assert_eq!(view.since, at(T2));
+        assert_eq!(view.next_try_at, minutes_after(T2, 5));
+
+        let later = minutes_after(T2, 5);
+        let step = claim_at(&mut store, &settings, &fake, later).unwrap();
+        store
+            .submit_result(
+                step.job,
+                &result_of(&step, &extract_json("s", json!([])), None),
+                &settings,
+                later,
+            )
+            .unwrap();
+        let status = store.jobs_status(&settings, later).unwrap();
+        assert!(status.paused_providers.is_empty());
+    }
+
+    /// Findings a job holds: its done stats, else its progress.
+    fn findings_of(store: &Store, job: i64) -> i64 {
+        let row = job_row_of(store, job);
+        if row.state == JobState::Done {
+            return job_stats(store, job)["findings"].as_i64().unwrap();
+        }
+
+        progress_at(store, job).findings.len() as i64
+    }
+
+    fn word_turn(prefix: &str) -> String {
+        (0..30)
+            .map(|index| format!("{prefix}word{index}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn word_findings(turn: i64, prefix: &str) -> Vec<Value> {
+        (0..30)
+            .map(|index| {
+                finding_json(
+                    "fact",
+                    &format!("{prefix} fact {index}"),
+                    &format!("The {prefix} fact number {index} holds."),
+                    json!([quote_json(turn, &format!("{prefix}word{index}"), false)]),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overflowing_multi_turn_part_is_redone_smaller() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = word_turn("alpha");
+        let second = word_turn("beta");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T1), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+        assert_eq!(prompt["turns"].as_array().unwrap().len(), 2);
+        let mut all = word_findings(0, "alpha");
+        all.extend(word_findings(1, "beta"));
+        let events = failure_events(&store);
+
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("both", Value::Array(all)),
+            &settings,
+            at(T2),
+        );
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "extract");
+        let progress = progress_at(&store, step.job);
+        assert_eq!(progress.next_turn, 0);
+        assert!(progress.findings.is_empty());
+        assert_eq!(progress.summary, None);
+        assert_eq!(progress.parts, 0);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 0);
+        assert_eq!(row.last_error, None);
+        assert_eq!(failure_events(&store), events);
+
+        for (turn, prefix) in [(0, "alpha"), (1, "beta")] {
+            let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            let turns = prompt["turns"].as_array().unwrap();
+            assert_eq!(turns.len(), 1);
+            assert_eq!(turns[0]["turn"], turn);
+            submit_at(
+                &mut store,
+                &step,
+                &extract_json(prefix, Value::Array(word_findings(turn, prefix))),
+                &settings,
+                at(T2),
+            );
+        }
+        assert_eq!(findings_of(&store, step.job), 60);
+    }
+
+    #[test]
+    fn overflowing_single_turn_part_keeps_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        let only = word_turn("alpha");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[(Author::User, Some(T1), only.as_str())],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        let mut all = word_findings(0, "alpha");
+        all.extend(word_findings(0, "alpha").into_iter().take(30));
+
+        submit_at(
+            &mut store,
+            &step,
+            &extract_json("s", Value::Array(all)),
+            &settings,
+            at(T2),
+        );
+
+        let row = job_row_of(&store, step.job);
+        if row.state == JobState::Done {
+            assert_eq!(job_stats(&store, step.job)["invalid"], 10);
+        } else {
+            let progress = progress_at(&store, step.job);
+            assert_eq!(progress.next_turn, 1);
+            assert_eq!(progress.findings.len(), 50);
+            assert_eq!(progress.invalid, 10);
+        }
+    }
+
+    fn turns_of(prompt: &str) -> Vec<i64> {
+        let prompt: Value = serde_json::from_str(prompt).unwrap();
+
+        prompt["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["turn"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn truncated(step: &ClaimedStep) -> crate::api::StepFailure {
+        failure_of(
+            step,
+            "provider fake: output truncated (finish_reason length)",
+            tokens(1000, 600, 200),
+            Some(crate::api::FailureKind::Truncated),
+            Some(true),
+        )
+    }
+
+    #[test]
+    fn truncated_multi_turn_part_is_redone_smaller() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("zero"), user("one"), user("two"), user("three")],
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &fake, at(T2)).unwrap();
+        assert_eq!(turns_of(&step.prompt), vec![0, 1, 2, 3]);
+        let events = failure_events(&store);
+
+        let outcome = store
+            .fail_report(step.job, &truncated(&step), &settings, at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "extract");
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 0);
+        assert_eq!(row.retry_at, None);
+        assert_eq!(failure_events(&store), events);
+        let progress = progress_at(&store, step.job);
+        assert_eq!(progress.next_turn, 0);
+        assert!(progress.findings.is_empty());
+        assert_eq!(progress.summary, None);
+
+        let mut covered = Vec::new();
+        while let Some(step) = claim_at(&mut store, &settings, &fake, at(T2)) {
+            let turns = turns_of(&step.prompt);
+            assert!(turns.len() <= 2, "{turns:?}");
+            covered.extend(turns);
+            submit_at(
+                &mut store,
+                &step,
+                &extract_json("s", json!([])),
+                &settings,
+                at(T2),
+            );
+        }
+        assert_eq!(covered, vec![0, 1, 2, 3]);
+        assert_eq!(job_row_of(&store, step.job).state, JobState::Done);
+        assert_eq!(stats_tokens(&store, step.job), (1000, 600, 200));
+    }
+
+    #[test]
+    fn truncated_single_turn_part_fails_as_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(&mut store, Harness::Claude, "s1", None, &[user("one")]);
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let outcome = store
+            .fail_report(step.job, &truncated(&step), &settings, at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, step.job);
+        assert_eq!(row.failures, 1);
+        assert_eq!(row.retry_at.as_deref(), Some("2026-12-02T00:01:00Z"));
+    }
+
+    #[test]
+    fn truncated_judge_step_fails_as_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        judge_case(&mut store);
+        let settings = settings();
+        let judge = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(judge.step, "judge");
+
+        let outcome = store
+            .fail_report(judge.job, &truncated(&judge), &settings, at(T2))
+            .unwrap();
+
+        assert_eq!(outcome.state, JobState::Failed);
+        let row = job_row_of(&store, judge.job);
+        assert_eq!(row.failures, 1);
+        assert_eq!(row.retry_at.as_deref(), Some("2026-12-02T00:01:00Z"));
+    }
+
+    #[test]
+    fn shrink_ends_after_the_redone_turns() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                user("zero"),
+                user("one"),
+                user("two"),
+                user("three"),
+                user("four"),
+                user("five"),
+            ],
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T2)).unwrap();
+        edit_progress(&store, 1, |progress| {
+            progress.shrink = Some(crate::extract::Shrink {
+                until_turn: 2,
+                max_turns: 1,
+            });
+        });
+
+        let mut parts = Vec::new();
+        while let Some(step) = claim_at(&mut store, &settings, &fake, at(T2)) {
+            parts.push(turns_of(&step.prompt));
+            submit_at(
+                &mut store,
+                &step,
+                &extract_json("s", json!([])),
+                &settings,
+                at(T2),
+            );
+        }
+
+        assert_eq!(parts, vec![vec![0], vec![1], vec![2, 3, 4, 5]]);
+    }
+
+    fn seed_at_time(store: &mut Store, id: &str, time: &'static str, text: &'static str) {
+        seed_session(
+            store,
+            Harness::Claude,
+            id,
+            None,
+            &[(Author::User, Some(time), text)],
+        );
+    }
+
+    fn port_finding(port: &str) -> String {
+        extract_json(
+            "s",
+            json!([finding_json(
+                "fact",
+                "ck server port",
+                &format!("The ck server listens on port {port}."),
+                json!([quote_json(
+                    0,
+                    &format!("the ck server listens on port {port}"),
+                    true
+                )])
+            )]),
+        )
+    }
+
+    fn in_progress(store: &Store) -> i64 {
+        in_progress_count(&store.conn).unwrap()
+    }
+
+    #[test]
+    fn later_job_waits_to_finalize_until_the_earlier_is_done() {
+        for needs_judge in [false, true] {
+            let mut store = Store::open_in_memory().unwrap();
+            if needs_judge {
+                seed_record(
+                    &mut store,
+                    "ck server port",
+                    "The ck server listens on port 7878.",
+                    "global",
+                    Status::Confirmed,
+                    T0,
+                );
+            }
+            seed_at_time(&mut store, "a", T1, "first session");
+            seed_at_time(
+                &mut store,
+                "b",
+                T2,
+                "We decided the ck server listens on port 9999.",
+            );
+            let settings = settings();
+            let fake = offers(&[("fake", 150_000)]);
+            store.job_tick(&settings, at(T3)).unwrap();
+            let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            assert!(a.job < b.job);
+            let records = store.counts().unwrap().total;
+
+            let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+
+            assert_eq!(outcome.state, JobState::Pending);
+            assert_eq!(outcome.step, "finalize");
+            assert!(
+                outcome.message.contains("waiting for an earlier session"),
+                "{}",
+                outcome.message
+            );
+            assert_eq!(store.counts().unwrap().total, records);
+            assert!(claim_at(&mut store, &settings, &fake, at(T3)).is_none());
+
+            let outcome = submit_at(
+                &mut store,
+                &a,
+                &extract_json("s", json!([])),
+                &settings,
+                at(T3),
+            );
+            assert_eq!(outcome.state, JobState::Done);
+            let next = claim_at(&mut store, &settings, &fake, at(T3));
+            if needs_judge {
+                let judge = next.unwrap();
+                assert_eq!((judge.job, judge.step.as_str()), (b.job, "judge"));
+            } else {
+                assert!(next.is_none());
+                assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+                assert_eq!(store.counts().unwrap().total, records + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn later_job_finalizes_when_the_earlier_failed() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        assert_eq!(outcome.step, "finalize");
+
+        store
+            .fail_step(a.job, &a.lease, "provider down", &settings, at(T3))
+            .unwrap();
+        assert!(job_row_of(&store, a.job).retry_at.is_some());
+
+        assert!(claim_at(&mut store, &settings, &fake, at(T3)).is_none());
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+        assert_eq!(store.counts().unwrap().total, 1);
+    }
+
+    #[test]
+    fn blocked_judge_submit_keeps_its_decisions() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed_record(
+            &mut store,
+            "ck server port",
+            "The ck server listens on port 7878.",
+            "global",
+            Status::Confirmed,
+            T0,
+        );
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        store
+            .fail_step(a.job, &a.lease, "provider down", &settings, at(T3))
+            .unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        assert_eq!(b.step, "extract");
+        let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        assert_eq!(outcome.step, "judge");
+        let judge = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        assert_eq!((judge.job, judge.step.as_str()), (b.job, "judge"));
+        let retry_at = at(T3) + SignedDuration::from_secs(60);
+        store.job_tick(&settings, retry_at).unwrap();
+        let again = claim_at(&mut store, &settings, &fake, retry_at).unwrap();
+        assert_eq!(again.job, a.job);
+
+        let answer = judge_json(json!([decision_json(0, "changed", Some("R1"))]));
+        let outcome = submit_at(&mut store, &judge, &answer, &settings, retry_at);
+
+        assert_eq!(outcome.state, JobState::Pending);
+        assert_eq!(outcome.step, "judge");
+        assert!(progress_at(&store, b.job).decided[0].is_some());
+        assert_eq!(store.counts().unwrap().total, 1);
+        assert!(claim_at(&mut store, &settings, &fake, retry_at).is_none());
+        submit_at(
+            &mut store,
+            &again,
+            &extract_json("s", json!([])),
+            &settings,
+            retry_at,
+        );
+        assert!(claim_at(&mut store, &settings, &fake, retry_at).is_none());
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+        let old = store.get_record(&record.id).unwrap().unwrap();
+        assert_eq!(old.state.status, Status::Outdated);
+    }
+
+    fn record_statuses(store: &Store) -> Vec<(String, Status)> {
+        let mut statement = store
+            .conn
+            .prepare("SELECT id FROM records ORDER BY id")
+            .unwrap();
+        let ids: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut statuses: Vec<(String, Status)> = ids
+            .iter()
+            .map(|id| {
+                let record = store.get_record(id).unwrap().unwrap();
+                (record.state.content.body.clone(), record.state.status)
+            })
+            .collect();
+        statuses.sort_by(|a, b| a.0.cmp(&b.0));
+
+        statuses
+    }
+
+    fn run_port_sessions(reverse: bool) -> Vec<(String, Status)> {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(
+            &mut store,
+            "a",
+            T1,
+            "We decided the ck server listens on port 7878.",
+        );
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        if reverse {
+            let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+            submit_at(&mut store, &a, &port_finding("7878"), &settings, at(T3));
+        } else {
+            submit_at(&mut store, &a, &port_finding("7878"), &settings, at(T3));
+            let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+            submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        }
+        while let Some(step) = claim_at(&mut store, &settings, &fake, at(T3)) {
+            assert_eq!(step.step, "judge");
+            let answer = judge_json(json!([decision_json(0, "changed", Some("R1"))]));
+            submit_at(&mut store, &step, &answer, &settings, at(T3));
+        }
+
+        record_statuses(&store)
+    }
+
+    #[test]
+    fn reverse_completion_matches_sequential_statuses() {
+        let sequential = run_port_sessions(false);
+        let reverse = run_port_sessions(true);
+
+        assert_eq!(
+            sequential,
+            vec![
+                (
+                    "The ck server listens on port 7878.".to_string(),
+                    Status::Outdated
+                ),
+                (
+                    "The ck server listens on port 9999.".to_string(),
+                    Status::Confirmed
+                ),
+            ]
+        );
+        assert_eq!(reverse, sequential);
+    }
+
+    #[test]
+    fn claim_finds_runnable_work_behind_201_blocked_jobs() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "e", T1, "earliest");
+        for index in 0..201 {
+            seed_session(
+                &mut store,
+                Harness::Claude,
+                &format!("blocked{index}"),
+                None,
+                &[(Author::User, Some(T2), "blocked")],
+            );
+        }
+        seed_at_time(&mut store, "x", T3, "runnable");
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T4)).unwrap();
+        let e = claim_at(&mut store, &settings, &fake, at(T4)).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = json_set(progress, '$.admitted', json('true')),
+                 step = CASE WHEN id = (SELECT MAX(id) FROM jobs) THEN 'extract' ELSE 'finalize' END
+                 WHERE state = 'pending'",
+                [],
+            )
+            .unwrap();
+        let x: i64 = store
+            .conn
+            .query_row("SELECT MAX(id) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+
+        let step = claim_at(&mut store, &settings, &fake, at(T4)).unwrap();
+
+        assert_eq!((step.job, step.step.as_str()), (x, "extract"));
+        store
+            .job_tick(&settings, at(T4) + SignedDuration::from_secs(121))
+            .unwrap();
+        let step = claim_at(
+            &mut store,
+            &settings,
+            &fake,
+            at(T4) + SignedDuration::from_secs(121),
+        )
+        .unwrap();
+        assert_eq!(step.job, e.job);
+    }
+
+    #[test]
+    fn earliest_job_is_claimable_after_its_lease_expires() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(
+            &mut store,
+            "b",
+            T2,
+            "We decided the ck server listens on port 9999.",
+        );
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        submit_at(&mut store, &b, &port_finding("9999"), &settings, at(T3));
+        let later = at(T3) + SignedDuration::from_secs(121);
+
+        store.job_tick(&settings, later).unwrap();
+
+        assert_eq!(job_row_of(&store, a.job).state, JobState::Pending);
+        assert_eq!(in_progress(&store), 2);
+        let again = claim_at(&mut store, &settings, &fake, later).unwrap();
+        assert_eq!(again.job, a.job);
+        assert_eq!(job_row_of(&store, b.job).step, "finalize");
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Pending);
+    }
+
+    fn strip_admitted(store: &Store) {
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET progress = json_remove(progress, '$.admitted')",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_lease_stays_in_progress_after_release() {
+        for release in ["expiry", "restart"] {
+            let mut store = Store::open_in_memory().unwrap();
+            seed_at_time(&mut store, "a", T1, "first session");
+            seed_at_time(
+                &mut store,
+                "b",
+                T2,
+                "We decided the ck server listens on port 9999.",
+            );
+            let settings = settings();
+            let fake = offers(&[("fake", 150_000)]);
+            store.job_tick(&settings, at(T3)).unwrap();
+            let a = store
+                .claim_step(BUILTIN_WORKER, &fake, &settings, at(T3))
+                .unwrap()
+                .unwrap();
+            let later = at(T3) + SignedDuration::from_secs(100);
+            let b = claim_at(&mut store, &settings, &fake, later).unwrap();
+            strip_admitted(&store);
+
+            let released = at(T3) + SignedDuration::from_secs(121);
+            if release == "expiry" {
+                store.job_tick(&settings, released).unwrap();
+            } else {
+                store
+                    .release_worker_leases(BUILTIN_WORKER, released)
+                    .unwrap();
+            }
+            assert_eq!(job_row_of(&store, a.job).state, JobState::Pending);
+            let outcome = submit_at(&mut store, &b, &port_finding("9999"), &settings, released);
+
+            assert_eq!(outcome.step, "finalize", "{release}");
+            assert_eq!(job_row_of(&store, b.job).state, JobState::Pending);
+        }
+    }
+
+    #[test]
+    fn legacy_remote_lease_partial_result_stays_in_progress() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = long_turn("first");
+        let second = long_turn("second");
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "a",
+            None,
+            &[
+                (Author::User, Some(T1), first.as_str()),
+                (Author::User, Some(T1), second.as_str()),
+            ],
+        );
+        seed_at_time(&mut store, "b", T2, "short");
+        let settings = settings();
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &part_offers(), at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &part_offers(), at(T3)).unwrap();
+        strip_admitted(&store);
+
+        let outcome = submit_at(
+            &mut store,
+            &a,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(
+            (outcome.state, outcome.step.as_str()),
+            (JobState::Pending, "extract")
+        );
+        assert!(progress_at(&store, a.job).admitted);
+
+        let outcome = submit_at(
+            &mut store,
+            &b,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.step, "finalize");
+    }
+
+    #[test]
+    fn last_part_findings_are_written_before_finalizing() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TABLE capture (job INTEGER, progress TEXT);
+                 CREATE TEMP TRIGGER capture_progress AFTER UPDATE OF progress ON jobs
+                 BEGIN INSERT INTO capture VALUES (NEW.id, NEW.progress); END;",
+            )
+            .unwrap();
+        let first = long_turn("alpha");
+        let second = long_turn("beta");
+        seed_at_time(
+            &mut store,
+            "one",
+            T1,
+            "We decided the ck server listens on port 9999.",
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "two",
+            None,
+            &[
+                (Author::User, Some(T2), first.as_str()),
+                (Author::User, Some(T2), second.as_str()),
+            ],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T3)).unwrap();
+        let fake = offers(&[("fake", 150_000)]);
+        let one = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        submit_at(&mut store, &one, &port_finding("9999"), &settings, at(T3));
+        let mut two = 0;
+        let quotes = ["alpha", "beta"];
+        let facts = [
+            (
+                "Widgets deploy Mondays",
+                "Production deploys happen weekly.",
+            ),
+            (
+                "Store runs Postgres",
+                "Database engine chosen: Postgres seventeen.",
+            ),
+        ];
+        let mut part = 0;
+        while let Some(step) = claim_at(&mut store, &settings, &part_offers(), at(T3)) {
+            assert_eq!(step.step, "extract");
+            two = step.job;
+            let turn = turns_of(&step.prompt)[0];
+            let output = extract_json(
+                "s",
+                json!([finding_json(
+                    "fact",
+                    facts[part].0,
+                    facts[part].1,
+                    json!([quote_json(turn, quotes[part], false)])
+                )]),
+            );
+            submit_at(&mut store, &step, &output, &settings, at(T3));
+            part += 1;
+        }
+        assert_eq!(part, 2);
+
+        for (job, expected) in [(one.job, 1), (two, 2)] {
+            assert_eq!(job_row_of(&store, job).state, JobState::Done);
+            let mut statement = store
+                .conn
+                .prepare("SELECT progress FROM capture WHERE job = ?1 ORDER BY rowid")
+                .unwrap();
+            let captured: Vec<String> = statement
+                .query_map([job], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(captured.last().map(String::as_str), Some("{}"));
+            let last: Progress = serde_json::from_str(&captured[captured.len() - 2]).unwrap();
+            assert_eq!(last.findings.len(), expected, "job {job}");
+        }
+    }
+
+    #[test]
+    fn in_progress_jobs_never_exceed_twice_workers() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = long_turn("first");
+        let second = long_turn("second");
+        for index in 0..12 {
+            seed_session(
+                &mut store,
+                Harness::Claude,
+                &format!("s{index:02}"),
+                None,
+                &[
+                    (Author::User, Some(T1), first.as_str()),
+                    (Author::User, Some(T1), second.as_str()),
+                ],
+            );
+        }
+        let settings = JobSettings {
+            workers: 4,
+            step_timeout_secs: 3_600,
+            ..settings()
+        };
+        let mut now = at(T2);
+        store.job_tick(&settings, now).unwrap();
+        let mut failed: Vec<i64> = Vec::new();
+        let mut requeued = false;
+        // The earliest job's last part stays in flight, so later jobs pile up
+        // waiting to finalize until the cap is full.
+        let mut held: Option<ClaimedStep> = None;
+        for round in 0..100 {
+            let mut steps = Vec::new();
+            for _ in 0..4 {
+                if let Some(step) = claim_at(&mut store, &settings, &part_offers(), now) {
+                    steps.push(step);
+                }
+                assert!(in_progress(&store) <= 8, "round {round}");
+            }
+            if steps.is_empty() {
+                let Some(step) = held.take() else {
+                    break;
+                };
+                submit_at(
+                    &mut store,
+                    &step,
+                    &extract_json("s", json!([])),
+                    &settings,
+                    now,
+                );
+                continue;
+            }
+            for (index, step) in steps.into_iter().enumerate() {
+                if round == 0 && index < 2 {
+                    store
+                        .fail_step(step.job, &step.lease, "provider down", &settings, now)
+                        .unwrap();
+                    failed.push(step.job);
+                } else if round == 1 && index == 0 {
+                    held = Some(step);
+                } else {
+                    submit_at(
+                        &mut store,
+                        &step,
+                        &extract_json("s", json!([])),
+                        &settings,
+                        now,
+                    );
+                }
+                assert!(in_progress(&store) <= 8, "round {round}");
+            }
+            if !requeued && in_progress(&store) == 8 {
+                store.retry_job(failed[0], now).unwrap();
+                now += SignedDuration::from_secs(61);
+                store.job_tick(&settings, now).unwrap();
+                assert_eq!(job_row_of(&store, failed[1]).state, JobState::Pending);
+                assert!(in_progress(&store) <= 8);
+                requeued = true;
+            }
+        }
+
+        assert!(requeued);
+        let jobs = all_jobs(&store);
+        assert_eq!(jobs.len(), 12);
+        assert!(
+            jobs.iter().all(|job| job.state == JobState::Done),
+            "{jobs:?}"
+        );
+    }
+
+    #[test]
+    fn equal_order_at_orders_by_id() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(
+            &mut store,
+            "a",
+            T1,
+            "We decided the ck server listens on port 7878.",
+        );
+        seed_at_time(&mut store, "b", T1, "We decided the store is Postgres 17.");
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        assert!(a.job < b.job);
+
+        let outcome = submit_at(
+            &mut store,
+            &b,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.step, "finalize");
+        let outcome = submit_at(
+            &mut store,
+            &a,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        assert_eq!(outcome.state, JobState::Done);
+        assert!(claim_at(&mut store, &settings, &fake, at(T3)).is_none());
+        assert_eq!(job_row_of(&store, b.job).state, JobState::Done);
+    }
+
+    #[test]
+    fn jobs_status_counts_jobs_waiting_for_an_earlier_session() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_at_time(&mut store, "a", T1, "first session");
+        seed_at_time(&mut store, "b", T2, "second session");
+        let settings = settings();
+        let fake = offers(&[("fake", 150_000)]);
+        store.job_tick(&settings, at(T3)).unwrap();
+        let a = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        let b = claim_at(&mut store, &settings, &fake, at(T3)).unwrap();
+        submit_at(
+            &mut store,
+            &b,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+
+        assert_eq!(
+            store
+                .jobs_status(&settings, at(T3))
+                .unwrap()
+                .waiting_for_earlier,
+            1
+        );
+        submit_at(
+            &mut store,
+            &a,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T3),
+        );
+        claim_at(&mut store, &settings, &fake, at(T3));
+        assert_eq!(
+            store
+                .jobs_status(&settings, at(T3))
+                .unwrap()
+                .waiting_for_earlier,
+            0
+        );
+    }
+
+    fn keep_settings(keep: usize) -> JobSettings {
+        JobSettings {
+            tool_result_keep: keep,
+            ..settings()
+        }
+    }
+
+    fn tool_at(text: &str) -> (Author, Option<&'static str>, &str) {
+        (Author::Tool, Some(T1), text)
+    }
+
+    fn left_out(chars: usize) -> String {
+        format!("\n[ck: {chars} chars of tool output left out]\n")
+    }
+
+    fn prompt_turns(step: &ClaimedStep) -> Vec<Value> {
+        let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+
+        prompt["turns"].as_array().unwrap().clone()
+    }
+
+    fn step_chars(step: &ClaimedStep) -> usize {
+        step.system.chars().count() + step.prompt.chars().count()
+    }
+
+    /// Answers every extract step with no findings, until the job leaves
+    /// `extract`; returns the extract steps.
+    fn extract_steps(
+        store: &mut Store,
+        settings: &JobSettings,
+        offers: &[ProviderOffer],
+    ) -> Vec<ClaimedStep> {
+        let mut steps = Vec::new();
+        while let Some(step) = claim_at(store, settings, offers, at(T2)) {
+            if step.step != "extract" {
+                break;
+            }
+            submit_at(
+                store,
+                &step,
+                &extract_json("s", json!([])),
+                settings,
+                at(T2),
+            );
+            steps.push(step);
+        }
+
+        steps
+    }
+
+    /// Per turn: the stored length each piece names and the end of the last
+    /// piece seen.
+    fn pieces_by_turn(steps: &[ClaimedStep]) -> BTreeMap<i64, (u64, u64)> {
+        let mut pieces = BTreeMap::new();
+        for step in steps {
+            for turn in prompt_turns(step) {
+                let piece = &turn["piece"];
+                if piece.is_null() {
+                    continue;
+                }
+                let entry = pieces
+                    .entry(turn["turn"].as_i64().unwrap())
+                    .or_insert((0, 0));
+                entry.0 = piece["of_chars"].as_u64().unwrap();
+                entry.1 = entry.1.max(piece["to_char"].as_u64().unwrap());
+            }
+        }
+
+        pieces
+    }
+
+    #[test]
+    fn tool_results_are_trimmed_in_the_extract_prompt() {
+        let mut store = Store::open_in_memory().unwrap();
+        let long = format!(
+            "{}{}{}",
+            "h".repeat(1_000),
+            "m".repeat(48_000),
+            "t".repeat(1_000)
+        );
+        let exact = "e".repeat(2_200);
+        let over = format!(
+            "{}{}{}",
+            "a".repeat(1_000),
+            "b".repeat(201),
+            "c".repeat(1_000)
+        );
+        let wide = format!(
+            "{}{}{}",
+            "é".repeat(1_100),
+            "ü".repeat(500),
+            "日".repeat(1_100)
+        );
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                tool_at(&long),
+                tool_at(&exact),
+                tool_at(&over),
+                tool_at(&wide),
+            ],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let turns = prompt_turns(&step);
+        assert_eq!(turns.len(), 4);
+        assert_eq!(
+            turns[0]["text"],
+            json!(format!(
+                "{}{}{}",
+                "h".repeat(1_000),
+                left_out(48_000),
+                "t".repeat(1_000)
+            ))
+        );
+        assert_eq!(turns[1]["text"], json!(exact));
+        assert_eq!(
+            turns[2]["text"],
+            json!(format!(
+                "{}{}{}",
+                "a".repeat(1_000),
+                left_out(201),
+                "c".repeat(1_000)
+            ))
+        );
+        assert_eq!(
+            turns[3]["text"],
+            json!(format!(
+                "{}{}{}",
+                "é".repeat(1_000),
+                left_out(700),
+                "日".repeat(1_000)
+            ))
+        );
+        assert!(step.system.contains("never include the marker"));
+    }
+
+    #[test]
+    fn long_calls_and_user_turns_render_whole() {
+        let mut store = Store::open_in_memory().unwrap();
+        let write = format!("Write {{\"content\":\"{}\"}}", "w".repeat(49_980));
+        let patch = format!("apply_patch *** Begin Patch\n{}", "p".repeat(49_972));
+        let said = "u".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                tool_at(&write),
+                tool_at(&patch),
+                (Author::User, Some(T1), said.as_str()),
+            ],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 32_000)]));
+
+        for step in &steps {
+            assert!(step_chars(step) <= 32_000);
+            assert!(!step.prompt.contains("chars of tool output left out"));
+        }
+        let pieces = pieces_by_turn(&steps);
+        for (turn, text) in [(0, &write), (1, &patch), (2, &said)] {
+            let length = text.chars().count() as u64;
+            assert_eq!(pieces.get(&turn), Some(&(length, length)), "turn {turn}");
+        }
+    }
+
+    #[test]
+    fn split_call_chunks_render_whole_across_claims() {
+        let mut store = Store::open_in_memory().unwrap();
+        let head = format!("Write {{\"content\":\"{}", "a".repeat(65_535 - 18));
+        assert_eq!(head.len(), 65_535);
+        let chunk = format!("é{}", "b".repeat(5_000));
+        let result = "c".repeat(5_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&head), tool_at(&chunk), tool_at(&result)],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let job = pending_jobs(&store)[0].id;
+        edit_progress(&store, job, |progress| progress.next_turn = 1);
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let turns = prompt_turns(&step);
+        assert_eq!(turns[0]["turn"], json!(1));
+        assert_eq!(turns[0]["text"], json!(chunk));
+        assert_eq!(
+            turns[1]["text"],
+            json!(format!(
+                "{}{}{}",
+                "c".repeat(1_000),
+                left_out(3_000),
+                "c".repeat(1_000)
+            ))
+        );
+    }
+
+    #[test]
+    fn zero_keep_claim_prompt_is_today() {
+        let mut store = Store::open_in_memory().unwrap();
+        let long = "r".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&long), user("We ship on Mondays.")],
+        );
+        let settings = settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+
+        let session = PromptSession {
+            harness: Harness::Claude,
+            repo: None,
+            repos: None,
+            started_at: at(T1),
+            tool_result_keep: 0,
+        };
+        let turns = vec![
+            PartTurn {
+                turn: 0,
+                author: Author::Tool,
+                at: Some(at(T1)),
+                text: long.clone(),
+                shown: None,
+            },
+            PartTurn {
+                turn: 1,
+                author: Author::User,
+                at: Some(at(T1)),
+                text: "We ship on Mondays.".to_string(),
+                shown: None,
+            },
+        ];
+        let span = progress_at(&store, step.job).part.unwrap();
+        assert_eq!((span.first, span.end), (0, 2));
+        assert_eq!(
+            step.prompt,
+            extract_prompt(&session, None, &[], &turns, Some(&span))
+        );
+        assert_eq!(step.system, EXTRACT_SYSTEM);
+        assert!(!step.prompt.contains("[ck: "));
+    }
+
+    fn parts_for_keep(keep: usize) -> usize {
+        let mut store = Store::open_in_memory().unwrap();
+        let texts: Vec<String> = (0..100)
+            .map(|index| format!("result {index} {}", "r".repeat(19_990)))
+            .collect();
+        let turns: Vec<(Author, Option<&str>, &str)> =
+            texts.iter().map(|text| tool_at(text)).collect();
+        seed_session(&mut store, Harness::Claude, "s1", None, &turns);
+        let settings = keep_settings(keep);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 150_000)]));
+
+        for step in &steps {
+            assert!(step_chars(step) <= 150_000, "keep {keep}");
+        }
+        let last = steps.last().unwrap();
+        let covered = prompt_turns(last).last().unwrap()["turn"].as_i64().unwrap();
+        assert_eq!(covered, 99);
+
+        steps.len()
+    }
+
+    #[test]
+    fn trimmed_tool_results_need_fewer_parts() {
+        let trimmed = parts_for_keep(1_000);
+        let whole = parts_for_keep(0);
+
+        assert!(trimmed < whole, "{trimmed} parts trimmed, {whole} whole");
+    }
+
+    #[test]
+    fn escape_heavy_tool_result_at_minimum_budget_stays_in_budget() {
+        let mut store = Store::open_in_memory().unwrap();
+        let control = "\u{1}".repeat(20_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[user("we keep notes here"), tool_at(&control)],
+        );
+        let settings = keep_settings(5_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let offers = offers(&[("fake", 32_000)]);
+        let first = claim_at(&mut store, &settings, &offers, at(T2)).unwrap();
+        assert_eq!(prompt_turns(&first).len(), 1);
+        let findings: Vec<Value> = (0..40)
+            .map(|index| {
+                finding_json(
+                    "fact",
+                    &format!("Known title {index:02} {}", "k".repeat(100)),
+                    &format!("Fact number {index}."),
+                    json!([quote_json(0, "we keep notes here", false)]),
+                )
+            })
+            .collect();
+        submit_at(
+            &mut store,
+            &first,
+            &extract_json("s", json!(findings)),
+            &settings,
+            at(T2),
+        );
+        edit_progress(&store, first.job, |progress| {
+            progress.summary = Some("s".repeat(4_000));
+        });
+
+        let steps = extract_steps(&mut store, &settings, &offers);
+
+        let prompt: Value = serde_json::from_str(&steps[0].prompt).unwrap();
+        assert_eq!(
+            prompt["previous_summary"].as_str().unwrap().chars().count(),
+            4_000
+        );
+        for step in &steps {
+            assert!(step_chars(step) <= 32_000, "{}", step_chars(step));
+            let prompt: Value = serde_json::from_str(&step.prompt).unwrap();
+            assert!(!prompt["already_extracted"].as_array().unwrap().is_empty());
+            assert!(!step.prompt.contains("chars of tool output left out"));
+        }
+        assert_eq!(pieces_by_turn(&steps).get(&1), Some(&(20_000, 20_000)));
+    }
+
+    #[test]
+    fn piece_in_progress_finishes_untrimmed_then_trims() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = "f".repeat(50_000);
+        let second = "g".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&first), tool_at(&second)],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let job = pending_jobs(&store)[0].id;
+        edit_progress(&store, job, |progress| progress.next_char = 10_000);
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 32_000)]));
+
+        let (pieces, rest): (Vec<_>, Vec<_>) = steps
+            .iter()
+            .partition(|step| prompt_turns(step)[0]["turn"] == json!(0));
+        assert!(pieces.len() > 1);
+        for step in &pieces {
+            let turn = &prompt_turns(step)[0];
+            assert_eq!(turn["piece"]["of_chars"], json!(50_000));
+            assert!(!step.prompt.contains("chars of tool output left out"));
+        }
+        assert_eq!(pieces_by_turn(&steps).get(&0), Some(&(50_000, 50_000)));
+        assert_eq!(rest.len(), 1);
+        let turn = &prompt_turns(rest[0])[0];
+        assert!(turn["piece"].is_null());
+        assert_eq!(
+            turn["text"],
+            json!(format!(
+                "{}{}{}",
+                "g".repeat(1_000),
+                left_out(48_000),
+                "g".repeat(1_000)
+            ))
+        );
+    }
+
+    #[test]
+    fn quotes_from_trimmed_turns_verify_against_stored_text() {
+        let mut store = Store::open_in_memory().unwrap();
+        let head = format!("alpha head fact {}", "h".repeat(984));
+        let middle = format!("middle secret fact {}", "m".repeat(2_981));
+        let tail = format!("{} omega tail fact", "t".repeat(984));
+        let text = format!("{head}{middle}{tail}");
+        assert_eq!(text.chars().count(), 5_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[
+                tool_at(&text),
+                user("Note: [ck: 5 chars of tool output left out] is literal text here."),
+            ],
+        );
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert!(
+            step.prompt
+                .contains("[ck: 3000 chars of tool output left out]")
+        );
+        let across = format!(
+            "{}\n[ck: 3000 chars of tool output left out]",
+            "h".repeat(20)
+        );
+        let output = extract_json(
+            "s",
+            json!([
+                finding_json(
+                    "fact",
+                    "Deploy windows",
+                    "Deploy windows open at dawn.",
+                    json!([quote_json(0, "alpha head fact", false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Backup rotation",
+                    "Backups rotate every Sunday.",
+                    json!([quote_json(0, "omega tail fact", false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Across the cut",
+                    "Quotes across the cut marker.",
+                    json!([quote_json(0, &across, false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Payroll exports",
+                    "Payroll exports use CSV files.",
+                    json!([quote_json(0, "middle secret fact", false)])
+                ),
+                finding_json(
+                    "fact",
+                    "Literal brackets",
+                    "Literal brackets appear in notes.",
+                    json!([quote_json(
+                        1,
+                        "[ck: 5 chars of tool output left out]",
+                        false
+                    )])
+                ),
+            ]),
+        );
+
+        let outcome = submit_at(&mut store, &step, &output, &settings, at(T2));
+
+        assert_eq!(outcome.state, JobState::Done);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        let mut titles: Vec<String> = summary
+            .record_ids
+            .iter()
+            .map(|id| store.get_record(id).unwrap().unwrap().state.content.title)
+            .collect();
+        titles.sort();
+        assert_eq!(
+            titles,
+            [
+                "Backup rotation",
+                "Deploy windows",
+                "Literal brackets",
+                "Payroll exports"
+            ]
+        );
+        assert_eq!(
+            store
+                .jobs_status(&settings, at(T2))
+                .unwrap()
+                .findings
+                .rejected,
+            1
+        );
+    }
+
+    #[test]
+    fn trimming_never_changes_stored_turns() {
+        let mut store = Store::open_in_memory().unwrap();
+        let long = format!("{}{}", "q".repeat(30_000), "z".repeat(20_000));
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&long), user("We ship on Mondays.")],
+        );
+        let stored = |store: &Store| -> Vec<(i64, i64, String, Option<String>, String)> {
+            let mut statement = store
+                .conn
+                .prepare(
+                    "SELECT session_seq, seq, author, at, text FROM session_turns
+                     ORDER BY session_seq, seq",
+                )
+                .unwrap();
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>();
+
+            rows.unwrap()
+        };
+        let before = stored(&store);
+        let settings = keep_settings(1_000);
+        store.job_tick(&settings, at(T2)).unwrap();
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 150_000)]));
+
+        assert!(steps[0].prompt.contains("chars of tool output left out"));
+        assert_eq!(job_row_of(&store, steps[0].job).state, JobState::Done);
+        assert_eq!(stored(&store), before);
     }
 }

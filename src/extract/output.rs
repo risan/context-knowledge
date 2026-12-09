@@ -20,6 +20,8 @@ pub struct PartResult {
     pub findings: Vec<Finding>,
     pub rejected: i64,
     pub invalid: i64,
+    /// The answer listed more findings than one answer may keep.
+    pub overflow: bool,
 }
 
 #[derive(Deserialize)]
@@ -62,7 +64,7 @@ struct RawDecision {
     record: Option<String>,
 }
 
-pub(crate) fn collapse_whitespace(text: &str) -> String {
+pub fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -244,6 +246,7 @@ fn parse_extract_inner(
         .ok_or_else(|| "model output has no findings array".to_string())?
         .clone();
 
+    let overflow = items.len() > MAX_FINDINGS;
     let mut kept: Vec<(usize, Built)> = Vec::new();
     let mut rejected = 0i64;
     let mut invalid = 0i64;
@@ -290,6 +293,7 @@ fn parse_extract_inner(
         findings,
         rejected,
         invalid,
+        overflow,
     })
 }
 
@@ -377,18 +381,21 @@ mod tests {
                 author: Author::User,
                 at: Some(ts("2026-12-01T10:00:01Z")),
                 text: "We decided: the ck server listens on port 7878.".to_string(),
+                shown: None,
             },
             PartTurn {
                 turn: 1,
                 author: Author::Assistant,
                 at: Some(ts("2026-12-01T10:00:02Z")),
                 text: "I recommend Postgres 17 for the store.".to_string(),
+                shown: None,
             },
             PartTurn {
                 turn: 2,
                 author: Author::Tool,
                 at: None,
                 text: "error: port 7878 already in use".to_string(),
+                shown: None,
             },
         ]
     }
@@ -1001,5 +1008,20 @@ mod tests {
         let result = parse_extract(&doc("s", json!([item])), &part(), "github.com/acme/w").unwrap();
 
         assert_eq!(result.findings[0].content.scope, "github.com/acme/w");
+    }
+
+    #[test]
+    fn overflow_is_flagged_above_fifty_findings() {
+        let findings =
+            |count: usize| -> Value { Value::Array((0..count).map(|_| good_finding()).collect()) };
+
+        let fifty = parse_extract(&doc("s", findings(50)), &part(), "global").unwrap();
+        let fifty_one = parse_extract(&doc("s", findings(51)), &part(), "global").unwrap();
+
+        assert!(!fifty.overflow);
+        assert_eq!(fifty.findings.len(), 50);
+        assert!(fifty_one.overflow);
+        assert_eq!(fifty_one.findings.len(), 50);
+        assert_eq!(fifty_one.invalid, 1);
     }
 }

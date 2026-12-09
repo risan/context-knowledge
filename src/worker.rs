@@ -158,6 +158,9 @@ pub fn run_worker(
                             Ok(spec) => format!("no configured checkout for repo {}", spec.repo),
                             Err(error) => format!("invalid repo check spec: {error}"),
                         },
+                        usage: None,
+                        kind: None,
+                        answered: None,
                     },
                 ),
                 Some(repo) => {
@@ -167,6 +170,9 @@ pub fn run_worker(
                             &StepFailure {
                                 lease: step.lease.clone(),
                                 error: format!("invalid repo check spec: {error}"),
+                                usage: None,
+                                kind: None,
+                                answered: None,
                             },
                         ),
                         Ok(spec) => match crate::checks::gather(repo, &spec, step.timeout_secs) {
@@ -176,6 +182,8 @@ pub fn run_worker(
                                 let result = StepResult {
                                     lease: step.lease.clone(),
                                     output,
+                                    usage: None,
+                                    answered: None,
                                 };
                                 // A server still preparing applied nothing: send the
                                 // same evidence again instead of gathering it again.
@@ -197,6 +205,9 @@ pub fn run_worker(
                                 &StepFailure {
                                     lease: step.lease.clone(),
                                     error: error.chars().take(2_000).collect(),
+                                    usage: None,
+                                    kind: None,
+                                    answered: None,
                                 },
                             ),
                         },
@@ -241,42 +252,56 @@ pub fn run_worker(
                         "provider {} is not configured on this worker",
                         step.provider
                     ),
+                    usage: None,
+                    kind: None,
+                    answered: None,
                 },
             ),
-            Some(provider) => match run_step(provider, &step, options.job_dir.as_deref()) {
-                Ok(output) if output.len() > MAX_STEP_OUTPUT => host.fail(
-                    step.job,
-                    &StepFailure {
-                        lease: step.lease.clone(),
-                        error: "model output is larger than 1 MiB".to_string(),
-                    },
-                ),
-                Ok(output) => {
-                    let result = StepResult {
-                        lease: step.lease.clone(),
-                        output,
-                    };
-                    loop {
-                        match host.submit(step.job, &result) {
-                            Err(HostError::Retry(message))
-                                if !options.stop.load(Ordering::SeqCst) =>
-                            {
-                                report(message);
-                                sleep_until_poll(options.poll, &options.stop);
-                                continue;
+            Some(provider) => {
+                let reply = run_step(provider, &step, options.job_dir.as_deref());
+                match reply.result {
+                    Ok(output) if output.len() > MAX_STEP_OUTPUT => host.fail(
+                        step.job,
+                        &StepFailure {
+                            lease: step.lease.clone(),
+                            error: "model output is larger than 1 MiB".to_string(),
+                            usage: reply.usage,
+                            kind: None,
+                            answered: reply.answered,
+                        },
+                    ),
+                    Ok(output) => {
+                        let result = StepResult {
+                            lease: step.lease.clone(),
+                            output,
+                            usage: reply.usage,
+                            answered: reply.answered,
+                        };
+                        loop {
+                            match host.submit(step.job, &result) {
+                                Err(HostError::Retry(message))
+                                    if !options.stop.load(Ordering::SeqCst) =>
+                                {
+                                    report(message);
+                                    sleep_until_poll(options.poll, &options.stop);
+                                    continue;
+                                }
+                                other => break other,
                             }
-                            other => break other,
                         }
                     }
+                    Err(error) => host.fail(
+                        step.job,
+                        &StepFailure {
+                            lease: step.lease.clone(),
+                            error: error.chars().take(2_000).collect(),
+                            usage: reply.usage,
+                            kind: reply.kind,
+                            answered: reply.answered,
+                        },
+                    ),
                 }
-                Err(error) => host.fail(
-                    step.job,
-                    &StepFailure {
-                        lease: step.lease.clone(),
-                        error: error.chars().take(2_000).collect(),
-                    },
-                ),
-            },
+            }
         };
 
         match outcome {

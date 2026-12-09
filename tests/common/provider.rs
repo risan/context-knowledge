@@ -125,6 +125,8 @@ struct FakeState {
     delay: std::sync::Mutex<Duration>,
     requests: std::sync::Mutex<Vec<FakeRequest>>,
     stop: std::sync::atomic::AtomicBool,
+    /// Requests being answered now, and the most ever at once.
+    in_flight: std::sync::Mutex<(usize, usize)>,
 }
 
 pub struct FakeProvider {
@@ -151,7 +153,7 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 }
 
 fn serve(mut stream: std::net::TcpStream, state: &FakeState) {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buffer = Vec::new();
@@ -193,6 +195,17 @@ fn serve(mut stream: std::net::TcpStream, state: &FakeState) {
         headers,
         body: body.clone(),
     });
+    {
+        let mut gauge = state.in_flight.lock().unwrap();
+        gauge.0 += 1;
+        gauge.1 = gauge.1.max(gauge.0);
+    }
+    answer_request(stream, state, &body);
+    state.in_flight.lock().unwrap().0 -= 1;
+}
+
+fn answer_request(mut stream: std::net::TcpStream, state: &FakeState, body: &Value) {
+    use std::io::Write;
 
     let delay = *state.delay.lock().unwrap();
     if !delay.is_zero() {
@@ -246,12 +259,17 @@ impl FakeProvider {
             delay: std::sync::Mutex::new(Duration::ZERO),
             requests: std::sync::Mutex::new(Vec::new()),
             stop: std::sync::atomic::AtomicBool::new(false),
+            in_flight: std::sync::Mutex::new((0, 0)),
         });
         let thread_state = std::sync::Arc::clone(&state);
+        // One thread per connection, so parallel steps are answered in parallel.
         let thread = std::thread::spawn(move || {
             while !thread_state.stop.load(std::sync::atomic::Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &thread_state),
+                    Ok((stream, _)) => {
+                        let state = std::sync::Arc::clone(&thread_state);
+                        std::thread::spawn(move || serve(stream, &state));
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -313,6 +331,10 @@ impl FakeProvider {
 
     pub fn requests(&self) -> Vec<FakeRequest> {
         self.state.requests.lock().unwrap().clone()
+    }
+
+    pub fn max_in_flight(&self) -> usize {
+        self.state.in_flight.lock().unwrap().1
     }
 }
 

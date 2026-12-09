@@ -50,6 +50,8 @@ fn settings() -> JobSettings {
         poll_secs: 1,
         step_timeout_secs: 60,
         routes: BTreeMap::new(),
+        workers: 4,
+        tool_result_keep: 0,
     }
 }
 
@@ -4661,6 +4663,8 @@ async fn later_review_batches_are_prepared_by_their_own_claims() {
         Json(crate::api::StepResult {
             lease: step.lease,
             output: "{}".to_string(),
+            usage: None,
+            answered: None,
         }),
     )
     .await
@@ -4850,6 +4854,8 @@ fn a_run_failed_by_a_submit_store_error_resumes_at_its_schedule_slot() {
         &crate::api::StepResult {
             lease: step.lease,
             output: "{}".to_string(),
+            usage: None,
+            answered: None,
         },
     );
     assert!(
@@ -4901,6 +4907,8 @@ fn a_run_failed_by_a_submit_store_error_resumes_at_its_schedule_slot() {
             &crate::api::StepResult {
                 lease: step.lease,
                 output: "{}".to_string(),
+                usage: None,
+                answered: None,
             },
         )
         .unwrap();

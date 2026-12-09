@@ -3,7 +3,7 @@ mod common;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ck::api::ClaimedStep;
+use ck::api::{ClaimedStep, FailureKind, TokenUsage};
 use ck::config::{ProviderConfig, ProviderKind};
 use ck::providers::run_step;
 use common::provider::{FakeProvider, StubCli};
@@ -87,7 +87,7 @@ fn fake_provider_receives_the_request() {
     fake.on("system text", "the answer");
     let provider = http_provider(ProviderKind::Deepseek, &fake);
 
-    let output = run_step(&provider, &step(), None).unwrap();
+    let output = run_step(&provider, &step(), None).result.unwrap();
 
     assert_eq!(output, "the answer");
     let requests = fake.requests();
@@ -114,7 +114,7 @@ fn opencode_go_sends_the_session_header_and_no_json_mode() {
     fake.on("system text", "go answer");
     let provider = http_provider(ProviderKind::OpencodeGo, &fake);
 
-    let output = run_step(&provider, &step(), None).unwrap();
+    let output = run_step(&provider, &step(), None).result.unwrap();
 
     assert_eq!(output, "go answer");
     let requests = fake.requests();
@@ -134,7 +134,7 @@ fn http_errors_are_reported_with_the_key_redacted() {
         json!({"error": {"message": format!("bad key {KEY}")}}).to_string(),
     )));
 
-    let error = run_step(&provider, &step(), None).unwrap_err();
+    let error = run_step(&provider, &step(), None).result.unwrap_err();
 
     assert!(error.contains("HTTP 401"), "{error}");
     assert!(error.contains("[redacted]"), "{error}");
@@ -144,19 +144,19 @@ fn http_errors_are_reported_with_the_key_redacted() {
         503,
         r#"{"error":{"message":"overloaded"}}"#.to_string(),
     )));
-    let error = run_step(&provider, &step(), None).unwrap_err();
+    let error = run_step(&provider, &step(), None).result.unwrap_err();
     assert!(error.contains("HTTP 503"), "{error}");
 
     fake.set_status(None);
     fake.on("system text", "");
-    let error = run_step(&provider, &step(), None).unwrap_err();
+    let error = run_step(&provider, &step(), None).result.unwrap_err();
     assert!(error.contains("empty response"), "{error}");
 
     fake.set_status(Some((
         200,
         json!({"choices": [{"message": {"content": "x"}, "finish_reason": "length"}]}).to_string(),
     )));
-    let error = run_step(&provider, &step(), None).unwrap_err();
+    let error = run_step(&provider, &step(), None).result.unwrap_err();
     assert!(error.contains("output truncated"), "{error}");
 }
 
@@ -169,7 +169,7 @@ fn answer_echoing_the_key_is_an_error() {
     );
     let provider = http_provider(ProviderKind::Deepseek, &fake);
 
-    let error = run_step(&provider, &step(), None).unwrap_err();
+    let error = run_step(&provider, &step(), None).result.unwrap_err();
 
     assert!(error.contains("contains the provider's API key"), "{error}");
     assert!(!error.contains(KEY), "{error}");
@@ -182,7 +182,7 @@ fn answer_echoing_the_key_is_an_error() {
         &format!("{{\"summary\": \"{escaped}\", \"findings\": []}}"),
     );
     let provider = http_provider(ProviderKind::Deepseek, &fake);
-    let error = run_step(&provider, &step(), None).unwrap_err();
+    let error = run_step(&provider, &step(), None).result.unwrap_err();
     assert!(error.contains("contains the provider's API key"), "{error}");
 }
 
@@ -193,7 +193,9 @@ fn http_timeout_is_an_error() {
     fake.set_delay(Duration::from_secs(2));
     let provider = http_provider(ProviderKind::Deepseek, &fake);
 
-    let error = run_step(&provider, &timed_step(1), None).unwrap_err();
+    let error = run_step(&provider, &timed_step(1), None)
+        .result
+        .unwrap_err();
 
     assert!(error.contains("timed out"), "{error}");
 }
@@ -205,11 +207,17 @@ fn stub_is_the_program_that_runs() {
     stub.respond("hello");
     let provider = cli_provider(ProviderKind::Claude, &stub, None);
 
-    let output = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap();
+    let output = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+        .result
+        .unwrap();
 
     assert_eq!(output, "hello");
     assert_eq!(stub.calls(), 1);
     assert!(!stub.argv(1).is_empty());
+    let reply = run_step(&provider, &step(), Some(&home.path().join("jobs")));
+    assert_eq!(reply.usage, None);
+    assert_eq!(reply.answered, None);
+    assert_eq!(reply.kind, None);
 }
 
 #[test]
@@ -220,7 +228,7 @@ fn claude_runs_in_a_job_dir_with_no_tools() {
     let provider = cli_provider(ProviderKind::Claude, &stub, None);
     let job_dir = home.path().join("data").join("ck").join("jobs");
 
-    let output = run_step(&provider, &step(), Some(&job_dir)).unwrap();
+    let output = run_step(&provider, &step(), Some(&job_dir)).result.unwrap();
 
     assert_eq!(output, "result text");
     let expected = [
@@ -257,7 +265,7 @@ fn codex_runs_read_only_with_shell_tools_disabled() {
     let provider = cli_provider(ProviderKind::Codex, &stub, Some(codex_home.clone()));
     let job_dir = home.path().join("jobs");
 
-    let output = run_step(&provider, &step(), Some(&job_dir)).unwrap();
+    let output = run_step(&provider, &step(), Some(&job_dir)).result.unwrap();
 
     assert_eq!(output, "codex answer");
     let argv = stub.argv(1);
@@ -348,7 +356,9 @@ fn codex_refuses_a_home_that_gives_instructions() {
     ];
     for (codex_home, expected) in cases {
         let provider = cli_provider(ProviderKind::Codex, &stub, codex_home);
-        let error = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap_err();
+        let error = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+            .result
+            .unwrap_err();
 
         assert!(error.contains(expected), "{error}");
     }
@@ -361,7 +371,7 @@ fn http_response_over_8_mib_is_an_error() {
     fake.set_status(Some((200, "x".repeat(9 * 1024 * 1024))));
     let provider = http_provider(ProviderKind::Deepseek, &fake);
 
-    let error = run_step(&provider, &step(), None).unwrap_err();
+    let error = run_step(&provider, &step(), None).result.unwrap_err();
 
     assert!(error.contains("larger than 8 MiB"), "{error}");
 }
@@ -377,7 +387,9 @@ fn claude_error_result_is_an_error() {
     );
     let provider = cli_provider(ProviderKind::Claude, &stub, None);
 
-    let error = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("claude: boom"), "{error}");
 }
@@ -392,7 +404,9 @@ fn codex_without_an_answer_is_an_error() {
     stub.respond("");
     let provider = cli_provider(ProviderKind::Codex, &stub, Some(codex_home));
 
-    let error = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("codex wrote no answer"), "{error}");
 }
@@ -406,7 +420,9 @@ fn nonzero_exit_reports_stderr() {
     stub.set_exit(3);
     let provider = cli_provider(ProviderKind::Claude, &stub, None);
 
-    let error = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("exited with"), "{error}");
     assert!(error.contains("bad things happened"), "{error}");
@@ -420,7 +436,9 @@ fn cli_timeout_kills_the_provider() {
     let provider = cli_provider(ProviderKind::Claude, &stub, None);
     let started = Instant::now();
 
-    let error = run_step(&provider, &timed_step(1), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &timed_step(1), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("timed out after 1 s"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -437,7 +455,9 @@ fn descendant_holding_stdout_cannot_outlive_the_deadline() {
     let provider = cli_provider(ProviderKind::Claude, &stub, None);
     let started = Instant::now();
 
-    let error = run_step(&provider, &timed_step(1), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &timed_step(1), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("timed out after 1 s"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -470,7 +490,9 @@ fn provider_that_closes_its_pipes_cannot_outlive_the_deadline() {
     provider.command = Some(script.display().to_string());
     let started = Instant::now();
 
-    let error = run_step(&provider, &timed_step(1), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &timed_step(1), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("timed out after 1 s"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -492,7 +514,9 @@ fn codex_answer_over_8_mib_is_an_error() {
     stub.respond(&"a".repeat(9 * 1024 * 1024));
     let provider = cli_provider(ProviderKind::Codex, &stub, Some(codex_home));
 
-    let error = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("larger than 8 MiB"), "{error}");
 }
@@ -525,7 +549,9 @@ fn descendant_holding_stdin_is_stopped_after_the_answer() {
     };
     let started = Instant::now();
 
-    let answer = run_step(&provider, &step, Some(&home.path().join("jobs"))).unwrap();
+    let answer = run_step(&provider, &step, Some(&home.path().join("jobs")))
+        .result
+        .unwrap();
 
     assert_eq!(answer, "ok");
     assert!(started.elapsed() < Duration::from_secs(10));
@@ -547,7 +573,186 @@ fn cli_output_over_8_mib_is_an_error() {
     stub.respond(&"a".repeat(9 * 1024 * 1024));
     let provider = cli_provider(ProviderKind::Claude, &stub, None);
 
-    let error = run_step(&provider, &step(), Some(&home.path().join("jobs"))).unwrap_err();
+    let error = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
 
     assert!(error.contains("larger than 8 MiB"), "{error}");
+}
+
+fn usage(input: u64, cached: u64, output: u64) -> TokenUsage {
+    TokenUsage {
+        input_tokens: input,
+        cached_input_tokens: cached,
+        output_tokens: output,
+    }
+}
+
+fn raw_answer(content: &str, finish_reason: &str, usage: serde_json::Value) -> String {
+    let mut body = json!({
+        "id": "fake",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": finish_reason,
+        }],
+    });
+    if !usage.is_null() {
+        body["usage"] = usage;
+    }
+
+    body.to_string()
+}
+
+#[test]
+fn deepseek_usage_is_reported() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((
+        200,
+        raw_answer(
+            "the answer",
+            "stop",
+            json!({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 600,
+                   "prompt_cache_miss_tokens": 400, "completion_tokens": 200}),
+        ),
+    )));
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let reply = run_step(&provider, &step(), None);
+
+    assert_eq!(reply.result.unwrap(), "the answer");
+    assert_eq!(reply.usage, Some(usage(1000, 600, 200)));
+    assert_eq!(reply.answered, Some(true));
+    assert_eq!(reply.kind, None);
+}
+
+#[test]
+fn openai_cached_tokens_are_reported() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((
+        200,
+        raw_answer(
+            "the answer",
+            "stop",
+            json!({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 600},
+                   "completion_tokens": 200}),
+        ),
+    )));
+    let provider = http_provider(ProviderKind::OpencodeGo, &fake);
+
+    let reply = run_step(&provider, &step(), None);
+
+    assert_eq!(reply.result.unwrap(), "the answer");
+    assert_eq!(reply.usage, Some(usage(1000, 600, 200)));
+    assert_eq!(reply.answered, Some(true));
+}
+
+#[test]
+fn answer_without_usage_reports_none() {
+    let fake = FakeProvider::start();
+    fake.on("system text", "the answer");
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let reply = run_step(&provider, &step(), None);
+
+    assert_eq!(reply.result.unwrap(), "the answer");
+    assert_eq!(reply.usage, None);
+    assert_eq!(reply.answered, Some(true));
+}
+
+#[test]
+fn truncated_answer_reports_usage_and_kind() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((
+        200,
+        raw_answer(
+            "{\"summary\": \"cut",
+            "length",
+            json!({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 600, "completion_tokens": 200}),
+        ),
+    )));
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let reply = run_step(&provider, &step(), None);
+
+    let error = reply.result.unwrap_err();
+    assert!(error.contains("output truncated"), "{error}");
+    assert_eq!(reply.kind, Some(FailureKind::Truncated));
+    assert_eq!(reply.usage, Some(usage(1000, 600, 200)));
+    assert_eq!(reply.answered, Some(true));
+}
+
+#[test]
+fn interrupted_and_empty_answers_keep_usage() {
+    let fake = FakeProvider::start();
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+    for (content, finish_reason, expected) in [
+        ("partial", "insufficient_system_resource", "interrupted"),
+        ("  ", "stop", "empty response"),
+    ] {
+        fake.set_status(Some((
+            200,
+            raw_answer(
+                content,
+                finish_reason,
+                json!({"prompt_tokens": 10, "completion_tokens": 2}),
+            ),
+        )));
+
+        let reply = run_step(&provider, &step(), None);
+
+        let error = reply.result.unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(reply.usage, Some(usage(10, 0, 2)));
+        assert_eq!(reply.answered, Some(true));
+        assert_eq!(reply.kind, None);
+    }
+}
+
+#[test]
+fn http_402_is_out_of_credit() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((
+        402,
+        r#"{"error":{"message":"Insufficient Balance"}}"#.to_string(),
+    )));
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let reply = run_step(&provider, &step(), None);
+
+    let error = reply.result.unwrap_err();
+    assert!(error.contains("HTTP 402"), "{error}");
+    assert_eq!(reply.kind, Some(FailureKind::OutOfCredit));
+    assert_eq!(reply.answered, Some(false));
+    assert_eq!(reply.usage, None);
+}
+
+#[test]
+fn http_402_with_an_unreadable_body_is_still_out_of_credit() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((402, "x".repeat(9 * 1024 * 1024))));
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let reply = run_step(&provider, &step(), None);
+
+    let error = reply.result.unwrap_err();
+    assert!(error.contains("larger than 8 MiB"), "{error}");
+    assert_eq!(reply.kind, Some(FailureKind::OutOfCredit));
+    assert_eq!(reply.answered, Some(false));
+}
+
+#[test]
+fn timeout_is_not_answered() {
+    let fake = FakeProvider::start();
+    fake.on("system text", "late");
+    fake.set_delay(Duration::from_secs(2));
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let reply = run_step(&provider, &timed_step(1), None);
+
+    assert!(reply.result.unwrap_err().contains("timed out"));
+    assert_eq!(reply.answered, Some(false));
+    assert_eq!(reply.kind, None);
+    assert_eq!(reply.usage, None);
 }

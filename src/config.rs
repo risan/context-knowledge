@@ -1282,6 +1282,11 @@ pub struct JobSettings {
     pub settle_minutes: i64,
     pub poll_secs: u64,
     pub step_timeout_secs: u64,
+    /// Steps the built-in worker runs at once.
+    pub workers: usize,
+    /// Chars kept at each end of a long tool result in an extract prompt; 0
+    /// sends tool results whole.
+    pub tool_result_keep: usize,
 }
 
 impl Default for JobSettings {
@@ -1291,6 +1296,8 @@ impl Default for JobSettings {
             settle_minutes: 30,
             poll_secs: 10,
             step_timeout_secs: 900,
+            workers: 4,
+            tool_result_keep: 0,
         }
     }
 }
@@ -1630,6 +1637,8 @@ struct RawJobSettings {
     settle_minutes: Option<i64>,
     poll_secs: Option<u64>,
     step_timeout_secs: Option<u64>,
+    workers: Option<i64>,
+    tool_result_keep: Option<i64>,
 }
 
 fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, String> {
@@ -1698,6 +1707,24 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
             ));
         }
         settings.step_timeout_secs = timeout;
+    }
+    if let Some(workers) = raw.workers {
+        if !(1..=16).contains(&workers) {
+            return Err(format!(
+                "invalid [jobs] workers in {}: must be 1 to 16",
+                path.display()
+            ));
+        }
+        settings.workers = workers as usize;
+    }
+    if let Some(keep) = raw.tool_result_keep {
+        if keep != 0 && !(500..=20_000).contains(&keep) {
+            return Err(format!(
+                "invalid [jobs] tool_result_keep in {}: must be 0 or 500 to 20000",
+                path.display()
+            ));
+        }
+        settings.tool_result_keep = keep as usize;
     }
 
     Ok(settings)
@@ -2044,6 +2071,51 @@ mod provider_tests {
             .unwrap_err();
 
             assert!(error.contains(expected), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn jobs_workers_and_tool_result_keep_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "[jobs]\nsettle_minutes = 5\n").unwrap();
+
+        assert_eq!(config.jobs.workers, 4);
+        assert_eq!(config.jobs.tool_result_keep, 0);
+        assert_eq!(JobSettings::default().workers, 4);
+        assert_eq!(JobSettings::default().tool_result_keep, 0);
+    }
+
+    #[test]
+    fn jobs_workers_range_is_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        for workers in [1, 16] {
+            let config = server(temp.path(), &format!("[jobs]\nworkers = {workers}\n")).unwrap();
+
+            assert_eq!(config.jobs.workers, workers);
+        }
+        for workers in [0, 17] {
+            let error = server(temp.path(), &format!("[jobs]\nworkers = {workers}\n")).unwrap_err();
+
+            assert!(error.contains("invalid [jobs] workers"), "{error}");
+            assert!(error.contains("must be 1 to 16"), "{error}");
+        }
+    }
+
+    #[test]
+    fn jobs_tool_result_keep_range_is_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        for keep in [0, 500, 20_000] {
+            let config =
+                server(temp.path(), &format!("[jobs]\ntool_result_keep = {keep}\n")).unwrap();
+
+            assert_eq!(config.jobs.tool_result_keep, keep);
+        }
+        for keep in [499, 20_001] {
+            let error =
+                server(temp.path(), &format!("[jobs]\ntool_result_keep = {keep}\n")).unwrap_err();
+
+            assert!(error.contains("invalid [jobs] tool_result_keep"), "{error}");
+            assert!(error.contains("must be 0 or 500 to 20000"), "{error}");
         }
     }
 

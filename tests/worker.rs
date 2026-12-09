@@ -615,3 +615,87 @@ fn server_restart_releases_the_builtin_workers_lease() {
         job_state(&server, 1) == Some(JobState::Done)
     });
 }
+
+#[test]
+fn builtin_worker_pauses_on_402() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((
+        402,
+        json!({"error": {"message": "Insufficient Balance"}}).to_string(),
+    )));
+    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
+    seed_one(&server, "credit turn the ck server listens on port 7878");
+    enqueue(&server);
+
+    wait_until(20, "the built-in worker's 402", || {
+        !fake.requests().is_empty()
+    });
+    wait_until(20, "the job back in the queue", || {
+        job_state(&server, 1) == Some(JobState::Pending)
+    });
+
+    let job = server.store().job(1).unwrap().unwrap();
+    assert_eq!(job.state, JobState::Pending);
+    assert_eq!(job.failures, 0);
+    let output = server.ck(server.root(), &["status", "--json"]);
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let paused = &body["jobs"]["paused_providers"];
+    assert_eq!(paused[0]["provider"], "fake", "{body}");
+    assert_eq!(paused[0]["reason"], "out_of_credit", "{body}");
+    assert!(paused[0]["next_try_at"].is_string(), "{body}");
+    let text = server.ck(server.root(), &["status"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("provider fake paused: out of credit (HTTP 402); next try at"),
+        "{text}"
+    );
+    let (status, claim) = server.api(
+        "POST",
+        "/api/v1/jobs/claim",
+        Some(server.token()),
+        Some(json!({"providers": [{"name": "fake", "max_input_chars": 150_000}]})),
+    );
+    assert_eq!(status, 200, "{claim}");
+    let claim: serde_json::Value = serde_json::from_str(&claim).unwrap();
+    assert!(claim["step"].is_null(), "{claim}");
+    assert_eq!(fake.requests().len(), 1);
+}
+
+fn seed_numbered(server: &TestServer, count: usize) {
+    for index in 0..count {
+        let time = at(T1) + jiff::SignedDuration::from_mins(index as i64);
+        seed_session(
+            &mut server.store(),
+            Harness::Claude,
+            &format!("s{index}"),
+            Some("github.com/acme/widgets"),
+            &[(Author::User, Some(time), "PARALLEL-TURN nothing to keep")],
+        );
+    }
+}
+
+fn max_in_flight_with(workers: usize) -> usize {
+    let fake = FakeProvider::start();
+    fake.on("PARALLEL-TURN", &extract_json("Nothing to keep", json!([])));
+    fake.set_delay(std::time::Duration::from_secs(1));
+    let server =
+        TestServer::start_with_config(&deepseek_config(&fake, &format!("workers = {workers}\n")));
+    seed_numbered(&server, 8);
+    enqueue(&server);
+
+    wait_until(60, "every job done", || {
+        (1..=8).all(|id| job_state(&server, id) == Some(JobState::Done))
+    });
+
+    fake.max_in_flight()
+}
+
+#[test]
+fn builtin_worker_runs_four_steps_at_once() {
+    assert_eq!(max_in_flight_with(4), 4);
+}
+
+#[test]
+fn builtin_worker_with_one_slot_runs_one_step_at_a_time() {
+    assert_eq!(max_in_flight_with(1), 1);
+}

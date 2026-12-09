@@ -3,7 +3,7 @@ pub mod http;
 
 use std::path::Path;
 
-use crate::api::ClaimedStep;
+use crate::api::{ClaimedStep, FailureKind, TokenUsage};
 use crate::config::{ProviderConfig, ProviderKind};
 
 /// Every occurrence of the provider's API key becomes `[redacted]` before the
@@ -47,17 +47,46 @@ fn decoded_contains(output: &str, key: &str) -> bool {
         .is_some_and(|decoded| decoded.contains(key))
 }
 
+/// One model call: the answer or its error, plus what the provider reported
+/// about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderReply {
+    pub result: Result<String, String>,
+    pub usage: Option<TokenUsage>,
+    /// `Some(true)` once a 2xx body was read in full; `None` for CLI providers.
+    pub answered: Option<bool>,
+    pub kind: Option<FailureKind>,
+}
+
+impl ProviderReply {
+    pub fn unknown(result: Result<String, String>) -> ProviderReply {
+        ProviderReply {
+            result,
+            usage: None,
+            answered: None,
+            kind: None,
+        }
+    }
+}
+
 pub fn run_step(
     provider: &ProviderConfig,
     step: &ClaimedStep,
     job_dir: Option<&Path>,
-) -> Result<String, String> {
-    let result = check_ready(provider)
-        .and_then(|()| match provider.kind {
+) -> ProviderReply {
+    let reply = match check_ready(provider) {
+        Err(error) => ProviderReply::unknown(Err(error)),
+        Ok(()) => match provider.kind {
             ProviderKind::Deepseek | ProviderKind::OpencodeGo => http::run(provider, step),
-            ProviderKind::Claude | ProviderKind::Codex => cli::run(provider, step, job_dir),
-        })
-        .and_then(|output| refuse_key_echo(output, provider));
+            ProviderKind::Claude | ProviderKind::Codex => {
+                ProviderReply::unknown(cli::run(provider, step, job_dir))
+            }
+        },
+    };
+    let result = reply
+        .result
+        .and_then(|output| refuse_key_echo(output, provider))
+        .map_err(|error| format!("provider {}: {}", provider.name, redact(&error, provider)));
 
-    result.map_err(|error| format!("provider {}: {}", provider.name, redact(&error, provider)))
+    ProviderReply { result, ..reply }
 }

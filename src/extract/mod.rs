@@ -3,11 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::api::TokenUsage;
 use crate::model::{Author, Quote, RecordContent};
 
 pub mod merge;
 pub mod output;
 pub mod prompt;
+pub mod trim;
 
 /// Bytes of model output a step may return; larger output fails the step.
 pub const MAX_STEP_OUTPUT: usize = 1_048_576;
@@ -45,6 +47,22 @@ pub struct Progress {
     /// repository choices are disabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offered: Option<Vec<String>>,
+    /// Tokens the provider reported for this job's answers so far.
+    #[serde(skip_serializing_if = "TokenUsage::is_zero")]
+    pub usage: TokenUsage,
+    /// Smaller parts while redoing turns whose answer overflowed or was cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shrink: Option<Shrink>,
+    /// The job is in progress: started and neither done nor failed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub admitted: bool,
+}
+
+/// Parts take at most `max_turns` turns while `next_turn < until_turn`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shrink {
+    pub until_turn: i64,
+    pub max_turns: i64,
 }
 
 impl Progress {
@@ -127,4 +145,8 @@ pub struct PartTurn {
     pub author: Author,
     pub at: Option<Timestamp>,
     pub text: String,
+    /// The text the extract prompt shows when it differs from `text` (a
+    /// trimmed tool result); never stored or sent back.
+    #[serde(skip)]
+    pub shown: Option<String>,
 }

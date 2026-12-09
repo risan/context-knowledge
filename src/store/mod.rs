@@ -4,6 +4,7 @@ pub mod devices;
 pub mod hybrid;
 pub mod jobs;
 pub mod owner;
+pub mod pause;
 pub mod portable;
 pub mod records;
 pub mod repo_checks;
@@ -31,6 +32,7 @@ pub const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Store {
     conn: Connection,
     semantic: Option<Arc<Semantic>>,
+    pauses: pause::ProviderPauses,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +168,7 @@ impl Store {
         Ok(Store {
             conn,
             semantic: None,
+            pauses: pause::ProviderPauses::default(),
         })
     }
 
@@ -176,6 +179,7 @@ impl Store {
         Ok(Store {
             conn,
             semantic: None,
+            pauses: pause::ProviderPauses::default(),
         })
     }
 

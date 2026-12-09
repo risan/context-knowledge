@@ -35,7 +35,7 @@ A refused HTTP request answers with:
 ## `ck status --json`
 
 ```json
-{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"pending":[],"running":[],"failed":[]}}
+{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"failure_events":0,"tokens":{"input_tokens":52000,"cached_input_tokens":31000,"output_tokens":6400},"paused_providers":[],"waiting_for_earlier":0,"pending":[],"running":[],"failed":[]}}
 ```
 
 - `server` — the configured server URL.
@@ -67,7 +67,17 @@ A refused HTTP request answers with:
   `waiting_sessions` (sessions with unextracted turns and no open job),
   `findings` (`accepted`, `rejected`, `invalid`) summed over done jobs, and
   `failure_events` (every job failure since the store was created; unlike a
-  job's `failures`, it never resets). The
+  job's `failures`, it never resets), and `tokens` (`input_tokens`,
+  `cached_input_tokens`, `output_tokens`: the token counts providers reported
+  for extraction answers, summed over done and unfinished extraction jobs;
+  steps lost with a worker and CLI providers add nothing), and
+  `paused_providers`: one entry per provider that answered out of credit
+  (HTTP 402), with `provider`, `reason` (`out_of_credit`), `since` and
+  `next_try_at` (no step is routed to it before then; the entry goes once a
+  step claimed after that time gets an answer), and `waiting_for_earlier`
+  (extraction jobs whose turns are extracted, waiting at step `finalize` or
+  `judge` for an earlier session's job to finish before they decide and apply).
+  The
   `pending`, `running` and `failed` arrays hold `JobView` objects, described
   under `Job API`.
 - `embedding` — the embedding engine: `model` (the installed model's id, or the
@@ -223,12 +233,29 @@ other route.
   (1 to 16 offers) and answers `{"step":{...}}`, or `{"step":null}` when no
   job is claimable. The step has `job`, `lease`, `job_type`, `step`
   (`extract`, `judge` or `correct`), `provider`, `timeout_secs`, `system` and
-  `prompt`.
+  `prompt`. A job's `step` in a `JobView` can also be `finalize`: its turns are
+  extracted and it decides and applies its findings, without a model call, once
+  no earlier session's job is in progress.
 - `POST /api/v1/jobs/{id}/result` takes `{"lease":"<lease>","output":"<model text>"}`
   and answers a `StepOutcome`. An output above 1 MiB fails the job, not the
   request.
 - `POST /api/v1/jobs/{id}/fail` takes `{"lease":"<lease>","error":"<message>"}`
   and answers a `StepOutcome`.
+- Both bodies may also carry, each optional and left out when unknown:
+  `usage` (`{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":300}`,
+  what the provider reported for this step; counted once per report on
+  extraction jobs), `answered` (`true` when the provider returned a 2xx response
+  whose body was read in full, even when its model output is then rejected;
+  `false` for any other status, a timeout, or a connection or read error) and,
+  on a failure only, `kind`:
+  `out_of_credit` (HTTP 402) or `truncated` (the answer hit the output limit).
+  An unknown `kind` is treated as an ordinary failure.
+- A failure with `kind` `out_of_credit` returns the job to `pending` without
+  counting a failure and pauses that provider for every worker (5, 10, 20, 40,
+  then 60 minutes); the `StepOutcome` message names the next try. A failure with
+  `kind` `truncated` on a multi-turn extract part returns the job to `pending`
+  at `extract` with the cursor unchanged, to redo those turns as smaller parts;
+  otherwise it is an ordinary failure.
 - `POST /api/v1/jobs/{id}/retry` re-queues a `failed` job and answers a
   `JobView`.
 - A result or failure with a lease the job no longer holds answers `409` with
@@ -239,7 +266,8 @@ other route.
   lease still records nothing.
 
 A `StepOutcome` is `{"job":12,"state":"done","step":"extract","message":"done: 2 findings (...)"}`;
-`state` is `pending`, `running`, `done` or `failed`.
+`state` is `pending`, `running`, `done` or `failed`; `step` can also be
+`finalize`.
 
 A `JobView` is:
 
