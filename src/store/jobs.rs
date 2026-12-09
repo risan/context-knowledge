@@ -366,7 +366,9 @@ fn inherited_class(
 /// Reads the session range only as far as the next part needs it: one turn
 /// while a piece is in progress, else whole turns while they fit the budget.
 /// Unless results are sent whole, tool results get `shown` (cut, or a
-/// left-out note), so the budget walk counts what is sent.
+/// left-out note), so the budget walk counts what is sent. A left-out result
+/// whose piece was in progress is shown as its note too, and whole turns
+/// follow it: the rest of its text is never sent (R8).
 fn load_claim_turns(
     conn: &Connection,
     session_seq: i64,
@@ -395,8 +397,13 @@ fn load_claim_turns(
     for row in rows {
         let mut turn = turn_from_row(row?)?;
         // A piece in progress finishes over the full text (R2), so it is
-        // never cut.
-        if tool_results != ToolResults::Whole && next_char == 0 {
+        // never cut; left out, it is replaced by its note (R8).
+        let shaped = match tool_results {
+            ToolResults::Whole => false,
+            ToolResults::Cut(_) => next_char == 0,
+            ToolResults::LeftOut => true,
+        };
+        if shaped {
             let call = match turns.last() {
                 Some(previous) => trim::class_after(Some((previous, previous_call)), &turn),
                 None => match inherited_class(conn, session_seq, &turn)? {
@@ -417,7 +424,7 @@ fn load_claim_turns(
             used += cost;
         }
         turns.push(turn);
-        if next_char > 0 {
+        if next_char > 0 && turns[0].shown.is_none() {
             break;
         }
     }
@@ -1298,6 +1305,14 @@ fn claim_attempt(
                 return Ok(ClaimAttempt::Again);
             }
 
+            // A left-out result in progress goes as one whole marker turn, so
+            // the report moves past it. The stored cursor stays: a lease that
+            // expires and is claimed again in another mode resumes the piece.
+            let next_char = if turns[0].shown.is_some() {
+                0
+            } else {
+                progress.next_char
+            };
             let prefix = match &offered {
                 Some(full) => {
                     let k = offered_prefix(
@@ -1305,7 +1320,7 @@ fn claim_attempt(
                         previous.as_deref(),
                         &titles,
                         &turns,
-                        progress.next_char,
+                        next_char,
                         max_input_chars,
                     );
                     let prefix = full[..k].to_vec();
@@ -1321,7 +1336,7 @@ fn claim_attempt(
                 &titles,
                 max_input_chars,
             );
-            let span = plan_part(&turns, progress.next_char, context.budget);
+            let span = plan_part(&turns, next_char, context.budget);
             let covered = covered_turns(&turns, &span);
             let prompt = extract_prompt(
                 &prompt_session,
@@ -10043,6 +10058,93 @@ mod tests {
                 left_out(48_000),
                 "g".repeat(1_000)
             ))
+        );
+    }
+
+    #[test]
+    fn left_out_piece_in_progress_moves_past_the_turn() {
+        let mut store = Store::open_in_memory().unwrap();
+        let result = "f".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&result), user("We ship on Mondays.")],
+        );
+        let settings = left_out_settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let job = pending_jobs(&store)[0].id;
+        edit_progress(&store, job, |progress| progress.next_char = 10_000);
+
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 32_000)]), at(T2)).unwrap();
+
+        let turns = prompt_turns(&step);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["turn"], json!(0));
+        assert_eq!(
+            turns[0]["text"],
+            json!("[ck: 50000 chars of tool output left out]")
+        );
+        assert!(turns[0]["piece"].is_null());
+        assert_eq!(turns[1]["turn"], json!(1));
+        assert_eq!(turns[1]["text"], json!("We ship on Mondays."));
+        assert!(!step.prompt.contains(&"f".repeat(10)));
+        let span = progress_at(&store, step.job).part.unwrap();
+        assert_eq!((span.first, span.end, span.chars), (0, 2, None));
+
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &extract_json("s", json!([])),
+            &settings,
+            at(T2),
+        );
+
+        assert_eq!(outcome.state, JobState::Done);
+        let summary = store
+            .session_summary(Harness::Claude, "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.through_turn, 2);
+        assert!(claim_at(&mut store, &settings, &offers(&[("fake", 32_000)]), at(T2)).is_none());
+    }
+
+    #[test]
+    fn left_out_mode_finishes_a_call_piece_in_progress() {
+        let mut store = Store::open_in_memory().unwrap();
+        let call = format!("Write {{\"content\":\"{}\"}}", "w".repeat(49_980));
+        assert_eq!(call.chars().count(), 50_000);
+        let result = "g".repeat(50_000);
+        seed_session(
+            &mut store,
+            Harness::Claude,
+            "s1",
+            None,
+            &[tool_at(&call), tool_at(&result)],
+        );
+        let settings = left_out_settings();
+        store.job_tick(&settings, at(T2)).unwrap();
+        let job = pending_jobs(&store)[0].id;
+        edit_progress(&store, job, |progress| progress.next_char = 10_000);
+
+        let steps = extract_steps(&mut store, &settings, &offers(&[("fake", 32_000)]));
+
+        let (pieces, rest): (Vec<_>, Vec<_>) = steps
+            .iter()
+            .partition(|step| prompt_turns(step)[0]["turn"] == json!(0));
+        assert!(pieces.len() > 1);
+        for step in &pieces {
+            assert_eq!(prompt_turns(step)[0]["piece"]["of_chars"], json!(50_000));
+        }
+        assert_eq!(pieces_by_turn(&steps).get(&0), Some(&(50_000, 50_000)));
+        assert_eq!(rest.len(), 1);
+        let turn = &prompt_turns(rest[0])[0];
+        assert_eq!(turn["turn"], json!(1));
+        assert!(turn["piece"].is_null());
+        assert_eq!(
+            turn["text"],
+            json!("[ck: 50000 chars of tool output left out]")
         );
     }
 
