@@ -369,23 +369,33 @@ impl JobHost for ServerHost {
     }
 }
 
-pub fn spawn_builtin_worker(
+/// Starts `slots` built-in worker threads that share the host and the stop
+/// flag; claims serialize on the store lock, model calls run in parallel.
+pub fn spawn_builtin_workers(
     host: Arc<ServerHost>,
     providers: Vec<crate::config::ProviderConfig>,
     poll: std::time::Duration,
+    slots: usize,
     stop: Arc<std::sync::atomic::AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let options = crate::worker::WorkerOptions {
-            follow: true,
-            poll,
-            job_dir: None,
-            checks: Vec::new(),
-            stop,
-        };
-        let mut report = |line: String| eprintln!("ck serve: {line}");
-        let _ = crate::worker::run_worker(host.as_ref(), &providers, &options, &mut report);
-    })
+) -> Vec<std::thread::JoinHandle<()>> {
+    (0..slots.max(1))
+        .map(|_| {
+            let host = Arc::clone(&host);
+            let providers = providers.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let options = crate::worker::WorkerOptions {
+                    follow: true,
+                    poll,
+                    job_dir: None,
+                    checks: Vec::new(),
+                    stop,
+                };
+                let mut report = |line: String| eprintln!("ck serve: {line}");
+                let _ = crate::worker::run_worker(host.as_ref(), &providers, &options, &mut report);
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1780,5 +1790,97 @@ mod tests {
         assert_eq!(error.body.error, "store_error");
         assert_eq!(failure_row(&path, job).0, "failed");
         assert_eq!(input_tokens(&path, job), 1000);
+    }
+
+    fn pending_store(path: &std::path::Path, sessions: usize) -> Store {
+        let mut store = Store::open(path).unwrap();
+        for index in 0..sessions {
+            seed_session(&mut store, &format!("s{index}"), &["we deploy on monday"]);
+        }
+        store
+            .job_tick(
+                &JobSettings {
+                    settle_minutes: 0,
+                    ..JobSettings::default()
+                },
+                at("2026-12-02T00:00:00Z"),
+            )
+            .unwrap();
+
+        store
+    }
+
+    #[test]
+    fn concurrent_slots_never_share_a_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let host = Arc::new(ServerHost {
+            store: Arc::new(std::sync::Mutex::new(pending_store(&path, 6))),
+            settings: Arc::new(JobSettings {
+                settle_minutes: 0,
+                ..JobSettings::default()
+            }),
+        });
+        let request = claim_request().0;
+
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let host = Arc::clone(&host);
+                let request = request.clone();
+                std::thread::spawn(move || host.claim(&request).unwrap().unwrap())
+            })
+            .collect();
+        let steps: Vec<crate::api::ClaimedStep> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+
+        let jobs: std::collections::BTreeSet<i64> = steps.iter().map(|step| step.job).collect();
+        assert_eq!(jobs.len(), 4);
+        for step in &steps {
+            let (state, lease, attempts, _) = job_row(&path, step.job);
+            assert_eq!(state, "running");
+            assert_eq!(lease.as_deref(), Some(step.lease.as_str()));
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
+    fn builtin_slots_stop_on_the_stop_flag() {
+        let host = Arc::new(ServerHost {
+            store: Arc::new(std::sync::Mutex::new(Store::open_in_memory().unwrap())),
+            settings: Arc::new(JobSettings::default()),
+        });
+        let provider = crate::config::ProviderConfig {
+            name: "fake".to_string(),
+            kind: crate::config::ProviderKind::Deepseek,
+            model: "deepseek-flash".to_string(),
+            base_url: Some("http://127.0.0.1:9".to_string()),
+            api_key: Some("sk-test-0123456789abcdefghij".to_string()),
+            json_mode: true,
+            max_output_tokens: None,
+            max_input_chars: 150_000,
+            command: None,
+            effort: None,
+            home: None,
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handles = spawn_builtin_workers(
+            host,
+            vec![provider],
+            Duration::from_millis(50),
+            3,
+            Arc::clone(&stop),
+        );
+        assert_eq!(handles.len(), 3);
+        std::thread::sleep(Duration::from_millis(100));
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !handles.iter().all(|handle| handle.is_finished()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(handles.iter().all(|handle| handle.is_finished()));
     }
 }

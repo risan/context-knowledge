@@ -660,3 +660,42 @@ fn builtin_worker_pauses_on_402() {
     assert!(claim["step"].is_null(), "{claim}");
     assert_eq!(fake.requests().len(), 1);
 }
+
+fn seed_numbered(server: &TestServer, count: usize) {
+    for index in 0..count {
+        let time = at(T1) + jiff::SignedDuration::from_mins(index as i64);
+        seed_session(
+            &mut server.store(),
+            Harness::Claude,
+            &format!("s{index}"),
+            Some("github.com/acme/widgets"),
+            &[(Author::User, Some(time), "PARALLEL-TURN nothing to keep")],
+        );
+    }
+}
+
+fn max_in_flight_with(workers: usize) -> usize {
+    let fake = FakeProvider::start();
+    fake.on("PARALLEL-TURN", &extract_json("Nothing to keep", json!([])));
+    fake.set_delay(std::time::Duration::from_secs(1));
+    let server =
+        TestServer::start_with_config(&deepseek_config(&fake, &format!("workers = {workers}\n")));
+    seed_numbered(&server, 8);
+    enqueue(&server);
+
+    wait_until(60, "every job done", || {
+        (1..=8).all(|id| job_state(&server, id) == Some(JobState::Done))
+    });
+
+    fake.max_in_flight()
+}
+
+#[test]
+fn builtin_worker_runs_four_steps_at_once() {
+    assert_eq!(max_in_flight_with(4), 4);
+}
+
+#[test]
+fn builtin_worker_with_one_slot_runs_one_step_at_a_time() {
+    assert_eq!(max_in_flight_with(1), 1);
+}

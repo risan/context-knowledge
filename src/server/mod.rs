@@ -316,8 +316,13 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
             store: Arc::clone(&state.store),
             settings: Arc::clone(&settings),
         });
-        let _worker =
-            jobs::spawn_builtin_worker(host, config.providers.clone(), poll, Arc::clone(&stop));
+        let _workers = jobs::spawn_builtin_workers(
+            host,
+            config.providers.clone(),
+            poll,
+            config.jobs.workers,
+            Arc::clone(&stop),
+        );
         worker_stop = Some(stop);
     }
 
