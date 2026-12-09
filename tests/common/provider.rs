@@ -50,6 +50,27 @@ pub fn seed_session(
         .expect("cannot seed the session");
 }
 
+/// Seeds a sub-agent session: one stored with the parent session `parent`.
+pub fn seed_child_session(
+    store: &mut Store,
+    harness: Harness,
+    id: &str,
+    parent: &str,
+    turns_in: &[(Author, Option<Timestamp>, &str)],
+) {
+    let started_at = turns_in
+        .first()
+        .and_then(|turn| turn.1)
+        .unwrap_or_else(ck::model::now);
+    let meta = SessionMeta {
+        parent: Some(parent.to_string()),
+        ..meta(harness, id, None, started_at)
+    };
+    store
+        .append_turns(TEST_DEVICE, &meta, 0, &turns(turns_in), ck::model::now())
+        .expect("cannot seed the sub-agent session");
+}
+
 pub fn append_session(
     store: &mut Store,
     harness: Harness,
