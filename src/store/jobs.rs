@@ -4043,6 +4043,30 @@ mod tests {
     }
 
     #[test]
+    fn unoffered_handle_does_not_fail_the_job() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (_record, job) = judge_case(&mut store);
+        let settings = settings();
+        let step = claim_at(&mut store, &settings, &offers(&[("fake", 150_000)]), at(T2)).unwrap();
+        assert_eq!(step.step, "judge");
+
+        let outcome = submit_at(
+            &mut store,
+            &step,
+            &judge_json(json!([decision_json(0, "same", Some("F0"))])),
+            &settings,
+            at(T2),
+        );
+
+        assert_eq!(outcome.state, JobState::Pending, "{}", outcome.message);
+        assert_eq!(outcome.step, "judge");
+        let row = job_row_of(&store, job);
+        assert_eq!(row.failures, 0);
+        assert_eq!(row.last_error, None);
+        assert_eq!(progress_at(&store, job).decided[0], None);
+    }
+
+    #[test]
     fn same_engine_state_keeps_decisions() {
         for use_semantic in [false, true] {
             let mut store = Store::open_in_memory().unwrap();
