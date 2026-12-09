@@ -745,6 +745,8 @@ mod tests {
                 Json(StepResult {
                     lease,
                     output: extract_output(1),
+                    usage: None,
+                    answered: None,
                 }),
             )
             .await
@@ -819,6 +821,8 @@ mod tests {
                 &StepResult {
                     lease,
                     output: extract_output(1),
+                    usage: None,
+                    answered: None,
                 },
             )
         });
@@ -1115,6 +1119,8 @@ mod tests {
         let result = StepResult {
             lease: lease.clone(),
             output: output.clone(),
+            usage: None,
+            answered: None,
         };
         let handler =
             tokio::spawn(
@@ -1143,7 +1149,12 @@ mod tests {
         let outcome = submit(
             State(handler_state),
             Path(job),
-            Json(StepResult { lease, output }),
+            Json(StepResult {
+                lease,
+                output,
+                usage: None,
+                answered: None,
+            }),
         )
         .await
         .unwrap();
@@ -1216,6 +1227,8 @@ mod tests {
             Json(StepResult {
                 lease: lease.clone(),
                 output: extract_output(1),
+                usage: None,
+                answered: None,
             }),
         )
         .await
@@ -1279,6 +1292,8 @@ mod tests {
             Json(StepResult {
                 lease: step.lease,
                 output: extract_output(1),
+                usage: None,
+                answered: None,
             }),
         )
         .await
@@ -1317,6 +1332,8 @@ mod tests {
             &StepResult {
                 lease: lease.clone(),
                 output: extract_output(1),
+                usage: None,
+                answered: None,
             },
         );
         let HostError::Failed(message) = result.unwrap_err() else {
@@ -1367,6 +1384,8 @@ mod tests {
                 &StepResult {
                     lease: step.lease,
                     output: extract_output(1),
+                    usage: None,
+                    answered: None,
                 },
             )
             .unwrap();
@@ -1413,6 +1432,8 @@ mod tests {
                 &StepResult {
                     lease: lease.clone(),
                     output: extract_output(1),
+                    usage: None,
+                    answered: None,
                 },
             );
             let after = model::now();
@@ -1447,6 +1468,8 @@ mod tests {
             &StepResult {
                 lease: claimed.lease,
                 output: extract_output(1),
+                usage: None,
+                answered: None,
             },
         );
         assert!(matches!(result, Err(HostError::Failed(_))));
@@ -1490,6 +1513,8 @@ mod tests {
                 &StepResult {
                     lease: claimed.lease,
                     output: extract_output(1),
+                    usage: None,
+                    answered: None,
                 },
             )
             .unwrap();
@@ -1550,6 +1575,8 @@ mod tests {
             Json(StepResult {
                 lease: "wrong lease".to_string(),
                 output: extract_output(1),
+                usage: None,
+                answered: None,
             }),
         )
         .await
@@ -1562,6 +1589,8 @@ mod tests {
             Json(StepResult {
                 lease: "wrong lease".to_string(),
                 output: extract_output(1),
+                usage: None,
+                answered: None,
             }),
         )
         .await
@@ -1596,6 +1625,8 @@ mod tests {
             Json(StepResult {
                 lease: lease.clone(),
                 output: extract_output(1),
+                usage: None,
+                answered: None,
             }),
         )
         .await

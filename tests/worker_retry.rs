@@ -5,7 +5,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ck::api::{ClaimRequest, ClaimedStep, JobState, StepFailure, StepOutcome, StepResult};
+use ck::api::{
+    ClaimRequest, ClaimedStep, FailureKind, JobState, StepFailure, StepOutcome, StepResult,
+    TokenUsage,
+};
 use ck::config::{ProviderConfig, ProviderKind};
 use ck::worker::{HostError, JobHost, WorkerOptions, run_worker};
 use common::provider::FakeProvider;
@@ -185,4 +188,133 @@ fn preparing_resends_the_gathered_evidence() {
     assert_eq!(outputs.len(), 2, "{reports:?}");
     assert_eq!(outputs[0], outputs[1]);
     assert!(outputs[0].contains("7878"), "{}", outputs[0]);
+}
+
+/// Hands out one scripted step per claim, setting the fake provider's raw
+/// answer for it first, and records every report.
+struct Recording<'a> {
+    fake: &'a FakeProvider,
+    script: Vec<(u16, String)>,
+    claims: AtomicUsize,
+    results: Mutex<Vec<StepResult>>,
+    failures: Mutex<Vec<StepFailure>>,
+}
+
+impl JobHost for Recording<'_> {
+    fn claim(&self, _request: &ClaimRequest) -> Result<Option<ClaimedStep>, HostError> {
+        let claim = self.claims.fetch_add(1, Ordering::SeqCst);
+        let Some(answer) = self.script.get(claim) else {
+            return Ok(None);
+        };
+        self.fake.set_status(Some(answer.clone()));
+
+        Ok(Some(ClaimedStep {
+            job: claim as i64 + 1,
+            lease: format!("lease-{claim}"),
+            job_type: "extraction".to_string(),
+            step: "extract".to_string(),
+            provider: "fake".to_string(),
+            timeout_secs: 30,
+            system: "system".to_string(),
+            prompt: "hello".to_string(),
+        }))
+    }
+
+    fn submit(&self, job: i64, result: &StepResult) -> Result<StepOutcome, HostError> {
+        self.results.lock().unwrap().push(result.clone());
+
+        Ok(StepOutcome {
+            job,
+            state: JobState::Done,
+            step: "extract".to_string(),
+            message: "done".to_string(),
+        })
+    }
+
+    fn fail(&self, job: i64, failure: &StepFailure) -> Result<StepOutcome, HostError> {
+        self.failures.lock().unwrap().push(failure.clone());
+
+        Ok(StepOutcome {
+            job,
+            state: JobState::Failed,
+            step: "extract".to_string(),
+            message: "failed".to_string(),
+        })
+    }
+}
+
+fn raw_answer(content: &str, finish_reason: &str) -> String {
+    serde_json::json!({
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 1000, "prompt_cache_hit_tokens": 600, "completion_tokens": 200},
+    })
+    .to_string()
+}
+
+#[test]
+fn worker_forwards_usage_kind_and_answered() {
+    let fake = FakeProvider::start();
+    let provider = ProviderConfig {
+        name: "fake".to_string(),
+        kind: ProviderKind::Deepseek,
+        model: "deepseek-flash".to_string(),
+        base_url: Some(fake.url()),
+        api_key: Some("sk-test-0123456789abcdefghij".to_string()),
+        json_mode: false,
+        max_output_tokens: None,
+        max_input_chars: 150_000,
+        command: None,
+        effort: None,
+        home: None,
+    };
+    let host = Recording {
+        fake: &fake,
+        script: vec![
+            (200, raw_answer("{}", "stop")),
+            (
+                402,
+                r#"{"error":{"message":"Insufficient Balance"}}"#.to_string(),
+            ),
+            (200, raw_answer("{\"summary\": \"cut", "length")),
+            (200, raw_answer(&"x".repeat(1_100_000), "stop")),
+        ],
+        claims: AtomicUsize::new(0),
+        results: Mutex::new(Vec::new()),
+        failures: Mutex::new(Vec::new()),
+    };
+    let options = WorkerOptions {
+        follow: false,
+        poll: Duration::from_millis(10),
+        job_dir: None,
+        checks: Vec::new(),
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+    let counts = Some(TokenUsage {
+        input_tokens: 1000,
+        cached_input_tokens: 600,
+        output_tokens: 200,
+    });
+
+    let summary = run_worker(&host, &[provider], &options, &mut |_| {}).unwrap();
+
+    assert_eq!(summary.steps, 4);
+    let results = host.results.lock().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].usage, counts);
+    assert_eq!(results[0].answered, Some(true));
+    let failures = host.failures.lock().unwrap();
+    assert_eq!(failures.len(), 3);
+    assert_eq!(failures[0].kind, Some(FailureKind::OutOfCredit));
+    assert_eq!(failures[0].answered, Some(false));
+    assert_eq!(failures[1].kind, Some(FailureKind::Truncated));
+    assert_eq!(failures[1].usage, counts);
+    assert_eq!(failures[1].answered, Some(true));
+    assert!(
+        failures[2].error.contains("larger than 1 MiB"),
+        "{}",
+        failures[2].error
+    );
+    assert_eq!(failures[2].usage, counts);
+    assert_eq!(failures[2].answered, Some(true));
+    assert_eq!(failures[2].kind, None);
 }

@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::api::ClaimedStep;
+use crate::api::{ClaimedStep, FailureKind, TokenUsage};
 use crate::config::{ProviderConfig, ProviderKind};
+use crate::providers::ProviderReply;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
@@ -19,15 +20,40 @@ fn error_message(status: u16, text: &str) -> String {
     format!("HTTP {status}: {message}")
 }
 
-pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> Result<String, String> {
-    let base_url = provider
-        .base_url
-        .as_deref()
-        .ok_or_else(|| "no base_url configured".to_string())?;
-    let api_key = provider
-        .api_key
-        .as_deref()
-        .ok_or_else(|| "no api_key configured".to_string())?;
+/// Prompt and output token counts of a chat completion body; `None` without
+/// a `usage` object.
+fn usage_of(value: &Value) -> Option<TokenUsage> {
+    let usage = value.get("usage").filter(|usage| usage.is_object())?;
+    let count = |value: &Value| value.as_u64().unwrap_or(0);
+    let cached = usage
+        .get("prompt_cache_hit_tokens")
+        .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
+        .map(count)
+        .unwrap_or(0);
+
+    Some(TokenUsage {
+        input_tokens: count(&usage["prompt_tokens"]),
+        cached_input_tokens: cached,
+        output_tokens: count(&usage["completion_tokens"]),
+    })
+}
+
+fn failed(error: String) -> ProviderReply {
+    ProviderReply {
+        result: Err(error),
+        usage: None,
+        answered: Some(false),
+        kind: None,
+    }
+}
+
+pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> ProviderReply {
+    let Some(base_url) = provider.base_url.as_deref() else {
+        return failed("no base_url configured".to_string());
+    };
+    let Some(api_key) = provider.api_key.as_deref() else {
+        return failed("no api_key configured".to_string());
+    };
     let url = format!("{base_url}/chat/completions");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(CONNECT_TIMEOUT))
@@ -68,46 +94,72 @@ pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> Result<String, Stri
     let mut response = match result {
         Ok(response) => response,
         Err(ureq::Error::Timeout(_)) => {
-            return Err(format!("timed out after {} s", step.timeout_secs));
+            return failed(format!("timed out after {} s", step.timeout_secs));
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return failed(error.to_string()),
     };
     let status = response.status().as_u16();
-    let text = response
+    let text = match response
         .body_mut()
         .with_config()
         .limit(RESPONSE_LIMIT + 1)
         .read_to_string()
-        .map_err(|error| {
-            if error.to_string().contains("larger than request limit") {
-                "response larger than 8 MiB".to_string()
-            } else {
-                error.to_string()
-            }
-        })?;
+    {
+        Ok(text) => text,
+        Err(error) if error.to_string().contains("larger than request limit") => {
+            return failed("response larger than 8 MiB".to_string());
+        }
+        Err(error) => return failed(error.to_string()),
+    };
     if text.len() as u64 > RESPONSE_LIMIT {
-        return Err("response larger than 8 MiB".to_string());
+        return failed("response larger than 8 MiB".to_string());
     }
     if !(200..300).contains(&status) {
-        return Err(error_message(status, &text));
+        let mut reply = failed(error_message(status, &text));
+        if status == 402 {
+            reply.kind = Some(FailureKind::OutOfCredit);
+        }
+
+        return reply;
     }
 
-    let value: Value =
-        serde_json::from_str(&text).map_err(|error| format!("response is not JSON: {error}"))?;
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            return ProviderReply {
+                result: Err(format!("response is not JSON: {error}")),
+                usage: None,
+                answered: Some(true),
+                kind: None,
+            };
+        }
+    };
+    let mut reply = ProviderReply {
+        result: Err(String::new()),
+        usage: usage_of(&value),
+        answered: Some(true),
+        kind: None,
+    };
     let choice = &value["choices"][0];
     match choice["finish_reason"].as_str() {
         Some("insufficient_system_resource") => {
-            return Err("provider interrupted the answer".to_string());
+            reply.result = Err("provider interrupted the answer".to_string());
+
+            return reply;
         }
         Some("length") => {
-            return Err("output truncated (finish_reason length)".to_string());
+            reply.result = Err("output truncated (finish_reason length)".to_string());
+            reply.kind = Some(FailureKind::Truncated);
+
+            return reply;
         }
         _ => {}
     }
-    let content = choice["message"]["content"]
+    reply.result = choice["message"]["content"]
         .as_str()
         .filter(|content| !content.trim().is_empty())
-        .ok_or_else(|| "empty response".to_string())?;
+        .map(str::to_string)
+        .ok_or_else(|| "empty response".to_string());
 
-    Ok(content.to_string())
+    reply
 }

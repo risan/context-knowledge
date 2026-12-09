@@ -754,6 +754,8 @@ pub fn run(
                         let step_result = StepResult {
                             lease: claimed_step.lease,
                             output,
+                            usage: None,
+                            answered: None,
                         };
                         let result = resend_while_preparing(&stop, || {
                             client.submit_step(claimed_step.job, &step_result)
