@@ -99,6 +99,15 @@ pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> ProviderReply {
         Err(error) => return failed(error.to_string()),
     };
     let status = response.status().as_u16();
+    // The status alone says out of credit, even when the body cannot be read.
+    let not_answered = |error: String| {
+        let mut reply = failed(error);
+        if status == 402 {
+            reply.kind = Some(FailureKind::OutOfCredit);
+        }
+
+        reply
+    };
     let text = match response
         .body_mut()
         .with_config()
@@ -107,20 +116,15 @@ pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> ProviderReply {
     {
         Ok(text) => text,
         Err(error) if error.to_string().contains("larger than request limit") => {
-            return failed("response larger than 8 MiB".to_string());
+            return not_answered("response larger than 8 MiB".to_string());
         }
-        Err(error) => return failed(error.to_string()),
+        Err(error) => return not_answered(error.to_string()),
     };
     if text.len() as u64 > RESPONSE_LIMIT {
-        return failed("response larger than 8 MiB".to_string());
+        return not_answered("response larger than 8 MiB".to_string());
     }
     if !(200..300).contains(&status) {
-        let mut reply = failed(error_message(status, &text));
-        if status == 402 {
-            reply.kind = Some(FailureKind::OutOfCredit);
-        }
-
-        return reply;
+        return not_answered(error_message(status, &text));
     }
 
     let value: Value = match serde_json::from_str(&text) {

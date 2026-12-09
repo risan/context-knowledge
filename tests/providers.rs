@@ -729,6 +729,20 @@ fn http_402_is_out_of_credit() {
 }
 
 #[test]
+fn http_402_with_an_unreadable_body_is_still_out_of_credit() {
+    let fake = FakeProvider::start();
+    fake.set_status(Some((402, "x".repeat(9 * 1024 * 1024))));
+    let provider = http_provider(ProviderKind::Deepseek, &fake);
+
+    let reply = run_step(&provider, &step(), None);
+
+    let error = reply.result.unwrap_err();
+    assert!(error.contains("larger than 8 MiB"), "{error}");
+    assert_eq!(reply.kind, Some(FailureKind::OutOfCredit));
+    assert_eq!(reply.answered, Some(false));
+}
+
+#[test]
 fn timeout_is_not_answered() {
     let fake = FakeProvider::start();
     fake.on("system text", "late");
