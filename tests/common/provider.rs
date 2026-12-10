@@ -386,6 +386,9 @@ pub struct StubCli {
     kind: String,
 }
 
+/// The conversation id an agy stub's answer names.
+pub const AGY_CONVERSATION: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+
 const STUB_SCRIPT: &str = r#"#!/bin/sh
 d="__STATE__"
 n=0
@@ -397,11 +400,12 @@ pwd > "$d/cwd.$n"
 env > "$d/env.$n"
 echo $$ > "$d/pid.$n"
 cat > "$d/stdin.$n"
+if [ -d .agents/agents ]; then cat .agents/agents/*.md > "$d/agent.$n"; fi
 if [ -f "$d/stderr" ]; then cat "$d/stderr" >&2; fi
 if [ -f "$d/sleep" ]; then exec sleep "$(cat "$d/sleep")"; fi
 if [ -f "$d/bgsleep" ]; then sleep "$(cat "$d/bgsleep")" & echo $! > "$d/bgpid.$n"; exit 0; fi
 if [ -f "$d/out.$n" ]; then out="$d/out.$n"; else out="$d/out.default"; fi
-if [ "__KIND__" = "claude" ]; then
+if [ "__KIND__" = "claude" ] || [ "__KIND__" = "agy" ]; then
   if [ -f "$out" ]; then cat "$out"; fi
 else
   prev=""
@@ -444,16 +448,28 @@ impl StubCli {
     }
 
     fn envelope(&self, content: &str) -> String {
-        if self.kind == "claude" {
-            json!({
+        match self.kind.as_str() {
+            "claude" => json!({
                 "type": "result",
                 "subtype": "success",
                 "is_error": false,
                 "result": content,
             })
-            .to_string()
-        } else {
-            content.to_string()
+            .to_string(),
+            // agy's stream-json output: init, the answer's deltas, then result.
+            "agy" => [
+                json!({"event": "init", "conversation_id": AGY_CONVERSATION,
+                       "init": {"agent": "ck-step", "tools": [], "permission_mode": "strict"}}),
+                json!({"event": "step_update", "step_update": {
+                       "conversation_id": AGY_CONVERSATION, "step_index": 1, "state": "DONE",
+                       "step_type": "agent_response", "text_delta": content}}),
+                json!({"event": "result", "result": {
+                       "conversation_id": AGY_CONVERSATION, "status": "SUCCESS",
+                       "response": content, "num_turns": 1}}),
+            ]
+            .map(|event| format!("{event}\n"))
+            .concat(),
+            _ => content.to_string(),
         }
     }
 
@@ -517,6 +533,11 @@ impl StubCli {
 
     pub fn stdin(&self, call: usize) -> String {
         self.read(&format!("stdin.{call}"))
+    }
+
+    /// The agent files in the run's `.agents/agents`, as the call saw them.
+    pub fn agent(&self, call: usize) -> String {
+        self.read(&format!("agent.{call}"))
     }
 
     pub fn bgpid(&self, call: usize) -> u32 {

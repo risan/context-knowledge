@@ -537,7 +537,7 @@ fn capped_sum(total: u64, more: u64) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
-    /// The provider answered HTTP 402.
+    /// The provider is out of credit: HTTP 402, or a CLI usage-limit message.
     OutOfCredit,
     /// The provider cut the answer at its output limit.
     Truncated,
@@ -758,7 +758,7 @@ pub struct FindingCounts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderPauseView {
     pub provider: String,
-    /// `out_of_credit`: the provider answered HTTP 402.
+    /// `out_of_credit`: the provider is out of credit (HTTP 402) or at a CLI usage limit.
     pub reason: String,
     pub since: Timestamp,
     pub next_try_at: Timestamp,

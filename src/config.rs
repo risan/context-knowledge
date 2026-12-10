@@ -1438,6 +1438,8 @@ pub enum ProviderKind {
     Anthropic,
     Claude,
     Codex,
+    /// Google Antigravity CLI (`agy`).
+    Agy,
 }
 
 impl ProviderKind {
@@ -1448,11 +1450,15 @@ impl ProviderKind {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Claude => "claude",
             ProviderKind::Codex => "codex",
+            ProviderKind::Agy => "agy",
         }
     }
 
     pub fn is_cli(&self) -> bool {
-        matches!(self, ProviderKind::Claude | ProviderKind::Codex)
+        matches!(
+            self,
+            ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Agy
+        )
     }
 
     fn default_base_url(&self) -> Option<&'static str> {
@@ -1460,7 +1466,7 @@ impl ProviderKind {
             ProviderKind::Deepseek => Some("https://api.deepseek.com"),
             ProviderKind::OpencodeGo => Some("https://opencode.ai/inference/go/openai/v1"),
             ProviderKind::Anthropic => Some("https://api.anthropic.com/v1"),
-            ProviderKind::Claude | ProviderKind::Codex => None,
+            ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Agy => None,
         }
     }
 
@@ -1471,6 +1477,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "claude-sonnet-5-5",
             ProviderKind::Claude => "sonnet",
             ProviderKind::Codex => "gpt-6-luna",
+            ProviderKind::Agy => "gemini-4-neon-medium",
         }
     }
 }
@@ -1695,7 +1702,7 @@ fn build_provider(
     if raw.kind.is_cli() {
         if !allow_cli {
             return Err(format!(
-                "provider {name}: claude and codex run in ck worker on a client"
+                "provider {name}: claude, codex and agy run in ck worker on a client"
             ));
         }
         for (present, field) in [
@@ -2203,6 +2210,31 @@ mod provider_tests {
         )
         .unwrap_err();
         assert!(relative.contains("absolute"), "{relative}");
+    }
+
+    #[test]
+    fn agy_kind_takes_command_and_effort_but_no_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let providers = client(
+            temp.path(),
+            "[providers.agy]\nkind = \"agy\"\ncommand = \"/opt/agy\"\neffort = \"high\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(providers[0].kind, ProviderKind::Agy);
+        assert_eq!(providers[0].model, "gemini-4-neon-medium");
+        assert_eq!(providers[0].command.as_deref(), Some("/opt/agy"));
+        assert_eq!(providers[0].effort.as_deref(), Some("high"));
+
+        let error = client(
+            temp.path(),
+            "[providers.agy]\nkind = \"agy\"\nhome = \"/home/me/agy\"\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("home is only allowed for codex"), "{error}");
+
+        let error = server(temp.path(), "[providers.agy]\nkind = \"agy\"\n").unwrap_err();
+        assert!(error.contains("ck worker"), "{error}");
     }
 
     #[test]

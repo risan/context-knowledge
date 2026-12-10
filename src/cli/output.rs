@@ -406,7 +406,7 @@ pub fn jobs_text(status: &JobsStatus) -> String {
     }
     for pause in &status.paused_providers {
         text.push_str(&format!(
-            "provider {} paused: out of credit (HTTP 402); next try at {}\n",
+            "provider {} paused: out of credit or usage limit; next try at {}\n",
             pause.provider, pause.next_try_at
         ));
     }
@@ -1227,7 +1227,7 @@ mod tests {
         assert!(
             text.ends_with(
                 "tokens: 0 input (0 cached), 0 output\n\
-                 provider fake paused: out of credit (HTTP 402); next try at 2026-12-09T10:05:00Z\n"
+                 provider fake paused: out of credit or usage limit; next try at 2026-12-09T10:05:00Z\n"
             ),
             "{text}"
         );

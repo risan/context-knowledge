@@ -467,7 +467,7 @@ findings: 7 accepted, 1 rejected (quote not found), 0 invalid
 tokens: 182340 input (40960 cached), 9120 output
 waiting for an earlier session: 1 jobs
 skipped sub-agent sessions: 12 jobs
-provider deepseek paused: out of credit (HTTP 402); next try at 2026-12-08T10:10:00Z
+provider deepseek paused: out of credit or usage limit; next try at 2026-12-08T10:10:00Z
   running 4 extraction claude ses_1 extract on @server (deepseek)
   pending 5 extraction codex ses_2 finalize since 2026-12-08T10:00:00Z (provider deepseek)
 ```
@@ -495,12 +495,13 @@ and pause lines appear only when they apply.
   in progress, so results land in session order; until then it waits at step
   `finalize` (or `judge`) holding no lease, counted on the waiting line. A
   failed job stops holding back later ones.
-- A provider that answers HTTP 402 (out of credit), or an `anthropic` provider
-  whose HTTP 400 says its usage limit or credit balance ran out, is paused for
-  the whole server: no step is offered to it for 5 minutes, then 10, 20, 40 and 60 after
-  each further 402. The job goes back to `pending` without counting a failure,
-  and the first answer after a wait ends the pause. Pauses are kept in memory
-  only; a restart clears them.
+- A provider that answers HTTP 402 (out of credit), an `anthropic` provider
+  whose HTTP 400 says its usage limit or credit balance ran out, or a CLI
+  provider whose run says its subscription's usage limit, quota or credit ran
+  out, is paused for the whole server: no step is offered to it for 5 minutes,
+  then 10, 20, 40 and 60 after each further one. The job goes back to `pending`
+  without counting a failure, and the first answer after a wait ends the
+  pause. Pauses are kept in memory only; a restart clears them.
 - An extract answer with more than 50 findings, or one cut off at the output
   limit (`finish_reason` `length`), is redone as smaller parts over the same
   turns, so no findings are dropped; a one-turn part that still overflows keeps
@@ -527,13 +528,13 @@ and pause lines appear only when they apply.
 ## Providers
 
 A provider is one way to run a step: an OpenAI-compatible HTTP endpoint or a
-locally installed `claude` or `codex` CLI in headless mode. The server's
+locally installed `claude`, `codex` or `agy` CLI in headless mode. The server's
 `~/.config/ck/server.toml` holds the built-in worker's HTTP providers and the
 job settings:
 
 ```toml
 [providers.deepseek]
-kind = "deepseek"                 # deepseek | opencode-go | anthropic (server); plus claude | codex (client)
+kind = "deepseek"                 # deepseek | opencode-go | anthropic (server); plus claude | codex | agy (client)
 api_key = "sk-..."
 # model = "deepseek-flash"        # defaults per kind, below
 # base_url = "https://api.deepseek.com"
@@ -590,6 +591,8 @@ kind = "claude"                   # model "sonnet"; optional command, effort
 [providers.codex]
 kind = "codex"                    # model "gpt-6-luna"; optional command, effort
 home = "/home/me/.local/share/ck/codex-home"   # required; see Workers
+[providers.agy]
+kind = "agy"                      # model "gemini-4-neon-medium"; optional command, effort
 
 [checks]
 repos = ["/home/me/src/api"]      # checkouts a repo check may read
@@ -612,6 +615,7 @@ Defaults per kind:
 | `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-5-5` | off (refused) |
 | `claude` | — | `sonnet` | — |
 | `codex` | — | `gpt-6-luna` | — |
+| `agy` | — | `gemini-4-neon-medium` | — |
 
 - `[jobs] extraction = "<name>"` routes every extraction job to that provider;
   an unrouted type goes to any worker, which uses its first provider in name
@@ -632,7 +636,7 @@ Defaults per kind:
   config error), is limited to 8 KiB as JSON and 8 nested levels, and takes
   strings, numbers, booleans, arrays and tables. A field it sets
   replaces ck's own of the same name, such as `max_tokens` or
-  `response_format`. It is not allowed for `claude` or `codex`. Example only:
+  `response_format`. It is not allowed for a CLI provider. Example only:
   switching off a model's thinking mode depends on the provider's API, and ck
   has not tested this against a live provider; check the provider's
   documentation for the field name:
@@ -715,12 +719,36 @@ systemctl --user enable --now ck-worker.service
 
   ck checks the home before every run and at `ck worker` start, and refuses to
   run otherwise.
+- `agy` runs as an agent ck writes into the step directory
+  (`.agents/agents/ck-step.md`): no tools, and with `inheritCustomizations:
+  false` none of the rules (`~/.gemini/config/AGENTS.md`), skills, MCP servers,
+  plugins or subagents of your agy setup. `--settings` also denies every
+  command, file, URL and MCP permission under `toolPermission` `strict`, with
+  no access outside the step directory, and ck adds `--sandbox` and
+  `--disable-slash-commands`. agy still loads `~/.gemini/config/hooks.json`.
+  agy has no system prompt option, so the system text goes before the prompt
+  in one `--input-format stream-json` message on stdin; a prompt argument would
+  stop at Linux's 128 KiB limit for one argument. agy saves every run as a
+  conversation; ck deletes the step's conversation afterwards
+  (`agy conversations clean` and its transcripts under
+  `~/.gemini/antigravity-cli/brain`). One left by a killed run has the step
+  directory as its workspace, so collection skips it. `home` is not allowed:
+  agy reads no config-directory variable. `effort` becomes `--effort`; most agy
+  model ids already name their effort (`gemini-4-neon-medium`), and agy refuses
+  an effort the model does not offer.
+- A CLI run that says a usage limit, quota or credit ran out pauses the
+  provider like an HTTP 402: claude's error result (`You've hit your weekly
+  limit · resets ...`), the last `ERROR:` line codex prints (`You've hit your
+  usage limit ...`; the prompt codex echoes to stderr before it is not read),
+  or agy's result error (`You've reached your weekly quota limit ...`,
+  `5-hour usage limit reached`). Any other error fails the step as before.
 - A `ck worker` older than the server still works, but reports no token
   counts and no out-of-credit or truncation kind: its HTTP 402 is an ordinary
   failure with the usual retries. Upgrade it to get the pause and the counts.
-- These flags were probed on `claude` 2.1.337 and `codex` 0.174.0. A CLI
-  version that drops or renames one fails the step with the CLI's error; the
-  job is then `failed` and visible in `ck status`.
+- These flags were probed on `claude` 2.1.337, `codex` 0.174.0 and `agy`
+  1.5.28, and the usage-limit texts on `claude` 2.1.341, `codex` 0.175.0 and
+  `agy` 1.5.28. A CLI version that drops or renames one fails the step with the
+  CLI's error; the job is then `failed` and visible in `ck status`.
 
 ## Upgrading
 

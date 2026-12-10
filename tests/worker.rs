@@ -665,7 +665,7 @@ fn builtin_worker_pauses_on_402() {
     let text = server.ck(server.root(), &["status"]);
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(
-        text.contains("provider fake paused: out of credit (HTTP 402); next try at"),
+        text.contains("provider fake paused: out of credit or usage limit; next try at"),
         "{text}"
     );
     let (status, claim) = server.api(

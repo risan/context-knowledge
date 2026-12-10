@@ -1983,7 +1983,7 @@ impl Store {
         self.fail_report(job, &failure, settings, now)
     }
 
-    /// Records a failed step. Out of credit (HTTP 402) is not the job's
+    /// Records a failed step. Out of credit (HTTP 402 or a CLI usage limit) is not the job's
     /// failure: the job goes back to the queue as it was and the provider
     /// pauses for every claim.
     pub fn fail_report(
@@ -2055,7 +2055,7 @@ impl Store {
             state: JobState::Pending,
             step: row.step.clone(),
             message: format!(
-                "provider {provider} is out of credit (HTTP 402); next try at {next_try}"
+                "provider {provider} is out of credit or at its usage limit; next try at {next_try}"
             ),
         })
     }

@@ -5938,7 +5938,9 @@ fn assert_out_of_credit_keeps_the_job(store: &mut Store, step: &ClaimedStep) {
     assert_eq!(outcome.state, JobState::Pending);
     assert_eq!(outcome.step, before.step);
     assert!(
-        outcome.message.contains("out of credit (HTTP 402)"),
+        outcome
+            .message
+            .contains("out of credit or at its usage limit"),
         "{}",
         outcome.message
     );

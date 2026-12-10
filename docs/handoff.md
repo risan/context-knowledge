@@ -54,7 +54,7 @@ ck collect (timer, 15 min)  ─upload─▶    sessions + turns (SQLite)
   reads harness session files              │ job_tick: settled session → extraction job
   privacy filter, touched repos            ▼
                                          jobs queue ◀─claim/report─ built-in workers ([jobs] workers)
-ck worker (optional, remote) ─claim──▶     │                         or remote `ck worker` (claude/codex CLI)
+ck worker (optional, remote) ─claim──▶     │                         or remote `ck worker` (claude/codex/agy CLI)
                                            ▼
                             extract (per part) → judge vs existing records → decide → final_check → apply
                                            ▼
@@ -65,8 +65,9 @@ schedules                                 consolidation (daily), Markdown export
 ```
 
 - One binary is server, client CLI and worker. Providers: OpenAI-compatible APIs
-  on the server (DeepSeek in use) or local Claude Code / Codex CLIs on a client
-  worker. LLM jobs only get the inputs ck gives them; repo checks only read.
+  on the server (DeepSeek in use) or local Claude Code / Codex / Antigravity
+  (`agy`) CLIs on a client worker. LLM jobs only get the inputs ck gives them;
+  repo checks only read.
 - Sessions started by ck's own jobs are never collected (job directory
   exclusion), or ck would extract its own extraction.
 
@@ -117,6 +118,17 @@ schedules                                 consolidation (daily), Markdown export
 - **Secrets.** `~/.config/ck/server.toml` holds provider credentials; the owner
   password hash lives in the database. Never print either. `[jobs]` uses
   `deny_unknown_fields`: a new key breaks an older binary.
+- **CLI steps get no tools and no instructions.** Each CLI's default setup
+  brings the owner's global rules (which hold ck's own setup block) and its
+  tools, so every CLI kind is started to refuse both: claude by flags, codex by
+  a separate `CODEX_HOME`, agy by the `ck-step` agent written into the step
+  directory (agy's default agent costs ~15k input tokens of rules and tool
+  schemas, the `ck-step` agent ~600) plus deny-all `--settings`.
+- **Out of credit from CLI text.** A usage-limit error returns the job to
+  `pending` without a failure and pauses the provider, so a false match retries
+  the job forever. Match only the CLI's own error: claude's error result,
+  codex's last stderr line (codex echoes the prompt to stderr first), agy's
+  result `error`. Never the answer or anything that can hold the prompt.
 
 ## The owner's live setup (2026-12-10)
 
@@ -178,7 +190,9 @@ schedules                                 consolidation (daily), Markdown export
 - **Skipped sub-agent sessions** keep their turns forever (~239M chars).
 - Never done on real hardware: `ck search` p95 over the LAN on the server host
   (AC18), the owner's browser check over Tailscale, smoke runs with
-  `opencode-go` and the `codex` CLI provider.
+  `opencode-go` and the `codex` CLI provider. The `agy` provider was smoke-run
+  through `run_step` on 2026-12-11 (a small and a 215 KB prompt) but has not
+  run live jobs.
 - Small known issues: the shell lexer reads paths in heredoc patch bodies;
   `tests/providers.rs descendant_holding_stdin_is_stopped_after_the_answer` is
   flaky under load.

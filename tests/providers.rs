@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use ck::api::{ClaimedStep, FailureKind, TokenUsage};
 use ck::config::{ProviderConfig, ProviderKind};
 use ck::providers::run_step;
-use common::provider::{FakeProvider, StubCli};
+use common::provider::{AGY_CONVERSATION, FakeProvider, StubCli};
 use serde_json::json;
 
 const KEY: &str = "sk-test-0123456789abcdefghij";
@@ -246,7 +246,8 @@ fn stub_is_the_program_that_runs() {
     assert!(!stub.argv(1).is_empty());
     let reply = run_step(&provider, &step(), Some(&home.path().join("jobs")));
     assert_eq!(reply.usage, None);
-    assert_eq!(reply.answered, None);
+    // A CLI's answer ends an out-of-credit pause, as a full HTTP answer does.
+    assert_eq!(reply.answered, Some(true));
     assert_eq!(reply.kind, None);
 }
 
@@ -393,6 +394,200 @@ fn codex_refuses_a_home_that_gives_instructions() {
         assert!(error.contains(expected), "{error}");
     }
     assert_eq!(stub.calls(), 0);
+}
+
+#[test]
+fn agy_runs_a_tool_less_agent_with_the_prompt_on_stdin() {
+    let home = tempfile::tempdir().unwrap();
+    let stub = StubCli::install(&home.path().join("bin"), "agy");
+    stub.respond("agy answer\n");
+    let mut provider = cli_provider(ProviderKind::Agy, &stub, None);
+    provider.model = "gemini-4-neon-medium".to_string();
+    provider.effort = Some("high".to_string());
+    let job_dir = home.path().join("jobs");
+    // Larger than Linux's 128 KiB cap on one argv string.
+    let prompt = "p".repeat(300 * 1024);
+    let step = ClaimedStep {
+        prompt: prompt.clone(),
+        ..step()
+    };
+
+    let reply = run_step(&provider, &step, Some(&job_dir));
+
+    assert_eq!(reply.result.unwrap(), "agy answer");
+    assert_eq!(reply.answered, Some(true));
+    let argv = stub.argv(1);
+    assert_eq!(
+        &argv[..7],
+        &[
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+            "--agent",
+            "ck-step",
+            "--settings",
+        ]
+    );
+    let settings: serde_json::Value = serde_json::from_str(&argv[7]).unwrap();
+    assert_eq!(settings["toolPermission"], "strict");
+    assert_eq!(settings["allowNonWorkspaceAccess"], false);
+    let deny = settings["permissions"]["deny"].as_array().unwrap();
+    for rule in ["command(*)", "read_file(*)", "write_file(*)", "mcp(*)"] {
+        assert!(deny.iter().any(|denied| denied == rule), "{rule}");
+    }
+    assert_eq!(
+        &argv[8..],
+        &[
+            "--sandbox",
+            "--disable-slash-commands",
+            "--model",
+            "gemini-4-neon-medium",
+            "--effort",
+            "high",
+        ]
+    );
+    let input = stub.stdin(1);
+    assert_eq!(input.lines().count(), 1);
+    let message: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert_eq!(message["event"], "user");
+    assert_eq!(
+        message["message"]["content"],
+        format!("system text\n\n{prompt}")
+    );
+    let agent = stub.agent(1);
+    assert!(agent.contains("name: ck-step"), "{agent}");
+    assert!(agent.contains("tools: []"), "{agent}");
+    assert!(agent.contains("inheritCustomizations: false"), "{agent}");
+    let cwd = PathBuf::from(stub.cwd(1));
+    assert!(cwd.starts_with(&job_dir), "{}", cwd.display());
+    assert!(!cwd.exists(), "the step directory must be removed");
+    // The conversation agy saved for the step is deleted afterwards.
+    assert_eq!(stub.calls(), 2);
+    assert_eq!(
+        stub.argv(2),
+        ["conversations", "clean", "--yes", AGY_CONVERSATION]
+    );
+}
+
+fn agy_error(error: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"event": "result", "result": {"conversation_id": AGY_CONVERSATION,
+               "status": "ERROR", "response": "", "error": error, "finished_reason": "error"}})
+    )
+}
+
+#[test]
+fn agy_spent_quota_is_out_of_credit_but_another_error_is_not() {
+    let home = tempfile::tempdir().unwrap();
+    let stub = StubCli::install(&home.path().join("bin"), "agy");
+    stub.set_exit(3);
+    let provider = cli_provider(ProviderKind::Agy, &stub, None);
+    for (error, kind) in [
+        (
+            "You've reached your weekly quota limit. Resets in 2d 4h.",
+            Some(FailureKind::OutOfCredit),
+        ),
+        (
+            "agent executor error: You have exhausted your quota on this model.",
+            Some(FailureKind::OutOfCredit),
+        ),
+        ("5-hour usage limit reached", Some(FailureKind::OutOfCredit)),
+        (
+            "agent executor error: A response attempt was blocked by content safety filters",
+            None,
+        ),
+    ] {
+        stub.respond_raw(&agy_error(error));
+
+        let reply = run_step(&provider, &step(), Some(&home.path().join("jobs")));
+
+        let message = reply.result.unwrap_err();
+        assert!(message.contains(&format!("agy: {error}")), "{message}");
+        assert_eq!(reply.kind, kind, "{error}");
+    }
+
+    stub.respond_raw("");
+    let error = run_step(&provider, &step(), Some(&home.path().join("jobs")))
+        .result
+        .unwrap_err();
+    assert!(error.contains("exited with"), "{error}");
+}
+
+#[test]
+fn claude_spent_limit_is_out_of_credit_but_another_error_is_not() {
+    let home = tempfile::tempdir().unwrap();
+    let stub = StubCli::install(&home.path().join("bin"), "claude");
+    let provider = cli_provider(ProviderKind::Claude, &stub, None);
+    for (result, kind) in [
+        (
+            "You've hit your weekly limit · resets Dec 6, 4pm (Asia/Jakarta)",
+            Some(FailureKind::OutOfCredit),
+        ),
+        (
+            "You've hit your limit · resets 3am (Asia/Jakarta)",
+            Some(FailureKind::OutOfCredit),
+        ),
+        (
+            "Claude AI usage limit reached|1796547600",
+            Some(FailureKind::OutOfCredit),
+        ),
+        ("API Error: 500 Internal server error", None),
+    ] {
+        stub.respond_raw(
+            &json!({"type": "result", "subtype": "success", "is_error": true, "result": result})
+                .to_string(),
+        );
+        stub.set_exit(1);
+
+        let reply = run_step(&provider, &step(), Some(&home.path().join("jobs")));
+
+        let error = reply.result.unwrap_err();
+        assert!(error.contains(&format!("claude: {result}")), "{error}");
+        assert_eq!(reply.kind, kind, "{result}");
+    }
+
+    // An answer that quotes the phrase is an answer.
+    stub.respond("{\"summary\": \"You've hit your weekly limit · resets 3am\"}");
+    stub.set_exit(0);
+    let reply = run_step(&provider, &step(), Some(&home.path().join("jobs")));
+    assert!(reply.result.is_ok());
+    assert_eq!(reply.kind, None);
+}
+
+#[test]
+fn codex_spent_limit_is_read_from_its_last_error_line_only() {
+    let home = tempfile::tempdir().unwrap();
+    let codex_home = home.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+    let stub = StubCli::install(&home.path().join("bin"), "codex");
+    stub.respond("");
+    stub.set_exit(1);
+    let provider = cli_provider(ProviderKind::Codex, &stub, Some(codex_home));
+    // Codex echoes the prompt to stderr, which may quote the phrase.
+    let echo = "OpenAI Codex v0.175.0\n--------\nuser\nsystem text\n\n\
+                ERROR: You've hit your usage limit. Try again later.\n\n";
+    for (last, kind) in [
+        (
+            "ERROR: You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), \
+             visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:05 PM.",
+            Some(FailureKind::OutOfCredit),
+        ),
+        (
+            "ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication",
+            None,
+        ),
+    ] {
+        stub.set_stderr(&format!("{echo}{last}\n"));
+
+        let reply = run_step(&provider, &step(), Some(&home.path().join("jobs")));
+
+        let error = reply.result.unwrap_err();
+        assert!(error.contains("exited with"), "{error}");
+        assert_eq!(reply.kind, kind, "{last}");
+    }
 }
 
 #[test]

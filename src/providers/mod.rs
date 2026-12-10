@@ -53,7 +53,8 @@ fn decoded_contains(output: &str, key: &str) -> bool {
 pub struct ProviderReply {
     pub result: Result<String, String>,
     pub usage: Option<TokenUsage>,
-    /// `Some(true)` once a 2xx body was read in full; `None` for CLI providers.
+    /// `Some(true)` once a 2xx body was read in full or a CLI gave its
+    /// answer; `None` when unknown.
     pub answered: Option<bool>,
     pub kind: Option<FailureKind>,
 }
@@ -80,8 +81,8 @@ pub fn run_step(
             ProviderKind::Deepseek | ProviderKind::OpencodeGo | ProviderKind::Anthropic => {
                 http::run(provider, step)
             }
-            ProviderKind::Claude | ProviderKind::Codex => {
-                ProviderReply::unknown(cli::run(provider, step, job_dir))
+            ProviderKind::Claude | ProviderKind::Codex | ProviderKind::Agy => {
+                cli::run(provider, step, job_dir)
             }
         },
     };
