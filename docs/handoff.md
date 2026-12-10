@@ -1,0 +1,164 @@
+# Handoff for coding agents
+
+What this repo is, why it is shaped this way, and what is left. It holds only
+what the code cannot tell you. The code is the source of truth; `README.md` is
+the user guide (commands, config keys, statuses); `docs/json.md` and
+`docs/export.md` are the wire and file formats.
+
+## What it is
+
+`ck` (Context Knowledge) is a personal knowledge base for one owner who switches
+between coding harnesses (Claude Code, Codex CLI, Oh My Pi, OpenCode) and
+machines. It reads past agent sessions, extracts durable knowledge with an LLM,
+and lets an agent pull it with one CLI call when its own memory is not enough.
+
+Owner decisions that shape everything (2026-12-07, full list in
+`.works/persistent-memory/brief.md`):
+
+- **Pull, never push.** No auto-injection into sessions and no MCP server in
+  v1. `ck` is the last resort after the harness's built-in memory.
+- **Built from scratch**, small feature set, one Rust binary.
+- **One dedicated server** on the owner's PC or homelab, reached over the LAN or
+  Tailscale. SQLite is the store; Markdown is only an export. No offline
+  fallback: clients fail loudly (exit 2) so the owner knows the server is down.
+- **Agents first.** The web view is for the owner to read and correct.
+- **New findings are searchable at once**, marked `unverified`. Consolidation
+  and line corrections apply automatically, but every change is versioned and
+  reversible.
+- **Extraction is open-ended.** Example topics (accounts, deploy freezes, design
+  taste) are examples, not a schema; `kind` is a free word.
+- Out of scope: team sharing, session replay, a "how I work" profile, a
+  handoff feature, task management, a hosted vector DB, storing secrets.
+
+## Inspiration and research
+
+`.works/persistent-memory/research.md` (2026-12-07) compares the existing tools
+and records local fixture tests:
+
+- **Akita ai-memory** (Rust, Markdown wiki, SQLite, local embeddings): source of
+  the portable Markdown export idea and git-remote repo identity.
+- **Claude-Mem** (TypeScript, SQLite canonical, model observer): source of
+  "SQLite is canonical, Markdown is a projection" and of the lesson to show
+  intake scope before scanning history (hence `ck collect --history --dry-run`
+  and sessions-after-setup only).
+- AgentMemory, Engram, Supermemory: single-binary FTS5 is practical; keyword
+  search alone misses paraphrases, so embeddings were tested against real
+  questions (`ck eval`).
+
+## Architecture in one picture
+
+```
+client machines                          server (same binary: ck serve)
+ck collect (timer, 15 min)  ─upload─▶    sessions + turns (SQLite)
+  reads harness session files              │ job_tick: settled session → extraction job
+  privacy filter, touched repos            ▼
+                                         jobs queue ◀─claim/report─ built-in workers ([jobs] workers)
+ck worker (optional, remote) ─claim──▶     │                         or remote `ck worker` (claude/codex CLI)
+                                           ▼
+                            extract (per part) → judge vs existing records → decide → final_check → apply
+                                           ▼
+                                         records + versions (+ FTS5, + e5 vectors)
+ck search/get/related  ──HTTP──▶         hybrid search (RRF of FTS5 and vectors)
+browser  ──owner login──▶                web view: browse, edit, confirm, restore, mark lines inaccurate
+schedules                                 consolidation (daily), Markdown export + git push (if configured)
+```
+
+- One binary is server, client CLI and worker. Providers: OpenAI-compatible APIs
+  on the server (DeepSeek in use) or local Claude Code / Codex CLIs on a client
+  worker. LLM jobs only get the inputs ck gives them; repo checks only read.
+- Sessions started by ck's own jobs are never collected (job directory
+  exclusion), or ck would extract its own extraction.
+
+## Invariants that are easy to break
+
+- **Quotes are evidence.** A finding is rejected unless each quote appears in the
+  stored turn text (whitespace collapsed). Anything that shortens the prompt
+  (tool output cutting) changes only what the model sees, never what quotes are
+  checked against.
+- **Trust.** A record becomes `confirmed` only by an owner action, the user
+  stating it in a session (a user quote with `states_fact`), or a repo check at
+  the default branch. An assistant's statement alone stays `unverified`. An
+  unverified finding never supersedes confirmed knowledge; that is a conflict.
+- **Order.** Extraction jobs finalize in `(order_at, id)` order so a later
+  session is judged against an earlier one's records. Extraction itself runs in
+  parallel; judging is serial. This is the throughput limit (see below).
+- **Repo identity** is the normalized git remote; every trailing `.git` is
+  stripped. A renamed clone keeps its records; a same-named repo with another
+  remote does not.
+- **Collect rules key.** Touched-repo counts are cached per session under a key
+  (exclusion fingerprint + `touched-detection` version). Change the detection
+  logic → bump the version, or old sessions are never re-counted.
+- **Turn retention.** Turns are deleted 30 days after their extraction is done.
+  Turns of skipped or never-finished jobs are kept.
+- **Server config** (`~/.config/ck/server.toml`) holds the provider key and the
+  owner password hash. `[jobs]` uses `deny_unknown_fields`: a new key breaks an
+  older binary. Never print that file.
+
+## The owner's live setup (2026-12-10)
+
+- Runs on the owner's WSL: `ck-serve.service` (user unit) on 127.0.0.1:7878,
+  `ck-collect.timer` every 15 min, binary `~/.local/bin/ck`, DB
+  `~/.local/share/ck/ck.db`, embedding model multilingual-e5-small (int8 ONNX).
+  Upgrade = release build, install, `systemctl --user restart ck-serve`.
+- `[jobs] workers = 16`, sub-agent sessions skipped, tool results cut to the
+  first/last 2,000 chars (the defaults since PR #19).
+- Provider: DeepSeek `deepseek-flash`. The balance belongs to Sasi, not the
+  owner; HTTP 402 pauses the provider server-wide.
+- First full main-session run (2026-12-09/10): ~595 jobs, records 1,998 →
+  ~11,100, about $28–35. Measured: ~0.17 input tokens per session char after
+  cutting; output (likely the model's reasoning) is ~60% of the cost.
+
+## Known limits and open items
+
+- **Judge is serial.** Sessions with 100–275 findings take 10–20 minutes each and
+  hold up every later job. Throughput ~25–45 sessions/hour regardless of workers.
+- **Output tokens dominate cost.** Turning off the model's thinking mode, or a
+  cheaper judge, was never tried.
+- **Invalid model JSON** fails a job after 5 tries (seen 2 of ~600); it retries
+  hours later. JSON repair or JSON mode was not tried. Consolidation saw 271
+  invalid answers in one run and left 2 sweeps unfinished.
+- **Search quality:** `ck eval` v2 paraphrased hit@5 0.87 (gate 0.85), held-out
+  0.78, cross-language 0.75. `VECTOR_WEIGHT` 3 and `RRF_K` 20 were tuned on v2
+  only.
+- **Scope:** records stored before PR #20 may be filed `global` when they belong
+  to a repo the session read through a Codex script; many JB 2027-switch records
+  are `global` but project-specific. No re-filing tool exists.
+- **Repo checks are off** (`[checks] repos` not set). Consolidation queued 250
+  repo-check jobs that wait idle. The owner deferred turning them on.
+- **Skipped sub-agent sessions** keep their turns forever (~239M chars).
+- Never done on real hardware: `ck search` p95 over the LAN on the server host
+  (AC18), the owner's browser check over Tailscale, smoke runs with
+  `opencode-go` and the `codex` CLI provider.
+- Small known issues: the shell lexer reads paths in heredoc patch bodies;
+  `tests/providers.rs descendant_holding_stdin_is_stopped_after_the_answer` is
+  flaky under load; a consolidation run's first claim can need up to 3
+  `preparing` retries.
+
+## Ideas not built
+
+- A short, owner-reviewed list of standing preferences (from records backed by
+  the owner's own words) for agents to load at session start. Owner asked for it
+  on 2026-12-10; a draft exists. It must never be written into the owner's
+  existing `CLAUDE.md` or `AGENTS.md`; the owner chooses where it lives.
+- An MCP server, only if a harness cannot run shell commands.
+- A tool to re-file records under the right repo.
+- Ranking user-stated records higher was considered and rejected: the owner can
+  be wrong and the agent may correct them, so the speaker is not a truth signal.
+- Local LLM pre-summaries were rejected: no GPU on the server, and summaries
+  break verbatim quote checks.
+
+## How work is done here
+
+- Every change has a work folder `.works/<name>/`: `brief.md` (the contract,
+  with requirement and criterion IDs), `plan.md`, `build-report.md`,
+  `check-report.md`. The `persistent-memory` folder holds the original
+  initiative: research, brief, roadmap and eight child folders under `work/`.
+  Read the folder of the feature you touch before changing it.
+- Flow: brief → Codex `sol` review → plan → `sol` review → build test-first in a
+  worktree → check (suite + `sol` gate) → PR → squash merge. The owner gave a
+  standing go-ahead to merge after check passes.
+- Tests: `cargo test -j 2 -- --test-threads=2`, `cargo clippy --all-targets -j 2
+  -- -D warnings`, `cargo fmt --check`. The machine is shared: never more than 2
+  test threads; test servers never on port 7878; read the live DB only with
+  `sqlite3 -readonly`.
+- Never time anything under `strace -f` (it inflated p95 from 45 ms to 254 ms).
