@@ -186,6 +186,18 @@ impl Client {
         self.read_json(self.post(&format!("/api/v1/jobs/{job}/fail"), failure)?)
     }
 
+    /// Frees steps this device left running, before a worker starts.
+    pub fn release_leases(&self) -> Result<u64, ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Released {
+            released: u64,
+        }
+
+        Ok(self
+            .read_json::<Released>(self.post("/api/v1/jobs/release", &serde_json::json!({}))?)?
+            .released)
+    }
+
     pub fn retry_job(&self, job: i64) -> Result<JobView, ClientError> {
         self.read_json(self.post(&format!("/api/v1/jobs/{job}/retry"), &serde_json::json!({}))?)
     }

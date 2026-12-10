@@ -212,6 +212,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sessions", get(routes::list_sessions))
         .route("/api/v1/collect/runs", post(routes::report_collect_run))
         .route("/api/v1/jobs/claim", post(jobs::claim))
+        .route("/api/v1/jobs/release", post(jobs::release))
         .route(
             "/api/v1/jobs/{id}/result",
             post(jobs::submit).layer(axum::extract::DefaultBodyLimit::max(JOB_RESULT_BODY_LIMIT)),

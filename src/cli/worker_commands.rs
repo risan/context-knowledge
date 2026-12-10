@@ -27,6 +27,16 @@ pub fn worker(follow: bool) -> Result<(), Failure> {
         }
     }
 
+    // A worker stopped mid-step leaves its lease behind; take that step back
+    // now instead of waiting out the lease (twice the step timeout).
+    match client.release_leases() {
+        Ok(_) | Err(ClientError::NotFound(_)) => {}
+        Err(error) => eprintln!(
+            "warning: cannot release this device's old steps: {}",
+            client_failure(error, client.base_url()).message
+        ),
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let options = WorkerOptions {
         follow,

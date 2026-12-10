@@ -244,6 +244,10 @@ other route.
   request.
 - `POST /api/v1/jobs/{id}/fail` takes `{"lease":"<lease>","error":"<message>"}`
   and answers a `StepOutcome`.
+- `POST /api/v1/jobs/release` frees every step this device left `running` and
+  answers `{"released":<count>}`. `ck worker` calls it at start, so a worker
+  stopped mid-step (a restart, a crash, a closed terminal) resumes that step at
+  once instead of waiting out its lease of twice the step timeout.
 - Both bodies may also carry, each optional and left out when unknown:
   `usage` (`{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":300}`,
   what the provider reported for this step; counted once per report on

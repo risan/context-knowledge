@@ -299,6 +299,21 @@ pub async fn fail(
     Ok(Json(outcome))
 }
 
+/// Frees the steps this device left running, for a worker that was stopped
+/// mid-step (a restart, a crash, a closed terminal). The lease would otherwise
+/// hold the step for twice the step timeout before anything reclaims it.
+pub async fn release(
+    State(state): State<AppState>,
+    Extension(device): Extension<Device>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let freed = run_store(&state, move |store| {
+        store.release_worker_leases(&device.name, model::now())
+    })
+    .await?;
+
+    Ok(Json(serde_json::json!({ "released": freed })))
+}
+
 pub async fn retry(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -525,6 +540,27 @@ mod tests {
         1
     }
 
+    fn last_extract_lease_by(store: &mut Store, worker: &str) -> (i64, String) {
+        seed_session(store, "s1", &["we deploy on monday"]);
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        store
+            .job_tick(&settings, at("2026-12-02T00:00:00Z"))
+            .unwrap();
+        let offers = [ProviderOffer {
+            name: "fake".to_string(),
+            max_input_chars: 100_000,
+        }];
+        let step = store
+            .claim_step(worker, &offers, &settings, at("2026-12-03T00:00:00Z"))
+            .unwrap()
+            .unwrap();
+
+        (step.job, step.lease)
+    }
+
     fn last_extract_lease(store: &mut Store) -> (i64, String) {
         seed_session(store, "s1", &["we deploy on monday"]);
         let settings = JobSettings {
@@ -544,6 +580,41 @@ mod tests {
             .unwrap();
 
         (step.job, step.lease)
+    }
+
+    #[tokio::test]
+    async fn release_frees_the_step_this_device_left_running() {
+        // A worker stopped mid-step leaves its lease behind; the same device's
+        // next worker takes that step back instead of waiting out the lease.
+        let mut store = Store::open_in_memory().unwrap();
+        let (job, _) = last_extract_lease_by(&mut store, "wsl");
+        let state = test_state(store);
+
+        let Json(reply) = release(
+            State(state.clone()),
+            Extension(Device {
+                name: "wsl".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["released"], 1);
+
+        let offers = [ProviderOffer {
+            name: "fake".to_string(),
+            max_input_chars: 100_000,
+        }];
+        let settings = JobSettings {
+            settle_minutes: 0,
+            ..JobSettings::default()
+        };
+        let again = state
+            .store
+            .lock()
+            .unwrap()
+            .claim_step("setup", &offers, &settings, at("2026-12-03T00:10:00Z"))
+            .unwrap();
+        assert_eq!(again.map(|step| step.job), Some(job));
     }
 
     fn claim_request() -> Json<ClaimRequest> {

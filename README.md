@@ -524,6 +524,10 @@ and pause lines appear only when they apply.
 - The server deletes each uploaded turn 30 days after the extraction that
   processed it. Later turns do not extend older turns' retention; summaries and
   findings keep their quoted lines.
+- A `ck worker` releases its own device's running steps when it starts, so
+  restarting it resumes a step stopped mid-flight instead of waiting out the
+  lease (twice the step timeout).
+
 
 ## Providers
 
