@@ -7,6 +7,9 @@ the server (`ck serve`) and the client for every other command.
 It also collects the sessions of Claude Code, Codex CLI, OMP and OpenCode, so
 the conversations behind the records are on the server too.
 
+Coding agents new to this repo: start with [docs/handoff.md](docs/handoff.md)
+(design decisions, invariants, live setup, open items).
+
 ## Build
 
 Rust stable 1.100 or newer:
