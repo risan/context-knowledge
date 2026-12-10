@@ -117,17 +117,20 @@ schedules                                 consolidation (daily), Markdown export
   hold up every later job. Throughput ~25–45 sessions/hour regardless of workers.
 - **Output tokens dominate cost.** Turning off the model's thinking mode, or a
   cheaper judge, was never tried.
-- **Invalid model JSON** fails the step (seen on 2 of ~600 jobs). Automatic
-  retries wait 1/4/16/64/256 minutes, then a manual `ck jobs retry` is needed.
-  DeepSeek JSON mode is already on; JSON repair was not tried. Consolidation saw
-  271 invalid answers in one run and left 2 sweeps unfinished.
+- **Invalid model JSON.** An extraction step with malformed JSON fails (seen on
+  2 of ~600 jobs); automatic retries wait 1/4/16/64/256 minutes, then a manual
+  `ck jobs retry` is needed. DeepSeek JSON mode is already on; JSON repair was
+  not tried. Consolidation retries a malformed answer twice at once, and a
+  failed run resumes at the next scheduled slot; one run saw 271 invalid answers
+  and left 2 sweeps unfinished.
 - **Search quality:** `ck eval` v2 paraphrased hit@5 0.87 (gate 0.85), held-out
   0.78, cross-language 0.75. `RRF_K` 20 came from the v1 work; `VECTOR_WEIGHT` 3
   was chosen on v2 TUNE only. These are retrieval scores on a fixed synthetic
   question set; extraction quality on real sessions is unmeasured.
 - **Scope:** records stored before PR #20 may be filed `global` when they belong
   to a repo the session read through a Codex script; many JB 2027-switch records
-  are `global` but project-specific. No re-filing tool exists.
+  are `global` but project-specific. One record can be re-scoped with
+  `ck edit`; bulk re-filing does not exist.
 - **Repo checks are off** (`[checks] repos` not set). Consolidation queued 250
   repo-check jobs that wait idle. The owner deferred turning them on.
 - **Skipped sub-agent sessions** keep their turns forever (~239M chars).
@@ -146,7 +149,7 @@ schedules                                 consolidation (daily), Markdown export
   that day's session, not from a work folder); a draft exists. It must never be written into the owner's
   existing `CLAUDE.md` or `AGENTS.md`; the owner chooses where it lives.
 - An MCP server, only if a harness cannot run shell commands.
-- A tool to re-file records under the right repo.
+- Bulk re-filing of records under the right repo.
 - Ranking user-stated records higher was considered and rejected: the owner can
   be wrong and the agent may correct them, so the speaker is not a truth signal.
 - Local LLM pre-summaries were rejected: no GPU on the server, and summaries
@@ -155,16 +158,16 @@ schedules                                 consolidation (daily), Markdown export
 ## How work is done here
 
 - Every change has a work folder `.works/<name>/`: `brief.md` (the contract,
-  with requirement and criterion IDs), `plan.md`, `build-report.md`,
-  `check-report.md`. The `persistent-memory` folder holds the original
+  with requirement and criterion IDs), `build-report.md`, `check-report.md`, and
+  for a bounded change a reviewed `plan.md` (a quick change builds from the
+  brief alone). The `persistent-memory` folder holds the original
   initiative: research, brief, roadmap and eight child folders under `work/`.
   Read the folder of the feature you touch before changing it.
 - Flow: brief → Codex `sol` review → plan → `sol` review → build test-first in a
   worktree → check (suite + `sol` gate) → PR → squash merge. Follow the owner's
   current merge rules (their global agent instructions), including the cases
   that need the owner's approval first.
-- Tests: `cargo test -j 2 -- --test-threads=2`, `cargo clippy --all-targets -j 2
-  -- -D warnings`, `cargo fmt --check`. The machine is shared: never more than 2
-  test threads; test servers never on port 7878; read the live DB only with
+- Tests: see README's **Tests** section. The machine is shared: never more than
+  2 test threads; test servers never on port 7878; read the live DB only with
   `sqlite3 -readonly`.
 - Never time anything under `strace -f` (it inflated p95 from 45 ms to 254 ms).
