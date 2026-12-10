@@ -167,11 +167,13 @@ schedules                                 consolidation (daily), Markdown export
   Consolidation retries a malformed answer twice at once, and a
   failed run resumes at the next scheduled slot; one run saw 271 invalid answers
   and left 2 sweeps unfinished.
-- **Consolidation failure.** A run that dies on a transport error (dropped
-  connection, timeout, 5xx) used to wait a full day for the next slot; it now
-  gets `retry_at` and the ordinary requeue path resumes it, five tries at most.
-  Any other failure (a bad answer, a refused key) still waits for the schedule,
-  and an exhausted provider pauses instead of failing.
+- **Consolidation failure.** DeepSeek drops a long review call every few runs
+  (`io: Peer disconnected`, `timeout: global`; 3 of 24 runs on 2026-12-11). A run
+  that dies on one used to wait a full day for the next slot, and the ordinary
+  backoff (60 s, 4×, 16 min) stalled the backlog. Such a failure now retries
+  after 30 s up to 60 times without using the ordinary failure budget; any other
+  failure (a bad answer, a refused key) still waits for the schedule. The batch
+  cannot be shrunk below `MIN_BATCH_ITEMS` (20) through `max_input_chars`.
 - **Consolidation throughput.** A run reviews at most ~400 records
   (`MAX_RUN_RECORDS`); a run that leaves inputs queues the next run when it
   applies (same trigger), and a run that bound nothing never chains. Before

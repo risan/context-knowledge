@@ -1347,6 +1347,7 @@ fn a_dropped_connection_retries_the_run_but_a_bad_answer_waits_for_the_schedule(
     // another reason waits for the next schedule slot.
     for (error, retries) in [
         ("provider deepseek: io: Peer disconnected", true),
+        ("provider deepseek: timeout: global", true),
         (
             "provider deepseek: model output is not a JSON object",
             false,
@@ -1383,6 +1384,17 @@ fn a_dropped_connection_retries_the_run_but_a_bad_answer_waits_for_the_schedule(
             .fail_step(step.job, &step.lease, error, &settings, now)
             .unwrap();
         assert_eq!(run_state(&store, run).0, "failed");
+        let retry_at: Option<String> = store
+            .conn
+            .query_row("SELECT retry_at FROM jobs WHERE id = ?1", [run], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            retry_at.is_some(),
+            retries,
+            "retry_at for {error}: {retry_at:?}"
+        );
 
         store
             .job_tick(&settings, now + Duration::from_secs(3600))

@@ -31,6 +31,10 @@ use crate::store::{Store, StoreError, StoredRecord};
 pub const BUILTIN_WORKER: &str = "@server";
 pub const RETENTION_DAYS: i64 = 30;
 pub const AUTO_RETRY_LIMIT: i64 = 5;
+/// A consolidation run retries a transport failure this many times, and waits
+/// this long between tries: a long run on a flaky connection must not stop.
+pub const TRANSPORT_RETRY_LIMIT: i64 = 60;
+pub const TRANSPORT_RETRY_SECS: i64 = 30;
 pub const MAX_REJUDGES: i64 = 3;
 pub const JUDGE_INVALID_LIMIT: i64 = 3;
 pub const CANDIDATE_LIMIT: usize = 5;
@@ -246,6 +250,7 @@ pub(crate) fn cut_error(error: &str) -> String {
 pub(crate) fn transient_failure(error: &str) -> bool {
     [
         "io: ",
+        "timeout",
         "timed out",
         "connection",
         "Peer disconnected",
@@ -894,11 +899,12 @@ pub(crate) fn set_failed(
 ) -> Result<StepOutcome, StoreError> {
     let failures = row.failures + 1;
     let retry_at = if row.job_type == "consolidation" {
-        // A run resumes its own progress, so a transport failure (a dropped
-        // connection, a timeout, a 5xx) retries on its own; anything else waits
-        // for the next schedule slot (D18).
-        if transient_failure(error) && failures <= AUTO_RETRY_LIMIT {
-            Some(now + SignedDuration::from_secs(backoff_seconds(failures)))
+        // A run resumes its own progress. A transport failure (a dropped
+        // connection, a timeout, a 5xx) is a hiccup, not a bad run: retry it
+        // after a short pause, with room for many more than an ordinary failure;
+        // anything else waits for the next schedule slot (D18).
+        if transient_failure(error) && failures <= TRANSPORT_RETRY_LIMIT {
+            Some(now + SignedDuration::from_secs(TRANSPORT_RETRY_SECS))
         } else {
             None
         }
