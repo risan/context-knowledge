@@ -47,6 +47,14 @@ fn failed(error: String) -> ProviderReply {
     }
 }
 
+/// Anthropic answers an exhausted spend limit or balance with HTTP 400, not
+/// 402; ck pauses the provider for it the same way.
+fn anthropic_out_of_credit(status: u16, body: &str) -> bool {
+    status == 400
+        && (body.contains("reached your specified API usage limits")
+            || body.contains("credit balance is too low"))
+}
+
 pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> ProviderReply {
     let Some(base_url) = provider.base_url.as_deref() else {
         return failed("no base_url configured".to_string());
@@ -134,7 +142,12 @@ pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> ProviderReply {
         return not_answered("response larger than 8 MiB".to_string());
     }
     if !(200..300).contains(&status) {
-        return not_answered(error_message(status, &text));
+        let mut reply = not_answered(error_message(status, &text));
+        if provider.kind == ProviderKind::Anthropic && anthropic_out_of_credit(status, &text) {
+            reply.kind = Some(FailureKind::OutOfCredit);
+        }
+
+        return reply;
     }
 
     let value: Value = match serde_json::from_str(&text) {

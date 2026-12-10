@@ -472,8 +472,9 @@ and pause lines appear only when they apply.
   in progress, so results land in session order; until then it waits at step
   `finalize` (or `judge`) holding no lease, counted on the waiting line. A
   failed job stops holding back later ones.
-- A provider that answers HTTP 402 (out of credit) is paused for the whole
-  server: no step is offered to it for 5 minutes, then 10, 20, 40 and 60 after
+- A provider that answers HTTP 402 (out of credit), or an `anthropic` provider
+  whose HTTP 400 says its usage limit or credit balance ran out, is paused for
+  the whole server: no step is offered to it for 5 minutes, then 10, 20, 40 and 60 after
   each further 402. The job goes back to `pending` without counting a failure,
   and the first answer after a wait ends the pause. Pauses are kept in memory
   only; a restart clears them.

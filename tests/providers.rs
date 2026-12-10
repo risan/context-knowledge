@@ -759,6 +759,30 @@ fn http_402_is_out_of_credit() {
 }
 
 #[test]
+fn anthropic_spend_limit_is_out_of_credit_but_another_400_is_not() {
+    let fake = FakeProvider::start();
+    let provider = http_provider(ProviderKind::Anthropic, &fake);
+    for (body, kind) in [
+        (
+            r#"{"error":{"message":"You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."}}"#,
+            Some(FailureKind::OutOfCredit),
+        ),
+        (
+            r#"{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}"#,
+            Some(FailureKind::OutOfCredit),
+        ),
+        (r#"{"error":{"message":"max_tokens: too large"}}"#, None),
+    ] {
+        fake.set_status(Some((400, body.to_string())));
+
+        let reply = run_step(&provider, &step(), None);
+
+        assert!(reply.result.unwrap_err().contains("HTTP 400"));
+        assert_eq!(reply.kind, kind, "{body}");
+    }
+}
+
+#[test]
 fn http_402_with_an_unreadable_body_is_still_out_of_credit() {
     let fake = FakeProvider::start();
     fake.set_status(Some((402, "x".repeat(9 * 1024 * 1024))));
