@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::model::Harness;
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub listen: Vec<SocketAddr>,
@@ -149,6 +151,8 @@ pub struct LocalPaths {
     pub omp_instructions: PathBuf,
     pub opencode_db: PathBuf,
     pub opencode_instructions: PathBuf,
+    pub agy_root: PathBuf,
+    pub agy_instructions: PathBuf,
     pub unit_dir: PathBuf,
 }
 
@@ -206,6 +210,8 @@ impl LocalPaths {
             omp_instructions: home.join(".omp").join("agent").join("AGENTS.md"),
             opencode_db: data_home.join("opencode").join("opencode.db"),
             opencode_instructions: config_home.join("opencode").join("AGENTS.md"),
+            agy_root: home.join(".gemini").join("antigravity-cli"),
+            agy_instructions: home.join(".gemini").join("config").join("AGENTS.md"),
             unit_dir: config_home.join("systemd").join("user"),
             home,
             config_home,
@@ -215,7 +221,7 @@ impl LocalPaths {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectConfig {
     pub include: Vec<PathBuf>,
     pub include_repos: Vec<String>,
@@ -223,6 +229,22 @@ pub struct CollectConfig {
     pub exclude_paths: Vec<PathBuf>,
     pub exclude_repos: Vec<String>,
     pub exclude_owners: Vec<String>,
+    /// The harnesses a run collects; every harness unless the config lists some.
+    pub harnesses: Vec<Harness>,
+}
+
+impl Default for CollectConfig {
+    fn default() -> CollectConfig {
+        CollectConfig {
+            include: Vec::new(),
+            include_repos: Vec::new(),
+            include_owners: Vec::new(),
+            exclude_paths: Vec::new(),
+            exclude_repos: Vec::new(),
+            exclude_owners: Vec::new(),
+            harnesses: Harness::ALL.to_vec(),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -238,6 +260,8 @@ struct CollectSection {
     include: Vec<String>,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default)]
+    harnesses: Option<Vec<String>>,
 }
 
 pub fn load_collect_config(path: &Path, home: &Path) -> Result<CollectConfig, String> {
@@ -301,6 +325,22 @@ pub fn load_collect_config(path: &Path, home: &Path) -> Result<CollectConfig, St
                 )
             })?;
             config.exclude_repos.push(identity);
+        }
+    }
+    if let Some(entries) = section.harnesses {
+        config.harnesses.clear();
+        for entry in entries {
+            let harness = Harness::parse(&entry).ok_or_else(|| {
+                let names: Vec<&str> = Harness::ALL.iter().map(Harness::as_str).collect();
+                format!(
+                    "collect harnesses entry {entry:?} in {} is not a harness ({})",
+                    path.display(),
+                    names.join(", ")
+                )
+            })?;
+            if !config.harnesses.contains(&harness) {
+                config.harnesses.push(harness);
+            }
         }
     }
 
@@ -761,6 +801,14 @@ mod local_tests {
             paths.opencode_instructions,
             PathBuf::from("/x/config/opencode/AGENTS.md")
         );
+        assert_eq!(
+            paths.agy_root,
+            PathBuf::from("/home/u/.gemini/antigravity-cli")
+        );
+        assert_eq!(
+            paths.agy_instructions,
+            PathBuf::from("/home/u/.gemini/config/AGENTS.md")
+        );
         assert_eq!(paths.unit_dir, PathBuf::from("/x/config/systemd/user"));
 
         let paths =
@@ -873,11 +921,38 @@ mod local_tests {
         assert!(config.include.is_empty());
         assert!(config.exclude_paths.is_empty());
         assert!(config.exclude_repos.is_empty());
+        assert_eq!(config.harnesses, Harness::ALL);
 
         let path = temp.path().join("config.toml");
-        write(&path, "server = \"http://x\"\n");
+        write(
+            &path,
+            "server = \"http://x\"\n[collect]\ninclude = [\"~/code\"]\n",
+        );
         let config = load_collect_config(&path, &home).unwrap();
-        assert!(config.include.is_empty());
+        assert_eq!(config.harnesses, Harness::ALL);
+    }
+
+    #[test]
+    fn collect_config_lists_harnesses() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let path = temp.path().join("config.toml");
+
+        write(
+            &path,
+            "[collect]\nharnesses = [\"agy\", \"claude\", \"agy\"]\n",
+        );
+        let config = load_collect_config(&path, &home).unwrap();
+        assert_eq!(config.harnesses, [Harness::Agy, Harness::Claude]);
+
+        write(&path, "[collect]\nharnesses = []\n");
+        let config = load_collect_config(&path, &home).unwrap();
+        assert!(config.harnesses.is_empty());
+
+        write(&path, "[collect]\nharnesses = [\"omp\", \"gemini\"]\n");
+        let error = load_collect_config(&path, &home).unwrap_err();
+        assert!(error.contains("\"gemini\""), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
     }
 
     #[test]

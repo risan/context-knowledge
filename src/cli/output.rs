@@ -459,8 +459,8 @@ pub fn jobs_text(status: &JobsStatus) -> String {
 pub fn collection_text(status: &CollectionStatus, now: Timestamp) -> String {
     let counts = &status.sessions;
     let mut text = format!(
-        "sessions: {} total; claude {}, codex {}, omp {}, opencode {}\n",
-        counts.total, counts.claude, counts.codex, counts.omp, counts.opencode
+        "sessions: {} total; claude {}, codex {}, omp {}, opencode {}, agy {}\n",
+        counts.total, counts.claude, counts.codex, counts.omp, counts.opencode, counts.agy
     );
     if status.runs.is_empty() {
         text.push_str("collect: no runs yet\n");
@@ -1260,6 +1260,7 @@ mod tests {
                 codex: 1,
                 omp: 0,
                 opencode: 0,
+                agy: 0,
             },
             runs: vec![run(
                 "laptop",
@@ -1278,7 +1279,7 @@ mod tests {
 
         assert_eq!(
             text,
-            "sessions: 3 total; claude 2, codex 1, omp 0, opencode 0\n\
+            "sessions: 3 total; claude 2, codex 1, omp 0, opencode 0, agy 0\n\
              collect laptop: last run 2026-12-08T10:01:00Z partial, 3 sessions, 9 turns; \
              next run 2026-12-08T10:15:00Z (overdue)\n\
              \x20 unknown format: claude 1 sessions\n\
@@ -1317,7 +1318,7 @@ mod tests {
 
         assert_eq!(
             text,
-            "sessions: 0 total; claude 0, codex 0, omp 0, opencode 0\ncollect: no runs yet\n"
+            "sessions: 0 total; claude 0, codex 0, omp 0, opencode 0, agy 0\ncollect: no runs yet\n"
         );
     }
 }

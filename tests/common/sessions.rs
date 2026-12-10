@@ -780,6 +780,108 @@ pub fn append_opencode(
     }
 }
 
+/// One agy conversation: its row in `conversation_summaries.db` (a sub-agent
+/// names its parent) and its `transcript_full.jsonl`.
+pub fn agy_conversation(
+    home: &Path,
+    id: &str,
+    parent: Option<&str>,
+    cwd: &str,
+    start: Timestamp,
+    turns: &[FixtureTurn<'_>],
+) -> PathBuf {
+    let root = home.join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&root).unwrap();
+    let conn = Connection::open(root.join("conversation_summaries.db")).unwrap();
+    conn.execute_batch(AGY_DDL).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries
+         (conversation_id, last_modified_time, workspace_uris, parent_conversation_id,
+          last_user_input_time)
+         VALUES (?1, ?2, ?3, ?4, ?2)",
+        params![
+            id,
+            start.to_string(),
+            json!([format!("file://{cwd}")]).to_string(),
+            parent.unwrap_or_default()
+        ],
+    )
+    .unwrap();
+
+    let path = root.join(format!(
+        "brain/{id}/.system_generated/logs/transcript_full.jsonl"
+    ));
+    let mut lines = Vec::new();
+    for (index, turn) in turns.iter().enumerate() {
+        let created_at = at(start, index).to_string();
+        let step = |kind: &str, source: &str, fields: Value| {
+            let mut step = json!({
+                "step_index": index, "source": source, "type": kind,
+                "status": "DONE", "created_at": created_at
+            });
+            step.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+
+            step
+        };
+        lines.push(match turn {
+            FixtureTurn::User(text) => step(
+                "USER_INPUT",
+                "USER_EXPLICIT",
+                json!({"content": format!(
+                    "<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: {created_at}.\n</ADDITIONAL_METADATA>"
+                )}),
+            ),
+            FixtureTurn::Assistant(text) => {
+                step("PLANNER_RESPONSE", "MODEL", json!({"content": text}))
+            }
+            FixtureTurn::Thinking => step(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                json!({"thinking": "fixture thinking"}),
+            ),
+            FixtureTurn::ToolCall(name, input) => step(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                json!({"tool_calls": [{"name": name, "args": input}]}),
+            ),
+            FixtureTurn::ToolResult(text) => step(
+                "GENERIC",
+                "MODEL",
+                json!({"content": format!(
+                    "Created At: {created_at}\nCompleted At: {created_at}\n{text}"
+                )}),
+            ),
+            FixtureTurn::Injected(text) => step(
+                "SYSTEM_MESSAGE",
+                "SYSTEM",
+                json!({"content": text}),
+            ),
+        });
+    }
+    write_lines(&path, &lines);
+
+    path
+}
+
+const AGY_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS `conversation_summaries` (
+    `conversation_id` text,
+    `title` text NOT NULL DEFAULT "",
+    `preview` text NOT NULL DEFAULT "",
+    `step_count` integer NOT NULL DEFAULT 0,
+    `last_modified_time` datetime NOT NULL,
+    `workspace_uris` text NOT NULL,
+    `status` text NOT NULL DEFAULT "",
+    `agent_name` text NOT NULL DEFAULT "",
+    `parent_conversation_id` text NOT NULL DEFAULT "",
+    `nesting_depth` integer NOT NULL DEFAULT 0,
+    `last_user_input_time` datetime NOT NULL,
+    PRIMARY KEY (`conversation_id`)
+);
+"#;
+
 pub fn append_raw(path: &Path, line: Value) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();

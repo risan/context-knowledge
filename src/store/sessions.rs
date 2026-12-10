@@ -339,6 +339,7 @@ impl Store {
                 Harness::Codex => counts.codex = count,
                 Harness::Omp => counts.omp = count,
                 Harness::Opencode => counts.opencode = count,
+                Harness::Agy => counts.agy = count,
             }
             counts.total += count;
         }
@@ -794,7 +795,8 @@ mod tests {
                 claude: 0,
                 codex: 0,
                 omp: 0,
-                opencode: 0
+                opencode: 0,
+                agy: 0
             }
         );
 
@@ -816,15 +818,25 @@ mod tests {
                 at("2026-12-01T10:03:00Z"),
             )
             .unwrap();
+        store
+            .append_turns(
+                "laptop",
+                &meta(Harness::Agy, "g"),
+                0,
+                &turns(&["c"]),
+                at("2026-12-01T10:04:00Z"),
+            )
+            .unwrap();
 
         assert_eq!(
             store.session_counts().unwrap(),
             SessionCounts {
-                total: 2,
+                total: 3,
                 claude: 1,
                 codex: 0,
                 omp: 0,
-                opencode: 1
+                opencode: 1,
+                agy: 1
             }
         );
     }
@@ -1153,5 +1165,93 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn version_7_database_rebuilds_sessions_keeping_their_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let conn = crate::store::open_file(&path).unwrap();
+        crate::store::run_migrations(&conn, &schema::MIGRATIONS[..7]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions
+             (seq, harness, native_id, parent_native_id, device, cwd, repo, started_at,
+              turn_count, extracted_turns, created_at, updated_at)
+             VALUES (1, 'claude', 's1', NULL, 'laptop', '/work', NULL, '2026-12-01T10:00:00Z',
+                     2, 2, '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z'),
+                    (2, 'opencode', 's2', NULL, 'laptop', '/work', 'github.com/acme/x',
+                     '2026-12-01T10:00:00Z', 1, 0, '2026-12-01T10:00:00Z',
+                     '2026-12-01T10:00:00Z');
+             INSERT INTO session_turns (session_seq, seq, author, at, text, uploaded_at)
+             VALUES (1, 0, 'user', NULL, 'one', '2026-12-01T10:00:00Z'),
+                    (1, 1, 'assistant', NULL, 'two', '2026-12-01T10:00:00Z'),
+                    (2, 0, 'user', NULL, 'three', '2026-12-01T10:00:00Z');
+             INSERT INTO jobs (id, job_type, state, session_seq, from_turn, to_turn, order_at,
+                               step, progress, created_at, updated_at)
+             VALUES (7, 'extraction', 'done', 1, 0, 2, '2026-12-01T10:00:00Z', 'extract', '{}',
+                     '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z');
+             INSERT INTO session_summaries (session_seq, summary, through_turn, record_ids,
+                                            job_id, updated_at)
+             VALUES (1, 'sum', 2, '[]', 7, '2026-12-01T10:00:00Z');
+             INSERT INTO session_repos (session_seq, repo, ord)
+             VALUES (2, 'github.com/acme/x', 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = Store::open(&path).unwrap();
+
+        assert_eq!(user_version(&store), schema::MIGRATIONS.len() as i64);
+        let count = |sql: &str| -> i64 { store.conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM sessions"), 2);
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM session_turns t JOIN sessions ON sessions.seq = t.session_seq"
+            ),
+            3
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM jobs JOIN sessions ON sessions.seq = jobs.session_seq"),
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM session_summaries s JOIN sessions ON sessions.seq = s.session_seq"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM session_repos r JOIN sessions ON sessions.seq = r.session_seq"
+            ),
+            1
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'sessions_updated'"),
+            1
+        );
+        assert_eq!(count("PRAGMA foreign_keys"), 1);
+        assert!(
+            store
+                .conn
+                .execute(
+                    "INSERT INTO session_turns (session_seq, seq, author, at, text, uploaded_at)
+                     VALUES (9, 0, 'user', NULL, 'orphan', '2026-12-01T10:00:00Z')",
+                    [],
+                )
+                .is_err()
+        );
+
+        store
+            .append_turns(
+                "laptop",
+                &meta(Harness::Agy, "g1"),
+                0,
+                &turns(&["agy turn"]),
+                at("2026-12-01T10:02:00Z"),
+            )
+            .unwrap();
+        assert_eq!(store.session_counts().unwrap().agy, 1);
+        assert_eq!(store.session_counts().unwrap().total, 3);
     }
 }

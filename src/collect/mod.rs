@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod jsonl;
@@ -455,6 +456,7 @@ fn discover_harness(
         Harness::Codex => codex::discover(&paths.codex_sessions, state, on_session),
         Harness::Omp => omp::discover(&paths.omp_sessions, state, on_session),
         Harness::Opencode => opencode::discover(&paths.opencode_db, on_session),
+        Harness::Agy => agy::discover(&paths.agy_root, state, on_session),
     }
 }
 
@@ -469,6 +471,7 @@ fn read_harness(
         Harness::Codex => codex::read_turns(source, from, child),
         Harness::Omp => omp::read_turns(source, from, child),
         Harness::Opencode => opencode::read_turns(source, from, child),
+        Harness::Agy => agy::read_turns(source, from, child),
     }
 }
 
@@ -627,6 +630,9 @@ pub fn run(
     let mut finder = RepoFinder::new(&rules);
     let mut harness_runs = Vec::new();
     for harness in Harness::ALL {
+        if !config.harnesses.contains(&harness) {
+            continue;
+        }
         progress.phase(&scan_line(harness, 0));
         let discovery = discover_harness(harness, paths, &mut state, &mut |count| {
             progress.update(&scan_line(harness, count));

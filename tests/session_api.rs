@@ -256,7 +256,7 @@ fn run_report_is_stored_and_shown_in_status() {
     assert_eq!(body["records"]["total"], 0);
     assert_eq!(body["collection"]["runs"][0]["device"], TEST_DEVICE);
     assert_eq!(body["collection"]["runs"][0]["result"], "ok");
-    for key in ["total", "claude", "codex", "omp", "opencode"] {
+    for key in ["total", "claude", "codex", "omp", "opencode", "agy"] {
         assert!(
             body["collection"]["sessions"].get(key).is_some(),
             "missing sessions.{key}"

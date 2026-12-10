@@ -4,8 +4,9 @@ Context Knowledge is one central store of records that agents save, find, read
 and follow, plus the owner's edits and confirmations. One binary, `ck`, is both
 the server (`ck serve`) and the client for every other command.
 
-It also collects the sessions of Claude Code, Codex CLI, OMP and OpenCode, so
-the conversations behind the records are on the server too.
+It also collects the sessions of Claude Code, Codex CLI, OMP, OpenCode and
+Antigravity CLI (`agy`), so the conversations behind the records are on the
+server too.
 
 Coding agents new to this repo: start with [docs/handoff.md](docs/handoff.md)
 (design decisions, invariants, live setup, open items).
@@ -342,7 +343,7 @@ import commits.
 ## Collect sessions
 
 `ck setup` registers the server and this device, records the setup time, adds a
-marked instruction block to the four harness instruction files, and installs a
+marked instruction block to the five harness instruction files, and installs a
 per-user systemd timer that runs `ck collect` every 15 minutes:
 
 ```sh
@@ -354,10 +355,11 @@ checks it against the server before writing anything. It changes:
 
 - `~/.config/ck/config.toml` — `server` and `token`, mode `0600`; other keys and
   comments are kept.
-- `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.omp/agent/AGENTS.md` and
-  `~/.config/opencode/AGENTS.md` — one block between `<!-- ck:begin -->` and
-  `<!-- ck:end -->`, appended after the existing bytes. Everything outside the
-  block is untouched, and a rerun changes nothing.
+- `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.omp/agent/AGENTS.md`,
+  `~/.config/opencode/AGENTS.md` and `~/.gemini/config/AGENTS.md` (agy) — one
+  block between `<!-- ck:begin -->` and `<!-- ck:end -->`, appended after the
+  existing bytes. Everything outside the block is untouched, and a rerun
+  changes nothing. A harness that is not installed is skipped.
 - `~/.config/systemd/user/ck-collect.service` and `ck-collect.timer` — the
   timer's environment pins the config, data and state paths setup used, so the
   timer reads the same credentials and state as your shell does.
@@ -367,11 +369,11 @@ turns exactly once. A rerun uploads nothing already accepted; turns appended
 later arrive on a later run. Without `--history`, only sessions that started
 after `ck setup` are collected; `--history` collects older ones, and
 `--history --dry-run` lists what it would upload and contacts no server. A run
-never blocks a harness: OpenCode's database is read read-only. Whenever stderr
-is a terminal, `ck collect` shows one progress line on stderr — scanning,
-looking for repositories, then `uploading N/M sessions` — and clears it before
-the summary or an error, even when stdout is redirected. With stderr redirected
-to a pipe or file (as under the timer) there is no progress output.
+never blocks a harness: the OpenCode and agy databases are read read-only.
+Whenever stderr is a terminal, `ck collect` shows one progress line on stderr —
+scanning, looking for repositories, then `uploading N/M sessions` — and clears
+it before the summary or an error, even when stdout is redirected. With stderr
+redirected to a pipe or file (as under the timer) there is no progress output.
 
 ### What counts as your work
 
@@ -399,6 +401,26 @@ counts when its top-most session's directory is under a root, or its repository
 is found under a root, listed, or matches a pattern; exclusions always win.
 `exclude` entries are added to the built-in exclusions, never replace them.
 
+### Which harnesses
+
+`ck collect` reads every harness by default. `harnesses` picks some:
+
+```toml
+[collect]
+harnesses = ["claude", "agy"]    # any of claude, codex, omp, opencode, agy
+```
+
+An empty list collects nothing; an unknown name stops the run with an error
+naming the entry and the file. Sessions already uploaded from a harness you
+leave out stay on the server.
+
+From agy, `ck collect` reads `~/.gemini/antigravity-cli`: the conversation list
+(its working directory and, for a sub-agent, its parent) and each
+conversation's full transcript. It keeps what you typed (without the metadata
+agy appends), the agent's answers, its tool calls and the tool output; it
+leaves out the agent's thinking, system notices (including a sub-agent's task
+message), compaction summaries and API errors.
+
 ### Privacy
 
 Text inside `<private>…</private>` never leaves the machine, and private-key
@@ -420,8 +442,9 @@ contributes an identity.
 ### When a harness changes
 
 Collection knows the newest session format of each harness (Claude Code major 2,
-Codex CLI major 0, OMP format 3, OpenCode major 2). After a harness major upgrade,
-that harness's sessions are skipped and counted instead of being misparsed;
+Codex CLI major 0, OMP format 3, OpenCode major 2; agy by the columns of its
+conversation list). After a harness major upgrade, that harness's sessions are
+skipped and counted instead of being misparsed;
 `ck status` shows `unknown format` until `ck` is updated. `ck collect` exits `2`
 when the server is unreachable, a session was refused or a harness failed, or
 the run report cannot be posted; nothing is lost and the next run delivers.

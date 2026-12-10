@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use crate::embedding::{NotPrepared, Semantic};
 use crate::model::{Change, RecordState};
@@ -226,7 +226,21 @@ fn configure(mut conn: Connection, wal: bool) -> Result<Connection, StoreError> 
     Ok(conn)
 }
 
+/// Applies the pending migrations with foreign keys off, so a migration can
+/// rebuild a table others reference (the pragma is a no-op inside a
+/// transaction); each migration's references are checked before it commits.
+/// Foreign keys are on again afterwards, whatever happened.
 pub(crate) fn run_migrations(conn: &Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let result = apply_migrations(conn, migrations);
+    let restored = conn.pragma_update(None, "foreign_keys", true);
+    result?;
+    restored?;
+
+    Ok(())
+}
+
+fn apply_migrations(conn: &Connection, migrations: &[&str]) -> Result<(), StoreError> {
     loop {
         let transaction = conn.unchecked_transaction()?;
         let version: i64 =
@@ -244,6 +258,15 @@ pub(crate) fn run_migrations(conn: &Connection, migrations: &[&str]) -> Result<(
         }
 
         transaction.execute_batch(migrations[version as usize])?;
+        let broken: Option<String> = transaction
+            .query_row("PRAGMA foreign_key_check", [], |row| row.get(0))
+            .optional()?;
+        if let Some(table) = broken {
+            return Err(StoreError::Data(format!(
+                "schema migration {} leaves a broken reference in {table}",
+                version + 1
+            )));
+        }
         transaction.pragma_update(None, "user_version", version + 1)?;
         transaction.commit()?;
     }

@@ -8,9 +8,10 @@ the user guide (commands, config keys, statuses); `docs/json.md` and
 ## What it is
 
 `ck` (Context Knowledge) is a personal knowledge base for one owner who switches
-between coding harnesses (Claude Code, Codex CLI, Oh My Pi, OpenCode) and
-machines. It reads past agent sessions, extracts durable knowledge with an LLM,
-and lets an agent pull it with one CLI call when its own memory is not enough.
+between coding harnesses (Claude Code, Codex CLI, Oh My Pi, OpenCode, Antigravity
+CLI) and machines. It reads past agent sessions, extracts durable knowledge with
+an LLM, and lets an agent pull it with one CLI call when its own memory is not
+enough.
 
 Owner decisions that shape everything (2026-12-07, full list in
 `.works/persistent-memory/brief.md`):

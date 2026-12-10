@@ -73,7 +73,14 @@ fn collect_keys(value: &Value, keys: &mut BTreeSet<String>) {
 fn setup_twice_leaves_one_block_and_the_rest_identical() {
     let server = TestServer::start();
     let home = CollectHome::new();
-    for directory in [".claude", ".codex", ".omp/agent", "config/opencode"] {
+    for directory in [
+        ".claude",
+        ".codex",
+        ".omp/agent",
+        "config/opencode",
+        ".gemini/antigravity-cli",
+        ".gemini/config",
+    ] {
         std::fs::create_dir_all(home.home().join(directory)).unwrap();
     }
     std::fs::write(home.home().join(".claude/CLAUDE.md"), "# Claude notes\n").unwrap();
@@ -81,6 +88,11 @@ fn setup_twice_leaves_one_block_and_the_rest_identical() {
     std::fs::write(
         home.home().join("config/opencode/AGENTS.md"),
         "# OpenCode notes\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.home().join(".gemini/config/AGENTS.md"),
+        "# Agy notes\n",
     )
     .unwrap();
     std::fs::write(home.home().join(".claude/settings.json"), "{\"a\":1}\n").unwrap();
@@ -94,6 +106,7 @@ fn setup_twice_leaves_one_block_and_the_rest_identical() {
         (".claude/CLAUDE.md", "# Claude notes\n"),
         (".codex/AGENTS.md", "# Codex notes"),
         ("config/opencode/AGENTS.md", "# OpenCode notes\n"),
+        (".gemini/config/AGENTS.md", "# Agy notes\n"),
     ];
     for (name, original) in files {
         let text = std::fs::read_to_string(home.home().join(name)).unwrap();
@@ -108,6 +121,7 @@ fn setup_twice_leaves_one_block_and_the_rest_identical() {
         ".codex/AGENTS.md",
         ".omp/agent/AGENTS.md",
         "config/opencode/AGENTS.md",
+        ".gemini/config/AGENTS.md",
     ]
     .into_iter()
     .map(|name| {
@@ -123,7 +137,7 @@ fn setup_twice_leaves_one_block_and_the_rest_identical() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert_eq!(
         stdout_of(&output).matches("block unchanged").count(),
-        4,
+        5,
         "{}",
         stdout_of(&output)
     );
@@ -132,6 +146,7 @@ fn setup_twice_leaves_one_block_and_the_rest_identical() {
         ".codex/AGENTS.md",
         ".omp/agent/AGENTS.md",
         "config/opencode/AGENTS.md",
+        ".gemini/config/AGENTS.md",
     ]
     .into_iter()
     .enumerate()

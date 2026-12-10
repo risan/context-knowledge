@@ -83,14 +83,16 @@ pub enum Harness {
     Codex,
     Omp,
     Opencode,
+    Agy,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 4] = [
+    pub const ALL: [Harness; 5] = [
         Harness::Claude,
         Harness::Codex,
         Harness::Omp,
         Harness::Opencode,
+        Harness::Agy,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -99,6 +101,7 @@ impl Harness {
             Harness::Codex => "codex",
             Harness::Omp => "omp",
             Harness::Opencode => "opencode",
+            Harness::Agy => "agy",
         }
     }
 
@@ -108,6 +111,7 @@ impl Harness {
             "codex" => Some(Harness::Codex),
             "omp" => Some(Harness::Omp),
             "opencode" => Some(Harness::Opencode),
+            "agy" => Some(Harness::Agy),
             _ => None,
         }
     }
@@ -505,7 +509,7 @@ mod tests {
         );
 
         let names: Vec<&str> = Harness::ALL.iter().map(Harness::as_str).collect();
-        assert_eq!(names, ["claude", "codex", "omp", "opencode"]);
+        assert_eq!(names, ["claude", "codex", "omp", "opencode", "agy"]);
         for harness in Harness::ALL {
             assert_eq!(Harness::parse(harness.as_str()), Some(harness));
         }

@@ -2,9 +2,9 @@ mod common;
 
 use common::proxy::RecordingProxy;
 use common::sessions::{
-    CollectHome, FixtureTurn, append_claude, append_codex, append_omp, append_opencode, append_raw,
-    claude_session, claude_subagent, codex_session, forget_touched, omp_child, omp_session,
-    opencode_db, opencode_session,
+    CollectHome, FixtureTurn, agy_conversation, append_claude, append_codex, append_omp,
+    append_opencode, append_raw, claude_session, claude_subagent, codex_session, forget_touched,
+    omp_child, omp_session, opencode_db, opencode_session,
 };
 use common::{TEST_DEVICE, TestServer, free_port_url};
 use jiff::Timestamp;
@@ -164,9 +164,9 @@ fn mixed_outcomes(home: &CollectHome, server: &TestServer) {
     );
 }
 
-const ONE_SESSION_SUMMARY: &str = "claude: 1 sessions, 1 turns\ncodex: not installed\nomp: not installed\nopencode: not installed\nskipped: 0 excluded, 0 own jobs, 0 outside include roots, 0 before setup, 0 with unknown parent\nuploaded 1 sessions, 1 turns\n";
+const ONE_SESSION_SUMMARY: &str = "claude: 1 sessions, 1 turns\ncodex: not installed\nomp: not installed\nopencode: not installed\nagy: not installed\nskipped: 0 excluded, 0 own jobs, 0 outside include roots, 0 before setup, 0 with unknown parent\nuploaded 1 sessions, 1 turns\n";
 
-const MIXED_SUMMARY: &str = "claude: 4 sessions, 3 turns\ncodex: not installed\nomp: not installed\nopencode: not installed\nskipped: 0 excluded, 0 own jobs, 0 outside include roots, 0 before setup, 0 with unknown parent\nuploaded 1 sessions, 1 turns\n";
+const MIXED_SUMMARY: &str = "claude: 4 sessions, 3 turns\ncodex: not installed\nomp: not installed\nopencode: not installed\nagy: not installed\nskipped: 0 excluded, 0 own jobs, 0 outside include roots, 0 before setup, 0 with unknown parent\nuploaded 1 sessions, 1 turns\n";
 
 #[test]
 fn collect_sees_only_the_test_home() {
@@ -177,7 +177,7 @@ fn collect_sees_only_the_test_home() {
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let text = stdout_of(&output);
-    for harness in ["claude", "codex", "omp", "opencode"] {
+    for harness in ["claude", "codex", "omp", "opencode", "agy"] {
         assert!(
             text.contains(&format!("{harness}: not installed")),
             "{text}"
@@ -201,6 +201,18 @@ fn collects_each_harness_into_normalized_form() {
         ts("2026-12-01T11:00:00Z"),
         &[FixtureTurn::User("prompt")],
     );
+    agy_conversation(home.home(), "agy-1", None, &cwd, start, &setup_turns());
+    agy_conversation(
+        home.home(),
+        "agy-2",
+        Some("agy-1"),
+        &cwd,
+        ts("2026-12-01T11:00:00Z"),
+        &[
+            FixtureTurn::Injected("task from the parent"),
+            FixtureTurn::Assistant("sub-agent answer"),
+        ],
+    );
 
     let output = home.ck(&server, &["collect", "--history"], None);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
@@ -210,6 +222,7 @@ fn collects_each_harness_into_normalized_form() {
         (ck::model::Harness::Codex, "codex-1"),
         (ck::model::Harness::Omp, "omp-1"),
         (ck::model::Harness::Opencode, "opencode-1"),
+        (ck::model::Harness::Agy, "agy-1"),
     ] {
         let row = session_row(&server, harness, session);
         assert_eq!(row.cwd, cwd);
@@ -238,6 +251,97 @@ fn collects_each_harness_into_normalized_form() {
         vec![(ck::model::Author::Assistant, "prompt".to_string())]
     );
     assert!(subagent.is_file());
+    let agy_child = session_row(&server, ck::model::Harness::Agy, "agy-2");
+    assert_eq!(agy_child.parent.as_deref(), Some("agy-1"));
+    assert_eq!(
+        turn_texts(&server, ck::model::Harness::Agy, "agy-2"),
+        vec![(ck::model::Author::Assistant, "sub-agent answer".to_string())]
+    );
+}
+
+#[test]
+fn harnesses_setting_chooses_what_collect_reads() {
+    let server = TestServer::start();
+    let home = CollectHome::new();
+    let repo = home.repo("widgets", "git@github.com:acme/widgets.git");
+    let cwd = repo.to_str().unwrap().to_string();
+    let start = ts("2026-12-01T10:00:00Z");
+    claude_session(
+        home.home(),
+        &cwd,
+        "claude-1",
+        start,
+        &[FixtureTurn::User("claude hi")],
+    );
+    agy_conversation(
+        home.home(),
+        "agy-1",
+        None,
+        &cwd,
+        start,
+        &[FixtureTurn::User("agy hi")],
+    );
+    let collected = |server: &TestServer| -> Vec<(ck::model::Harness, String)> {
+        let mut rows: Vec<(ck::model::Harness, String)> = server
+            .store()
+            .list_sessions(false, 500)
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.harness, row.session))
+            .collect();
+        rows.sort();
+
+        rows
+    };
+
+    home.write_config("[collect]\nharnesses = [\"agy\"]\n");
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    let text = stdout_of(&output);
+    assert!(
+        text.starts_with("agy: 1 sessions, 1 turns\nskipped:"),
+        "{text}"
+    );
+    assert_eq!(
+        collected(&server),
+        vec![(ck::model::Harness::Agy, "agy-1".to_string())]
+    );
+
+    // An empty list collects nothing and leaves stored sessions alone.
+    home.write_config("[collect]\nharnesses = []\n");
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).starts_with("skipped:"),
+        "{}",
+        stdout_of(&output)
+    );
+    assert_eq!(collected(&server).len(), 1);
+
+    home.write_config("[collect]\n");
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+    assert!(
+        stdout_of(&output).contains("uploaded 1 sessions, 1 turns"),
+        "{}",
+        stdout_of(&output)
+    );
+    assert_eq!(
+        collected(&server),
+        vec![
+            (ck::model::Harness::Claude, "claude-1".to_string()),
+            (ck::model::Harness::Agy, "agy-1".to_string()),
+        ]
+    );
+
+    home.write_config("[collect]\nharnesses = [\"claude\", \"gemini\"]\n");
+    let output = home.ck(&server, &["collect", "--history"], None);
+    assert_eq!(output.status.code(), Some(2), "{}", stdout_of(&output));
+    assert!(
+        stderr_of(&output).contains("\"gemini\""),
+        "{}",
+        stderr_of(&output)
+    );
 }
 
 #[test]
@@ -974,7 +1078,7 @@ fn missing_harnesses_report_zero_sessions() {
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     let text = stdout_of(&output);
-    for harness in ["claude", "omp", "opencode"] {
+    for harness in ["claude", "omp", "opencode", "agy"] {
         assert!(
             text.contains(&format!("{harness}: not installed")),
             "{text}"

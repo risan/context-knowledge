@@ -6,6 +6,7 @@ pub const MIGRATIONS: &[&str] = &[
     MIGRATION_5,
     MIGRATION_6,
     MIGRATION_7,
+    MIGRATION_8,
 ];
 
 const MIGRATION_1: &str = r#"
@@ -292,4 +293,32 @@ CREATE TABLE session_repos (
     ord INTEGER NOT NULL,
     PRIMARY KEY (session_seq, repo)
 ) STRICT;
+"#;
+
+// Adds agy to the harnesses a session may come from. SQLite cannot change a
+// CHECK in place, so the table is rebuilt (run with foreign keys off).
+const MIGRATION_8: &str = r#"
+CREATE TABLE sessions_new (
+    seq INTEGER PRIMARY KEY,
+    harness TEXT NOT NULL CHECK (harness IN ('claude', 'codex', 'omp', 'opencode', 'agy')),
+    native_id TEXT NOT NULL,
+    parent_native_id TEXT,
+    device TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    repo TEXT,
+    started_at TEXT NOT NULL,
+    turn_count INTEGER NOT NULL,
+    extracted_turns INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (harness, native_id)
+) STRICT;
+INSERT INTO sessions_new (seq, harness, native_id, parent_native_id, device, cwd, repo,
+    started_at, turn_count, extracted_turns, created_at, updated_at)
+SELECT seq, harness, native_id, parent_native_id, device, cwd, repo,
+    started_at, turn_count, extracted_turns, created_at, updated_at
+FROM sessions;
+DROP TABLE sessions;
+ALTER TABLE sessions_new RENAME TO sessions;
+CREATE INDEX sessions_updated ON sessions (updated_at);
 "#;

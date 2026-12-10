@@ -182,7 +182,8 @@ fn value_candidates(value: &Value, join_command_arrays: bool) -> Vec<String> {
 fn walk(value: &Value, key: Option<&str>, join_command_arrays: bool, out: &mut Vec<String>) {
     match value {
         Value::String(text) => {
-            if matches!(key, Some("command" | "cmd")) {
+            // `CommandLine` is the shell command of agy's `run_command`.
+            if matches!(key, Some("command" | "cmd" | "CommandLine")) {
                 out.extend(shell_value_candidates(text));
             } else if whole_value_candidate(text) {
                 out.push(text.clone());

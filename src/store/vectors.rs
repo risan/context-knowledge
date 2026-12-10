@@ -532,6 +532,10 @@ mod tests {
             error.to_string().contains("is newer than this ck"),
             "{error}"
         );
+        let foreign_keys: i64 = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
     }
 
     #[test]

@@ -67,7 +67,7 @@ struct PartData {
     state: Option<PartState>,
 }
 
-fn open_read_only(db: &Path) -> Result<Connection, String> {
+pub(crate) fn open_read_only(db: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open {}: {error}", db.display()))?;
     conn.busy_timeout(BUSY_TIMEOUT)
@@ -76,7 +76,11 @@ fn open_read_only(db: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn has_columns(conn: &Connection, table: &str, columns: &[&str]) -> Result<bool, String> {
+pub(crate) fn has_columns(
+    conn: &Connection,
+    table: &str,
+    columns: &[&str],
+) -> Result<bool, String> {
     let mut statement = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(|error| format!("cannot read the schema of {table}: {error}"))?;

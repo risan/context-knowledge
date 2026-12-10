@@ -380,6 +380,9 @@ pub struct SessionCounts {
     pub codex: i64,
     pub omp: i64,
     pub opencode: i64,
+    // A new client reading an older server sees no agy sessions.
+    #[serde(default)]
+    pub agy: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

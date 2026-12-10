@@ -165,8 +165,11 @@ pub async fn report_collect_run(
     Extension(device): Extension<Device>,
     Json(report): Json<CollectRunReport>,
 ) -> Result<Json<CollectRunView>, ApiError> {
-    if report.harnesses.len() > 4 {
-        return Err(ApiError::invalid("at most 4 harness reports"));
+    if report.harnesses.len() > model::Harness::ALL.len() {
+        return Err(ApiError::invalid(format!(
+            "at most {} harness reports",
+            model::Harness::ALL.len()
+        )));
     }
     if report.unknown_format_sessions.len() > 20 {
         return Err(ApiError::invalid("at most 20 unknown-format sessions"));

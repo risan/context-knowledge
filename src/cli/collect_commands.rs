@@ -189,6 +189,11 @@ pub fn setup(server: Option<String>) -> Result<(), Failure> {
         &paths.opencode_instructions,
         opencode_installed,
     )?;
+    update_instruction(
+        Harness::Agy,
+        &paths.agy_instructions,
+        paths.agy_root.is_dir(),
+    )?;
 
     install_timer(&paths)?;
 

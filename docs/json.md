@@ -35,7 +35,7 @@ A refused HTTP request answers with:
 ## `ck status --json`
 
 ```json
-{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"failure_events":0,"tokens":{"input_tokens":52000,"cached_input_tokens":31000,"output_tokens":6400},"paused_providers":[],"waiting_for_earlier":0,"skipped_subagent_jobs":0,"pending":[],"running":[],"failed":[]}}
+{"server":"http://127.0.0.1:7878","reachable":true,"server_version":"0.1.0","client_version":"0.1.0","device":"laptop","records":{"total":4,"unverified":1,"confirmed":2,"outdated":1,"conflict":0,"archived":0},"collection":{"sessions":{"total":1,"claude":1,"codex":0,"omp":0,"opencode":0,"agy":0},"runs":[{"device":"laptop","received_at":"2026-12-08T10:02:00Z","started_at":"2026-12-08T10:00:00Z","finished_at":"2026-12-08T10:01:00Z","history":false,"result":"ok","harnesses":[{"harness":"claude","installed":true,"sessions":1,"turns":12,"malformed":0,"unknown_format":0,"error":null}],"skipped":{"own_job":0,"excluded":0,"outside_include":0,"before_setup":0,"unresolved_parent":0},"unknown_format_sessions":[],"errors":[],"next_run_at":"2026-12-08T10:15:00Z"}]},"jobs":{"counts":{"pending":2,"running":1,"failed":0,"done":3},"waiting_sessions":0,"findings":{"accepted":7,"rejected":1,"invalid":0},"failure_events":0,"tokens":{"input_tokens":52000,"cached_input_tokens":31000,"output_tokens":6400},"paused_providers":[],"waiting_for_earlier":0,"skipped_subagent_jobs":0,"pending":[],"running":[],"failed":[]}}
 ```
 
 - `server` — the configured server URL.
@@ -45,7 +45,7 @@ A refused HTTP request answers with:
 - `records` — counts: `total`, `unverified`, `confirmed`, `outdated`, `conflict`,
   `archived`.
 - `collection` — the collected sessions and the latest run per device:
-  - `sessions` — counts: `total`, `claude`, `codex`, `omp`, `opencode`.
+  - `sessions` — counts: `total`, `claude`, `codex`, `omp`, `opencode`, `agy`.
   - `runs` — one entry per device that ran `ck collect`, ordered by device.
     - `device` — the device that ran it; `received_at` — when the server stored it.
     - `started_at`, `finished_at` — the run's window; `history` — whether the run
