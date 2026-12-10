@@ -11,6 +11,8 @@ pub const MAX_PATHS: usize = 8;
 pub const FILE_LINES: usize = 200;
 pub const LINE_CUT: usize = 300;
 pub const MAX_MATCHES: usize = 50;
+/// Matching lines taken from one file, so one file cannot fill the evidence.
+pub const FILE_MATCHES: usize = 5;
 pub const DIR_ENTRIES: usize = 50;
 pub const SCAN_BYTES: usize = 1 << 20;
 
@@ -206,35 +208,31 @@ pub fn base64_only(text: &str) -> bool {
         })
 }
 
-/// Parses `git grep -z` output: `<sha>:<path>\0<line>\0<text>\n` per match.
-pub fn parse_grep_output(output: &[u8]) -> Vec<(String, u32, String)> {
-    let mut matches = Vec::new();
-    for record in output.split(|byte| *byte == b'\n') {
-        if record.is_empty() {
-            continue;
-        }
-        let mut fields = record.splitn(3, |byte| *byte == 0);
-        let (Some(head), Some(line), Some(text)) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let Ok(head) = std::str::from_utf8(head) else {
-            continue;
-        };
-        let Some((_, path)) = head.split_once(':') else {
-            continue;
-        };
-        let Ok(line) = std::str::from_utf8(line) else {
-            continue;
-        };
-        let Ok(line) = line.parse::<u32>() else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(text).to_string();
-        matches.push((path.to_string(), line, text));
-    }
+/// Parses `git grep -l -z` output: `<sha>:<path>\0` per matching file.
+pub fn parse_grep_files(output: &[u8]) -> Vec<String> {
+    output
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .filter_map(|entry| entry.split_once(':'))
+        .map(|(_, path)| path.to_string())
+        .collect()
+}
 
-    matches
+/// The 1-based numbers and text of the first `limit` cleaned lines holding a
+/// term, ignoring case. `terms` are lowercase. Lines emptied by cleaning or
+/// holding only base64 never match.
+fn matching_lines(cleaned: &[String], terms: &[String], limit: usize) -> Vec<(u32, String)> {
+    cleaned
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| !text.is_empty() && !base64_only(text))
+        .filter(|(_, text)| {
+            let lower = text.to_lowercase();
+            terms.iter().any(|term| lower.contains(term.as_str()))
+        })
+        .take(limit)
+        .map(|(index, text)| (index as u32 + 1, cut_line(text)))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -564,57 +562,42 @@ pub fn gather(
         files.push(file);
     }
 
-    let mut grep_args: Vec<String> = vec![
-        "grep".to_string(),
-        "-z".to_string(),
-        "-n".to_string(),
-        "-I".to_string(),
-        "-F".to_string(),
-        "-i".to_string(),
-        "--full-name".to_string(),
-        "--no-color".to_string(),
-        "--max-count".to_string(),
-        "5".to_string(),
-    ];
+    // Git only names the matching files: printing the matching lines would
+    // copy whole lines, and one minified or single-line data file can hold
+    // tens of megabytes on one line. The lines come from the cleaned file,
+    // which also skips files too large to scan.
+    let mut grep_args: Vec<&str> = vec!["grep", "-l", "-z", "-I", "-F", "-i", "--full-name"];
     for term in &spec.terms {
-        grep_args.push("-e".to_string());
-        grep_args.push(term.clone());
+        grep_args.push("-e");
+        grep_args.push(term);
     }
-    grep_args.push(sha.clone());
-    grep_args.push("--".to_string());
-    let borrowed: Vec<&str> = grep_args.iter().map(String::as_str).collect();
-    let (code, stdout) = git(&top, &borrowed, deadline)?;
+    grep_args.push(&sha);
+    grep_args.push("--");
+    let (code, stdout) = git(&top, &grep_args, deadline)?;
+    if code != 0 && code != 1 {
+        return Err(git_failure(code, &[]));
+    }
+    let terms: Vec<String> = spec.terms.iter().map(|term| term.to_lowercase()).collect();
     let mut matches = Vec::new();
-    if code == 0 {
-        for (path, line, _text) in parse_grep_output(&stdout) {
-            if matches.len() >= MAX_MATCHES {
-                break;
-            }
-            let cleaned = match cleaned_files.get(&path) {
-                Some(cleaned) => cleaned,
-                None => {
-                    let (_, cleaned) = file_evidence(&top, &sha, &path, deadline)?;
-                    let Some(cleaned) = cleaned else {
-                        continue;
-                    };
-                    cleaned_files.insert(path.clone(), cleaned);
-                    cleaned_files.get(&path).expect("just inserted")
-                }
-            };
-            let Some(text) = cleaned.get(line as usize - 1) else {
+    for path in parse_grep_files(&stdout) {
+        if matches.len() >= MAX_MATCHES {
+            break;
+        }
+        if !cleaned_files.contains_key(&path) {
+            let (_, cleaned) = file_evidence(&top, &sha, &path, deadline)?;
+            let Some(cleaned) = cleaned else {
                 continue;
             };
-            if text.is_empty() || base64_only(text) {
-                continue;
-            }
+            cleaned_files.insert(path.clone(), cleaned);
+        }
+        let limit = FILE_MATCHES.min(MAX_MATCHES - matches.len());
+        for (line, text) in matching_lines(&cleaned_files[&path], &terms, limit) {
             matches.push(EvidenceMatch {
-                path,
+                path: path.clone(),
                 line,
-                text: cut_line(text),
+                text,
             });
         }
-    } else if code != 1 {
-        return Err(git_failure(code, &[]));
     }
 
     let mut evidence = Evidence {
@@ -715,16 +698,37 @@ mod tests {
 
     #[test]
     fn grep_output_parses_paths_with_colons() {
-        let output =
-            b"0123456789abcdef0123456789abcdef01234567:a:b/config.toml\x001\x00port = 7878\n";
+        let output = b"0123456789abcdef0123456789abcdef01234567:a:b/config.toml\x00\
+                       0123456789abcdef0123456789abcdef01234567:src/main.rs\x00";
 
-        let parsed = parse_grep_output(output);
+        assert_eq!(
+            parse_grep_files(output),
+            vec!["a:b/config.toml".to_string(), "src/main.rs".to_string()]
+        );
+        assert!(parse_grep_files(b"").is_empty());
+    }
 
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].0, "a:b/config.toml");
-        assert_eq!(parsed[0].1, 1);
-        assert_eq!(parsed[0].2, "port = 7878");
-        assert!(parse_grep_output(b"").is_empty());
+    #[test]
+    fn matching_lines_ignore_case_skip_cleaned_lines_and_stop_at_the_limit() {
+        let cleaned: Vec<String> = [
+            "PORT = 7878",
+            "",
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5port",
+            "other",
+            "port again",
+            "port third",
+        ]
+        .map(String::from)
+        .to_vec();
+        let terms = vec!["port".to_string()];
+
+        assert_eq!(
+            matching_lines(&cleaned, &terms, 2),
+            vec![
+                (1, "PORT = 7878".to_string()),
+                (5, "port again".to_string())
+            ]
+        );
     }
 
     #[test]
