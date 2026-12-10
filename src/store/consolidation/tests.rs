@@ -2285,6 +2285,65 @@ fn inputs_are_consumed_once_and_capped() {
 }
 
 #[test]
+fn a_run_that_leaves_inputs_queues_the_next_one_at_once() {
+    // Two inputs of 201 records each: one run takes at most 400 records, so the
+    // backlog needs two runs and the second must not wait for the schedule.
+    let mut store = Store::open_in_memory().unwrap();
+    for input in 0..2 {
+        let mut ids = Vec::new();
+        for index in 0..201 {
+            ids.push(
+                make_record(
+                    &mut store,
+                    &format!("Backlog record {input}-{index}"),
+                    &format!("body {input} {index}"),
+                    "global",
+                    Status::Unverified,
+                    Vec::new(),
+                    at(T0),
+                    None,
+                )
+                .id,
+            );
+        }
+        seed_input(&mut store, &format!("backlog{input}"), &ids);
+    }
+    let now = t_run();
+    store
+        .start_consolidation(super::Trigger::Schedule, 90, now)
+        .unwrap();
+
+    drive(&mut store, now, &|_| "{}".to_string());
+
+    let runs: Vec<(i64, String, String)> = store
+        .conn
+        .prepare(
+            "SELECT j.id, j.state, r.trigger FROM jobs j
+             JOIN consolidation_runs r ON r.job_id = j.id ORDER BY j.id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(
+        runs.iter()
+            .all(|(_, state, trigger)| state == "done" && trigger == "schedule")
+    );
+    let reviewed: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM consolidation_inputs", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        reviewed, 2,
+        "every input is reviewed and no third run starts"
+    );
+}
+
+#[test]
 fn apply_error_fails_the_run_and_frees_the_queue() {
     let mut store = Store::open_in_memory().unwrap();
     make_record(

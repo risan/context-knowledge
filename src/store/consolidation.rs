@@ -127,6 +127,32 @@ pub(crate) fn is_frozen(
     Ok(frozen)
 }
 
+/// Queues a new consolidation run; the caller holds the transaction.
+fn insert_run(
+    conn: &Connection,
+    trigger: &str,
+    unused_days: i64,
+    now: Timestamp,
+) -> Result<i64, StoreError> {
+    let progress = ConsolidationProgress::start(unused_days);
+    let progress_text = serde_json::to_string(&progress)
+        .map_err(|error| StoreError::Data(format!("cannot serialize progress: {error}")))?;
+    let now_text = now.to_string();
+    conn.execute(
+        "INSERT INTO jobs (job_type, state, order_at, step, progress, attempts, failures,
+                           created_at, updated_at)
+         VALUES ('consolidation', 'pending', ?1, 'review', ?2, 0, 0, ?1, ?1)",
+        params![now_text, progress_text],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO consolidation_runs (job_id, trigger, created_at) VALUES (?1, ?2, ?3)",
+        params![id, trigger, now_text],
+    )?;
+
+    Ok(id)
+}
+
 impl Store {
     pub fn start_consolidation(
         &mut self,
@@ -162,21 +188,7 @@ impl Store {
             return Ok((id, StartOutcome::Open));
         }
 
-        let progress = ConsolidationProgress::start(unused_days);
-        let progress_text = serde_json::to_string(&progress)
-            .map_err(|error| StoreError::Data(format!("cannot serialize progress: {error}")))?;
-        let now_text = now.to_string();
-        transaction.execute(
-            "INSERT INTO jobs (job_type, state, order_at, step, progress, attempts, failures,
-                               created_at, updated_at)
-             VALUES ('consolidation', 'pending', ?1, 'review', ?2, 0, 0, ?1, ?1)",
-            params![now_text, progress_text],
-        )?;
-        let id = transaction.last_insert_rowid();
-        transaction.execute(
-            "INSERT INTO consolidation_runs (job_id, trigger, created_at) VALUES (?1, ?2, ?3)",
-            params![id, trigger.as_str(), now_text],
-        )?;
+        let id = insert_run(&transaction, trigger.as_str(), unused_days, now)?;
         transaction.commit()?;
 
         Ok((id, StartOutcome::Queued))
@@ -2711,6 +2723,19 @@ fn apply_run(
          WHERE id = ?1",
         params![applier.run, progress_text, stats_text, now.to_string()],
     )?;
+    // A run reviews at most `MAX_RUN_RECORDS`: when it had to leave inputs, the
+    // next run starts now rather than at the next scheduled slot, or a large
+    // extraction would take weeks of nightly runs to review. A run that bound
+    // nothing does not chain, so leftovers that never fit cannot loop.
+    let reviewed = !progress.inputs.is_empty() || !progress.records.is_empty();
+    if reviewed && (progress.left.jobs > 0 || progress.left.queries > 0) {
+        let trigger: String = conn.query_row(
+            "SELECT trigger FROM consolidation_runs WHERE job_id = ?1",
+            [applier.run],
+            |row| row.get(0),
+        )?;
+        insert_run(conn, &trigger, progress.unused_days, now)?;
+    }
 
     Ok(ApplyOutcome::Applied)
 }

@@ -155,10 +155,11 @@ schedules                                 consolidation (daily), Markdown export
   failed run resumes at the next scheduled slot; one run saw 271 invalid answers
   and left 2 sweeps unfinished.
 - **Consolidation throughput.** A run reviews at most ~400 records
-  (`MAX_RUN_RECORDS`), so the nightly schedule alone cannot catch up after a
-  large extraction (11k records would take weeks). 2026-12-11 the backlog was
-  cleared with back-to-back `ck consolidate` runs on Claude Sonnet with
-  600 000-char batches (60 records per call, ~60 records/minute).
+  (`MAX_RUN_RECORDS`); a run that leaves inputs queues the next run when it
+  applies (same trigger), and a run that bound nothing never chains. Before
+  this, the daily schedule alone needed weeks for an 11k-record extraction.
+  2026-12-11 the backlog ran on Claude Sonnet with 600 000-char batches
+  (60 records per call, ~45–60 records/minute).
 - **Search quality:** `ck eval` v2 paraphrased hit@5 0.87 (gate 0.85), held-out
   0.78, cross-language 0.75. `RRF_K` 20 came from the v1 work; `VECTOR_WEIGHT` 3
   was chosen on v2 TUNE only. These are retrieval scores on a fixed synthetic

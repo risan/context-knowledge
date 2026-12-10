@@ -633,8 +633,8 @@ Defaults per kind:
 - A consolidation call reviews 20 records at the default 150 000 and more for
   a provider that allows more (one per 7 500 chars, at most 60), so a
   large-context model needs fewer calls. A run reviews at most about 400
-  records; a large backlog takes several runs (`ck consolidate` queues the next
-  one at once).
+  records; when it leaves sessions unreviewed, the next run starts as soon as it
+  finishes, so a large backlog is reviewed in one go rather than one run a day.
 - A model answer is read from its first `{` to the end of that JSON object;
   text after it is ignored. An answer whose object is broken fails the step
   (and is retried) rather than being read from an object nested inside it.
