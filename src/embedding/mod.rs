@@ -718,6 +718,8 @@ pub struct Semantic {
     engine: std::sync::RwLock<Option<Engine>>,
     prepared: std::sync::Mutex<Prepared>,
     strict: std::sync::atomic::AtomicBool,
+    draining: std::sync::atomic::AtomicBool,
+    applying: std::sync::atomic::AtomicBool,
 }
 
 struct Engine {
@@ -758,6 +760,34 @@ impl Drop for StrictGuard<'_> {
     }
 }
 
+/// Held by the thread that embeds the queue; see `Semantic::draining`.
+pub struct DrainGuard<'a> {
+    semantic: &'a Semantic,
+}
+
+/// Held while an embedded batch is written to the database and to the index.
+/// A batch clears the queue before its vectors reach the index, so a reader
+/// that only checks the queue can miss them; see `Semantic::applying`.
+pub struct ApplyGuard<'a> {
+    semantic: &'a Semantic,
+}
+
+impl Drop for ApplyGuard<'_> {
+    fn drop(&mut self) {
+        self.semantic
+            .applying
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.semantic
+            .draining
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl std::fmt::Debug for Semantic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Semantic")
@@ -775,6 +805,8 @@ impl Semantic {
             engine: std::sync::RwLock::new(None),
             prepared: std::sync::Mutex::new(Prepared::empty()),
             strict: std::sync::atomic::AtomicBool::new(false),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            applying: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -789,6 +821,8 @@ impl Semantic {
             })),
             prepared: std::sync::Mutex::new(Prepared::empty()),
             strict: std::sync::atomic::AtomicBool::new(false),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            applying: std::sync::atomic::AtomicBool::new(false),
         };
 
         Arc::new(semantic)
@@ -827,6 +861,47 @@ impl Semantic {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|engine| Arc::clone(&engine.embedder))
+    }
+
+    /// Marks the calling thread as the one embedding the queue until the guard
+    /// drops. Without it nothing will ever empty the queue, so no one should
+    /// wait for it.
+    pub fn draining(&self) -> DrainGuard<'_> {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        DrainGuard { semantic: self }
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Held while a batch is written to the database and the index; see
+    /// `ApplyGuard`.
+    pub fn applying(&self) -> ApplyGuard<'_> {
+        self.applying
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        ApplyGuard { semantic: self }
+    }
+
+    pub fn is_applying(&self) -> bool {
+        self.applying.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the model is absent or broken, so search answers from keywords
+    /// and nothing ever becomes ready.
+    pub fn is_missing_or_failed(&self) -> bool {
+        matches!(
+            self.state(),
+            EngineState::Disabled | EngineState::Missing | EngineState::Failed(_)
+        )
+    }
+
+    /// Whether the index is still being loaded or built.
+    pub fn is_building(&self) -> bool {
+        matches!(self.state(), EngineState::Loading | EngineState::Indexing)
     }
 
     pub fn dims(&self) -> Option<usize> {

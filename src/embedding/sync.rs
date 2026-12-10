@@ -8,7 +8,10 @@ use crate::embedding::test_hash::TestHash;
 use crate::embedding::{EngineState, Semantic};
 use crate::store::{Store, StoreError};
 
-pub const EMBED_BATCH: usize = 256;
+/// Records embedded between two index updates. A new record is searchable by
+/// vector only after its batch is applied, so a small batch keeps that lag to
+/// seconds.
+pub const EMBED_BATCH: usize = 32;
 
 pub fn start(
     db: std::path::PathBuf,
@@ -83,6 +86,7 @@ fn run(db: std::path::PathBuf, config: EmbeddingConfig, semantic: &Semantic, sto
 }
 
 pub fn drain(store: &mut Store, semantic: &Semantic, stop: &AtomicBool) {
+    let _draining = semantic.draining();
     loop {
         if stop.load(Ordering::SeqCst) {
             return;

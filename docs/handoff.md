@@ -83,6 +83,27 @@ schedules                                 consolidation (daily), Markdown export
   and applying, so a later session is judged against an earlier one's records.
   A failed job releases later work. Extraction itself runs in parallel; judging
   is serial. This is the throughput limit (see below).
+- **Judge candidates are a set.** A judge answer stays valid while the set of
+  `(record id, version)` it was made against is unchanged; their rank order is
+  not compared (it moves with index statistics). Sets are stored sorted by id,
+  but progress saved earlier holds rank order, so compare with `same_members`.
+  The full candidate scan (`final_check`) runs once, when every finding is
+  decided. Every path that decides and applies a finding (the claim, the
+  `submit_result` tail, the claim's empty-turns branch, `submit_judge`) waits
+  through `must_wait` while an earlier session's job is in progress or the
+  vector index is behind: the engine is still loading or indexing, a batch is
+  being applied, or a record changed in the last two minutes is still queued.
+  A model that is off, missing or failed never holds the queue. Without this,
+  a finding judged against a partial index is filed `new` and becomes a
+  duplicate.
+- **An assistant message is complete, not merely superseded.** OpenCode keeps
+  adding parts to an earlier assistant message after a later message exists, so
+  the reader ends a message only on `time.completed`, an `error`, or one hour
+  without a change to it or its parts (`ABANDONED_AFTER`). Ending it earlier
+  loses the rest of that message for good: the cursor never goes back.
+- **Link types are stored trimmed.** The store normalizes them on every write
+  (`normalize_state`) and the import normalizes again, so one relation has one
+  spelling and the conflict checks that compare the type string hold.
 - **Repo identity** is the normalized git remote; every trailing `.git` is
   stripped. A renamed clone keeps its records; a same-named repo with another
   remote does not.
@@ -115,8 +136,16 @@ schedules                                 consolidation (daily), Markdown export
 
 - **Judge is serial.** Sessions with 100–275 findings take 10–20 minutes each and
   hold up every later job. Throughput ~25–45 sessions/hour regardless of workers.
-- **Output tokens dominate cost.** Turning off the model's thinking mode, or a
-  cheaper judge, was never tried.
+  A temporary 3,000-record micro-benchmark with 275 findings took 46.7 s in claim
+  and 94.0 s in submit across 14 claim+submit cycles before the batch-lazy
+  candidate work, and 3.2 s and 6.6 s after it (dev build, keyword-only;
+  measured 2026-12-10, benchmark not committed). How much of a live 10–20-minute
+  session that store-side share was is not measured; model latency per step is
+  still there.
+- **Output tokens dominate cost.** `[jobs] judge` routes the judge step to its
+  own provider and `[providers.<name>] extra_body` sets provider-specific
+  request fields (for example a thinking switch), so a cheaper or non-thinking
+  judge can be configured; neither has been tried on live data.
 - **Invalid model JSON.** An extraction step with malformed JSON fails (seen on
   2 of ~600 jobs); automatic retries wait 1/4/16/64/256 minutes, then a manual
   `ck jobs retry` is needed. DeepSeek JSON mode is already on; JSON repair was

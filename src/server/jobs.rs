@@ -303,7 +303,15 @@ pub async fn retry(
     Path(id): Path<i64>,
 ) -> Result<Json<JobView>, ApiError> {
     let mut view = run_store(&state, move |store| store.retry_job(id, model::now())).await?;
-    view.route = state.jobs.routes.get(&view.job_type).cloned();
+    view.route = state
+        .jobs
+        .routes
+        .get(crate::store::jobs::route_key(
+            &view.job_type,
+            &view.step,
+            &state.jobs,
+        ))
+        .cloned();
 
     Ok(Json(view))
 }
@@ -1863,6 +1871,7 @@ mod tests {
             command: None,
             effort: None,
             home: None,
+            extra_body: None,
         };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handles = spawn_builtin_workers(

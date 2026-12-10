@@ -81,6 +81,7 @@ fn preparing_is_retried_for_claims_and_submits() {
         command: None,
         effort: None,
         home: None,
+        extra_body: None,
     };
     let host = Scripted {
         claims: AtomicUsize::new(0),
@@ -266,6 +267,7 @@ fn worker_forwards_usage_kind_and_answered() {
         command: None,
         effort: None,
         home: None,
+        extra_body: None,
     };
     let host = Recording {
         fake: &fake,

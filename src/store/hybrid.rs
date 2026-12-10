@@ -210,12 +210,15 @@ impl Store {
         let exact: HashSet<String> = seen.iter().cloned().collect();
         let mut hints: HashMap<String, String> = HashMap::new();
 
+        // Rows are fetched in fused order only until they cover `room`: the
+        // rows after that are never chosen.
         let current = self.group_candidates(
             params,
             &query,
             &terms,
             &or_terms,
             Freshness::Current,
+            room,
             now,
             &seen,
             &exact,
@@ -234,6 +237,7 @@ impl Store {
                 &terms,
                 &or_terms,
                 Freshness::Stale,
+                room - current.current.len(),
                 now,
                 &seen,
                 &exact,
@@ -302,6 +306,7 @@ impl Store {
         terms: &[String],
         or_terms: &[String],
         freshness: Freshness,
+        need: usize,
         now: Timestamp,
         seen: &HashSet<String>,
         exact: &HashSet<String>,
@@ -387,6 +392,10 @@ impl Store {
                 Freshness::Current => rows.current.push(fetched),
                 Freshness::Stale => rows.stale.push(fetched),
             }
+            // Current rows come first in the answer, so later ones add nothing.
+            if rows.current.len() >= need {
+                break;
+            }
         }
 
         Ok(rows)
@@ -463,7 +472,7 @@ impl Store {
              FROM records r JOIN records_fts fts ON fts.rowid = r.seq
              WHERE r.id = ?1 AND {FILTER}"
         );
-        let mut statement = self.conn.prepare(&sql)?;
+        let mut statement = self.conn.prepare_cached(&sql)?;
         let row = statement
             .query_row(
                 params![
@@ -1195,6 +1204,7 @@ mod tests {
                 &terms,
                 &or_terms,
                 Freshness::Current,
+                usize::MAX,
                 model::now(),
                 &std::collections::HashSet::new(),
                 &std::collections::HashSet::new(),
@@ -1245,6 +1255,7 @@ mod tests {
                 &terms,
                 &or_terms,
                 Freshness::Current,
+                usize::MAX,
                 model::now(),
                 &seen,
                 &std::collections::HashSet::new(),

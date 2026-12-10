@@ -43,6 +43,13 @@ fn query_text(query: &CandidateQuery) -> String {
     format!("{} {} {}", query.title, query.aliases.join(" "), query.body)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of `candidates` on this thread, for tests that bound the work a
+    /// step does.
+    pub(crate) static CANDIDATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn candidates(
     conn: &Connection,
     semantic: Option<&Semantic>,
@@ -50,6 +57,8 @@ pub fn candidates(
     query: &CandidateQuery,
     limit: usize,
 ) -> Result<Vec<StoredRecord>, StoreError> {
+    #[cfg(test)]
+    CANDIDATE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut exact = Vec::new();
     let mut exact_set = HashSet::new();
 
@@ -253,8 +262,10 @@ pub fn job_candidates(
 
     let mut vector = Vec::new();
     if let Some(semantic) = semantic.filter(|semantic| semantic.state() == EngineState::Ready) {
-        let query_vector = job_finding_vector(conn, semantic, index)?;
+        let dims = semantic.dims().unwrap_or(0);
+        let query_vector = job_finding_vector(conn, dims, index)?;
         if let Some(query_vector) = query_vector {
+            let floor = semantic.min_cosine();
             let mut scored = Vec::new();
             let mut statement = conn.prepare(
                 "SELECT idx, scale, vector FROM temp.job_finding_vectors WHERE idx < ?1",
@@ -269,13 +280,11 @@ pub fn job_candidates(
             for row in rows {
                 let (earlier, scale, blob) = row?;
                 let earlier = usize::try_from(earlier).unwrap_or(usize::MAX);
-                let Some(embedding) =
-                    Embedding::from_blob(&blob, scale as f32, semantic.dims().unwrap_or(0))
-                else {
+                let Some(embedding) = Embedding::from_blob(&blob, scale as f32, dims) else {
                     continue;
                 };
                 let cosine = query_vector.cosine(&embedding);
-                if cosine >= semantic.min_cosine()
+                if cosine >= floor
                     && !equal_group.contains(&earlier)
                     && findings[earlier].content.scope == finding.content.scope
                 {
@@ -306,7 +315,7 @@ pub fn job_candidates(
 
 fn job_finding_vector(
     conn: &Connection,
-    semantic: &Semantic,
+    dims: usize,
     index: usize,
 ) -> Result<Option<Embedding>, StoreError> {
     let row = conn
@@ -320,11 +329,7 @@ fn job_finding_vector(
         return Ok(None);
     };
 
-    Ok(Embedding::from_blob(
-        &blob,
-        scale as f32,
-        semantic.dims().unwrap_or(0),
-    ))
+    Ok(Embedding::from_blob(&blob, scale as f32, dims))
 }
 
 #[cfg(test)]

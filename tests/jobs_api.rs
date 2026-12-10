@@ -285,6 +285,7 @@ fn invalid_output_marks_failed_and_status_lists_it() {
 
     let body = status(&server);
     assert_eq!(body["jobs"]["counts"]["failed"], 1);
+    assert_eq!(body["jobs"]["failure_events"], 1);
     let last_error = body["jobs"]["failed"][0]["last_error"].as_str().unwrap();
     assert!(
         last_error.starts_with("invalid model output"),
@@ -292,22 +293,6 @@ fn invalid_output_marks_failed_and_status_lists_it() {
     );
     assert_eq!(server.store().counts().unwrap().total, 0);
 }
-
-#[test]
-fn status_reports_failure_events() {
-    let server = TestServer::start_with_config(CONFIG);
-    seed(&server);
-    enqueue(&server);
-    let step = claim(&server, 150_000);
-    let lease = step["lease"].as_str().unwrap();
-    let (code, _body) = submit(&server, 1, lease, "not json");
-    assert_eq!(code, 200);
-
-    let body = status(&server);
-
-    assert_eq!(body["jobs"]["failure_events"], 1);
-}
-
 #[test]
 fn retry_route_requeues_only_failed_jobs() {
     let server = TestServer::start_with_config(&format!("{CONFIG}extraction = \"fake\"\n"));

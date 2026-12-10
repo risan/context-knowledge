@@ -40,6 +40,10 @@ pub struct AppState {
 
 pub const PREPARE_BUDGET: Duration = Duration::from_secs(15);
 
+/// How long a stop waits for a scheduled export that is still running; under
+/// systemd's default 90 s stop timeout.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 pub struct Device {
     pub name: String,
@@ -252,7 +256,13 @@ pub fn serve(config: ServerConfig) -> Result<(), String> {
         .build()
         .map_err(|error| format!("cannot start the server runtime: {error}"))?;
 
-    runtime.block_on(run(config, store))
+    let result = runtime.block_on(run(config, store));
+    // A scheduled export runs on a blocking thread. Bound the wait for it so a
+    // slow `git push` cannot hold a stop past the service manager's own stop
+    // timeout; the next run pushes what an interrupted one committed.
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+
+    result
 }
 
 async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {

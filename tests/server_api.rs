@@ -68,26 +68,6 @@ fn revoked_token_is_refused_and_changes_nothing() {
     let (status, _) = server.api("GET", "/api/v1/status", Some(server.token()), None);
     assert_eq!(status, 200);
 }
-
-#[test]
-fn add_assigns_unverified_and_client_source() {
-    let server = TestServer::start();
-
-    let (status, body) = server.api(
-        "POST",
-        "/api/v1/records",
-        Some(server.token()),
-        Some(content_body("Deploy policy", "deploys weekly")),
-    );
-
-    assert_eq!(status, 201);
-    let body = parsed(&body);
-    assert_eq!(body["record"]["status"], "unverified");
-    assert_eq!(body["record"]["sources"].as_array().unwrap().len(), 1);
-    assert_eq!(body["record"]["sources"][0]["type"], "client");
-    assert_eq!(body["record"]["sources"][0]["device"], TEST_DEVICE);
-}
-
 #[test]
 fn scope_is_canonicalized_on_write() {
     let server = TestServer::start();
@@ -138,6 +118,7 @@ fn client_cannot_send_sources_or_status() {
     assert_eq!(response["record"]["status"], "unverified");
     assert_eq!(response["record"]["sources"].as_array().unwrap().len(), 1);
     assert_eq!(response["record"]["sources"][0]["type"], "client");
+    assert_eq!(response["record"]["sources"][0]["device"], TEST_DEVICE);
 }
 
 #[test]

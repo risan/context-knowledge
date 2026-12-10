@@ -26,7 +26,9 @@ fn run_export_kills_a_hung_child() {
     let error = run_export(&script, Path::new("/tmp/x.db"), temp.path(), false, 1).unwrap_err();
 
     assert_eq!(error, "timed out after 1 s");
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // The child sleeps 30 s: well under that proves the kill, and a loaded
+    // shared machine does not make this a flake.
+    assert!(started.elapsed() < Duration::from_secs(15));
     let pid: u32 = std::fs::read_to_string(temp.path().join("pid"))
         .unwrap()
         .trim()

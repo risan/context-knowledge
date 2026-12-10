@@ -151,6 +151,17 @@ fn process_is_running(pid: u32) -> bool {
     !matches!(state, Some('Z') | Some('X') | None)
 }
 
+fn wait_gone(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if !process_is_running(pid) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what} {pid} survived the kill");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn read_pid(path: &Path) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -349,11 +360,7 @@ fn hanging_editor_is_killed_with_its_group() {
     assert!(finished.timed_out);
     assert!(started.elapsed() < Duration::from_secs(5));
     let pid = read_pid(&server.root().join("editor.pid"));
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(
-        !process_is_running(pid),
-        "the editor's sleep {pid} survived"
-    );
+    wait_gone(pid, "the editor's sleep");
     assert_eq!(get_json(&server, &id)["version"], 1);
 }
 
@@ -375,9 +382,5 @@ fn backgrounded_editor_child_does_not_hang_the_harness() {
     assert!(finished.timed_out);
     assert!(started.elapsed() < Duration::from_secs(5));
     let pid = read_pid(&server.root().join("editor.pid"));
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(
-        !process_is_running(pid),
-        "the background sleeper {pid} survived"
-    );
+    wait_gone(pid, "the background sleeper");
 }

@@ -48,6 +48,7 @@ fn http_provider(kind: ProviderKind, fake: &FakeProvider) -> ProviderConfig {
         command: None,
         effort: None,
         home: None,
+        extra_body: None,
     }
 }
 
@@ -64,6 +65,7 @@ fn cli_provider(kind: ProviderKind, stub: &StubCli, home: Option<PathBuf>) -> Pr
         command: Some(stub.path().display().to_string()),
         effort: None,
         home,
+        extra_body: None,
     }
 }
 
@@ -106,6 +108,34 @@ fn fake_provider_receives_the_request() {
     assert_eq!(body["messages"][1]["content"], "prompt text");
     assert_eq!(body["response_format"]["type"], "json_object");
     assert_eq!(body["stream"], false);
+}
+
+#[test]
+fn extra_body_fields_join_the_request_body() {
+    let fake = FakeProvider::start();
+    fake.on("system text", "the answer");
+    let mut provider = http_provider(ProviderKind::Deepseek, &fake);
+    provider.max_output_tokens = Some(100);
+    provider.extra_body = Some(
+        json!({"thinking": {"type": "disabled"}, "temperature": 0, "max_tokens": 7})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+
+    let output = run_step(&provider, &step(), None).result.unwrap();
+
+    assert_eq!(output, "the answer");
+    let requests = fake.requests();
+    let body = &requests[0].body;
+    assert_eq!(body["thinking"], json!({"type": "disabled"}));
+    assert_eq!(body["temperature"], 0);
+    // The owner's field wins over a built-in one that is not reserved.
+    assert_eq!(body["max_tokens"], 7);
+    assert_eq!(body["model"], "deepseek-flash");
+    assert_eq!(body["messages"][1]["content"], "prompt text");
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["response_format"]["type"], "json_object");
 }
 
 #[test]

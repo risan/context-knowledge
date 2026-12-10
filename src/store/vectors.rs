@@ -233,6 +233,10 @@ impl Store {
                 }
             }
         }
+        // The queue rows go before the vectors reach the index, so hold the
+        // apply guard across both: a judge that checks only the queue must
+        // still see the index as behind.
+        let applying = semantic.applying();
         let applied = self.apply_embedded(
             embedder.model_id(),
             embedder.dims(),
@@ -240,6 +244,7 @@ impl Store {
             crate::model::now(),
         )?;
         semantic.apply(&applied.changes);
+        drop(applying);
 
         Ok(EmbedRun::Applied {
             read,

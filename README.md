@@ -131,13 +131,17 @@ model = "multilingual-e5-small"   # default; "none" turns embeddings off; "test-
 # concepts = [["ship", "deploy"]]   # test-hash only: words that share one vector key
 ```
 
-New and edited records are embedded in the background; writes never wait for
-the model. After a model change, the server re-embeds every record in the
-background while keyword search keeps answering. The search also returns the
-extraction merge step's candidate matches: a finding worded differently from an
-existing record is offered to the judge as a candidate. The first indexing of a
-large store takes about 75 ms per record with two threads (50 000 records about
-an hour); keyword search keeps answering meanwhile.
+New and edited records are embedded in the background in small batches; writes
+never wait for the model. After a model change, the server re-embeds every
+record in the background while keyword search keeps answering. The search also
+returns the extraction merge step's candidate matches: a finding worded
+differently from an existing record is offered to the judge as a candidate. A
+judge step is not offered while records changed in the last two minutes still
+wait for the embedder, so the judge sees the previous session's newest records
+by vector too; without a running, ready embedder (model off, missing, loading
+or indexing) it never waits. The first indexing of a large store takes about
+75 ms per record with two threads (50 000 records about an hour); keyword
+search keeps answering meanwhile.
 
 `ck status` shows the embedding state and its counts:
 
@@ -380,8 +384,11 @@ Text inside `<private>…</private>` never leaves the machine, and private-key
 blocks are dropped whole. Secret-shaped values — API keys, tokens, private keys,
 passwords in URLs and connection strings — are replaced by markers such as
 `[redacted aws-access-key]`, `[redacted api-key]`, `[redacted token]` and
-`[redacted password]` before anything is uploaded. The filter runs on every
-turn, including tool inputs, before the upload request is built.
+`[redacted password]` before anything is uploaded. A password setting is
+redacted whatever its name is prefixed with and whether `=` or `:` separates it
+from the value (`DB_PASSWORD=…`, `POSTGRES_PASSWORD: …`), however short the
+value. The filter runs on every turn, including tool inputs, before the upload
+request is built.
 
 Collection also sends the identities of the repositories its tool calls touched
 (for example `github.com/acme/widgets`), never the file system paths those calls
@@ -488,9 +495,11 @@ api_key = "sk-..."
 # json_mode = true
 # max_output_tokens = 16384       # never sent when unset
 # max_input_chars = 150000        # 32000 to 1000000
+# extra_body = { ... }            # extra request fields, see below
 
 [jobs]
 # extraction = "deepseek"         # route job types; unset: any worker
+# judge = "deepseek-judge"        # route only the judge step of extraction jobs
 # consolidation = "deepseek"
 # repo_check = "deepseek"         # the verify step; gather runs on a client
 # settle_minutes = 30
@@ -506,17 +515,22 @@ unused_days = 90                  # 1..=3650; an unused record is archived
 
 [export]
 every = "24h"                     # default 24h; runs only with dir set
-dir = "/srv/ck-export"            # a clone of the export repository
+dir = "/srv/ck-export"            # a clone of the export repository; absolute or ~/...
 push = true                       # default true
 ```
 
 `ck serve` runs consolidation and export on their schedules; `ck status` shows
-each schedule's last run, result and next run. A consolidation run reviews the
-summaries and findings since the last run, and applies its changes in one
-transaction. `ck consolidate report` lists every change with its reason and
-evidence, and `ck consolidate revert` restores the prior versions (the web view
-at `/consolidation` offers the same with the owner's session). Archived records
-stay in history and in `ck search --history`. A run that fails is reported and
+each schedule's last run, result and next run. A stop waits at most 60 seconds
+for an export that is still running, under systemd's own 90-second stop timeout.
+After that the export is stopped where it is: a commit already made stays local
+and the next run pushes it, but a stop in the middle of `git` can leave
+`.git/index.lock`, which must be removed before the next export. A consolidation
+run reviews the summaries and findings since the last run, and applies its
+changes in one transaction. `ck consolidate report` lists every
+change with its reason and evidence, and `ck consolidate revert` restores the
+prior versions (the web view at `/consolidation` offers the same with the
+owner's session). Archived records stay in history and in
+`ck search --history`. A run that fails is reported and
 retried at the next slot, resuming its progress. A new run's first claim
 prepares its first review batch in that request. A query whose candidates do
 not all fit an answer batch waits for the next batch; a query too large for an
@@ -556,6 +570,32 @@ Defaults per kind:
   an unrouted type goes to any worker, which uses its first provider in name
   order. A setup with only HTTP providers on the server, or only `claude` on a
   client, therefore runs every job type with no `[jobs]` routes.
+- `[jobs] judge = "<name>"` routes the judge step of extraction jobs to that
+  provider; the extract step and every other job type keep their own route.
+  The judge answer is short but a thinking model reasons at length first, so a
+  separate provider entry with a cheaper model, or one with the model's
+  thinking turned off (see `extra_body`), cuts its cost. Unset, the judge step follows
+  `extraction`. A step is offered only to a worker that has the provider its
+  route names, so a routed judge step waits until that provider's worker runs
+  (`ck status` shows the job's route). `[jobs]` rejects unknown keys, so a
+  `ck` older than this option refuses a `server.toml` that sets `judge`.
+- `extra_body` is a TOML table of extra top-level fields for an HTTP
+  provider's chat-completions request, for switches a provider offers beyond
+  the OpenAI fields. It cannot set `model`, `messages` or `stream` (a
+  config error), is limited to 8 KiB as JSON and 8 nested levels, and takes
+  strings, numbers, booleans, arrays and tables. A field it sets
+  replaces ck's own of the same name, such as `max_tokens` or
+  `response_format`. It is not allowed for `claude` or `codex`. Example only:
+  switching off a model's thinking mode depends on the provider's API, and ck
+  has not tested this against a live provider; check the provider's
+  documentation for the field name:
+
+  ```toml
+  [providers.deepseek-judge]
+  kind = "deepseek"
+  api_key = "sk-..."
+  extra_body = { thinking = { type = "disabled" } }
+  ```
 - API keys live only in these config files and in memory. The server never
   stores a key in the knowledge database, and a provider error has the key
   replaced by `[redacted]` before it leaves the worker. Keep both files at mode
@@ -566,7 +606,7 @@ Defaults per kind:
 - `max_input_chars` is a hard bound on every prompt. A long turn is split into
   overlapping pieces; if one judge item (a finding with all its candidates)
   cannot fit, the job fails visibly so you can raise the limit or route
-  extraction to a provider with a larger context.
+  extraction (or the judge step) to a provider with a larger context.
 
 ## Workers
 

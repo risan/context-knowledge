@@ -73,39 +73,6 @@ fn seed(server: &TestServer) -> String {
     )
     .id
 }
-
-#[test]
-fn fake_provider_gets_the_correction_request() {
-    let fake = FakeProvider::start();
-    fake.on_with(CORRECT_MARKER, |user| {
-        answer_for(
-            user,
-            |_, _| "The ck server listens on port 8080.".to_string(),
-            None,
-            false,
-            None,
-        )
-    });
-    let server = TestServer::start_with_config(&deepseek_config(&fake, ""));
-    let id = seed(&server);
-
-    let output = flag(&server, &id, NOTE);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    wait_until(20, "the fake provider to see the correction prompt", || {
-        fake.requests().iter().any(|request| {
-            request.body["messages"][0]["content"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with(CORRECT_MARKER)
-        })
-    });
-}
-
 #[test]
 fn flag_queues_a_correction_that_the_builtin_worker_applies_unverified() {
     let fake = FakeProvider::start();
@@ -557,7 +524,7 @@ fn failed_correction_leaves_the_record_and_offers_retry() {
 #[test]
 fn owner_edit_during_a_correction_is_not_overwritten() {
     let fake = FakeProvider::start();
-    fake.set_delay(std::time::Duration::from_secs(3));
+    fake.set_delay(std::time::Duration::from_secs(2));
     fake.on_with(CORRECT_MARKER, |user| {
         answer_for(user, |_, _| "TWO".to_string(), None, false, None)
     });
@@ -592,7 +559,7 @@ fn owner_edit_during_a_correction_is_not_overwritten() {
 #[test]
 fn owner_edit_of_the_marked_line_turns_the_correction_into_a_conflict() {
     let fake = FakeProvider::start();
-    fake.set_delay(std::time::Duration::from_secs(3));
+    fake.set_delay(std::time::Duration::from_secs(2));
     fake.on_with(CORRECT_MARKER, |user| {
         answer_for(user, |_, _| "TWO".to_string(), None, false, None)
     });

@@ -367,9 +367,10 @@ pub fn read_turns(source: &SourceRef, from: i64, child: bool) -> Result<TurnsRea
 
                         continue;
                     };
-                    let injected = text.starts_with("# AGENTS.md instructions for ")
+                    let injected = text.starts_with("# AGENTS.md instructions")
                         || text.starts_with("<environment_context>")
-                        || text.starts_with("<user_instructions>");
+                        || text.starts_with("<user_instructions>")
+                        || text.starts_with("<turn_aborted>");
                     if !(role == "user" && injected) {
                         let author = if role == "assistant" || child {
                             Author::Assistant
@@ -557,6 +558,14 @@ mod tests {
                     "2026-12-01T10:00:01Z",
                     message("user", "# AGENTS.md instructions for /work/widgets"),
                 ),
+                response_item(
+                    "2026-12-01T10:00:01Z",
+                    message(
+                        "user",
+                        "# AGENTS.md instructions\n\n<INSTRUCTIONS>be brief</INSTRUCTIONS>",
+                    ),
+                ),
+                response_item("2026-12-01T10:00:01Z", message("user", "<turn_aborted>")),
                 response_item("2026-12-01T10:00:02Z", message("developer", "be careful")),
                 response_item("2026-12-01T10:00:03Z", message("user", "hi")),
                 response_item("2026-12-01T10:00:04Z", message("assistant", "hello")),

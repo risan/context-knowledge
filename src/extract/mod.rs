@@ -27,7 +27,8 @@ pub struct Progress {
     pub findings: Vec<Finding>,
     pub decided: Vec<Option<Decision>>,
     /// Per finding: the store candidate set `(id, version)` its decision was
-    /// made against.
+    /// made against, sorted by id. Compared as a set, never by order; progress
+    /// saved earlier holds rank order.
     pub judged_against: Vec<Option<Vec<(String, i64)>>>,
     /// Per finding: the earlier-finding candidates its decision was made with.
     pub judged_earlier: Vec<Option<Vec<usize>>>,
@@ -128,7 +129,7 @@ pub enum Decision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
     pub finding: usize,
-    /// Store candidates at claim time.
+    /// Store candidates at claim time, sorted by id.
     pub set: Vec<(String, i64)>,
     /// Earlier-finding candidates at claim time, before retarget offers.
     #[serde(default)]

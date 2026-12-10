@@ -278,9 +278,30 @@ pub(super) fn replace_derived(
 }
 
 fn normalize_state(state: RecordState) -> Result<RecordState, StoreError> {
-    let content = state.content.normalize().map_err(StoreError::Invalid)?;
+    let RecordState {
+        content,
+        status,
+        sources,
+        links,
+    } = state;
+    let content = content.normalize().map_err(StoreError::Invalid)?;
+    // An untrimmed type stores a relation that never equals the one `ck link`
+    // writes, so every write path stores the type the store checks.
+    let links = links
+        .into_iter()
+        .map(|mut link| {
+            link.link_type = model::validate_link_type(&link.link_type).map_err(link_type_error)?;
 
-    Ok(RecordState { content, ..state })
+            Ok(link)
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+
+    Ok(RecordState {
+        content,
+        status,
+        sources,
+        links,
+    })
 }
 
 fn validate_links(

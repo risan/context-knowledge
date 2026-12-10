@@ -2,6 +2,7 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -1451,4 +1452,29 @@ fn push_includes_ignored_export_files() {
         .cloned()
         .collect();
     assert_eq!(ls_tree(server.root(), &export), expected);
+}
+
+#[test]
+fn import_reports_a_file_name_that_is_not_utf8() {
+    let source = TestServer::start();
+    {
+        let mut store = source.store();
+        create(&mut store, "Named", "body", "global");
+    }
+    let dir = source.root().join("export");
+    export_dir(&source, &dir);
+    let odd = dir.join("records/global");
+    std::fs::write(
+        odd.join(std::ffi::OsStr::from_bytes(b"\xff-abcdefghjk.md")),
+        "",
+    )
+    .unwrap();
+    let target = TestServer::start();
+
+    let output = target.ck_db(&["import", dir.to_str().unwrap()]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not UTF-8"), "{stderr}");
+    assert_eq!(target.store().counts().unwrap().total, 0);
 }

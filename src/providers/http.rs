@@ -77,6 +77,16 @@ pub fn run(provider: &ProviderConfig, step: &ClaimedStep) -> ProviderReply {
     if let Some(max_tokens) = provider.max_output_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
+    // Config load keeps `model`, `messages` and `stream` out of `extra_body`.
+    if let Some(extra) = &provider.extra_body
+        && let Some(object) = body.as_object_mut()
+    {
+        object.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
 
     let mut request = agent
         .post(&url)

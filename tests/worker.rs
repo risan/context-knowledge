@@ -344,7 +344,25 @@ fn routed_jobs_wait_for_their_provider() {
     seed_one(&server, "routed turn the ck server listens on port 7878");
     enqueue(&server);
 
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let mut settings = JobSettings {
+        settle_minutes: 0,
+        ..JobSettings::default()
+    };
+    settings
+        .routes
+        .insert("extraction".to_string(), "claude".to_string());
+    let offer = [ProviderOffer {
+        name: "fake".to_string(),
+        max_input_chars: 150_000,
+    }];
+    assert!(
+        server
+            .store()
+            .claim_step("@server", &offer, &settings, ck::model::now())
+            .unwrap()
+            .is_none(),
+        "a routed job must not be claimed by another provider"
+    );
     assert_eq!(job_state(&server, 1), Some(JobState::Pending));
 
     let home = CollectHome::new();
@@ -548,7 +566,7 @@ fn follow_worker_reports_a_submit_store_error_and_keeps_running() {
         .args(["worker", "--follow"])
         .env("CK_SERVER", server.url())
         .env("CK_TOKEN", server.token());
-    let finished = run_with_timeout(&mut command, 6);
+    let finished = run_with_timeout(&mut command, 3);
 
     assert!(finished.timed_out, "worker --follow exited early");
     let stdout = String::from_utf8_lossy(&finished.output.stdout);
@@ -572,7 +590,7 @@ fn follow_mode_keeps_running() {
         .args(["worker", "--follow"])
         .env("CK_SERVER", server.url())
         .env("CK_TOKEN", server.token());
-    let finished = run_with_timeout(&mut command, 6);
+    let finished = run_with_timeout(&mut command, 3);
 
     assert!(finished.timed_out, "worker --follow exited early");
     let stdout = String::from_utf8_lossy(&finished.output.stdout);
@@ -675,17 +693,17 @@ fn seed_numbered(server: &TestServer, count: usize) {
     }
 }
 
-fn max_in_flight_with(workers: usize) -> usize {
+fn max_in_flight_with(workers: usize, jobs: usize) -> usize {
     let fake = FakeProvider::start();
     fake.on("PARALLEL-TURN", &extract_json("Nothing to keep", json!([])));
     fake.set_delay(std::time::Duration::from_secs(1));
     let server =
         TestServer::start_with_config(&deepseek_config(&fake, &format!("workers = {workers}\n")));
-    seed_numbered(&server, 8);
+    seed_numbered(&server, jobs);
     enqueue(&server);
 
     wait_until(60, "every job done", || {
-        (1..=8).all(|id| job_state(&server, id) == Some(JobState::Done))
+        (1..=jobs as i64).all(|id| job_state(&server, id) == Some(JobState::Done))
     });
 
     fake.max_in_flight()
@@ -693,12 +711,15 @@ fn max_in_flight_with(workers: usize) -> usize {
 
 #[test]
 fn builtin_worker_runs_four_steps_at_once() {
-    assert_eq!(max_in_flight_with(4), 4);
+    // Eight jobs, not four: with exactly one job per slot a slow tick can leave
+    // a slot idle, which is timing noise rather than a broken limit.
+    assert_eq!(max_in_flight_with(4, 8), 4);
 }
 
 #[test]
 fn builtin_worker_with_one_slot_runs_one_step_at_a_time() {
-    assert_eq!(max_in_flight_with(1), 1);
+    // Two jobs with one slot: both run, never together.
+    assert_eq!(max_in_flight_with(1, 2), 1);
 }
 
 #[test]

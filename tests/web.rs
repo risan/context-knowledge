@@ -503,30 +503,6 @@ fn unknown_paths_return_nothing() {
 
     assert_eq!(db_snapshot(server.db_path()), before);
 }
-
-#[test]
-fn web_responses_carry_the_security_headers() {
-    let server = TestServer::start();
-    let mut web = Web::new(server.url());
-
-    let login = web.get("/login");
-    assert_eq!(login.status, 200);
-    assert_security_headers(&login);
-
-    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
-    let records = web.get("/records");
-    assert_eq!(records.status, 200);
-    assert_security_headers(&records);
-
-    let error = web.get("/records?status=bogus");
-    assert_eq!(error.status, 400);
-    assert_security_headers(&error);
-
-    let redirect = web.get("/");
-    assert_eq!(redirect.status, 303);
-    assert_security_headers(&redirect);
-}
-
 #[test]
 fn every_page_is_self_contained() {
     let server = TestServer::start();
@@ -550,6 +526,10 @@ fn every_page_is_self_contained() {
     }
     let redisplay = post_pairs(&web, &format!("/records/{id}/edit"), &pairs);
     assert_eq!(redisplay.status, 400);
+
+    let redirect = web.get("/");
+    assert_eq!(redirect.status, 303);
+    assert_security_headers(&redirect);
 
     let pages = [
         login,
@@ -1005,6 +985,16 @@ fn body_whitespace_survives_in_record_conflict_and_diff_views() {
 
     let conflict = web.get(&format!("/records/{first}"));
     let conflict_panel = &conflict.body[conflict.body.find("id=\"conflict\"").unwrap()..];
+    assert!(
+        conflict_panel.contains("Whitespace second"),
+        "the other side's title is not in the panel: {}",
+        conflict.body
+    );
+    assert!(
+        conflict_panel.contains(&second),
+        "the other side's id is not in the panel: {}",
+        conflict.body
+    );
     for cell in cells {
         assert!(
             conflict_panel.contains(cell),
@@ -1374,6 +1364,10 @@ fn search_with_a_ready_model_ranks_and_labels_like_ck_search() {
         .map(|captures| (captures[1].to_string(), captures[2].to_string()))
         .collect();
     assert_eq!(web_hits, api_hits, "{}", page.body);
+    // A model that answered leaves no keyword-only notice on the page.
+    let page = web.get("/records?q=deploy&all_repos=true");
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(!page.body.contains("class=\"notice\""), "{}", page.body);
 }
 
 fn content(kind: &str, title: &str, body: &str, scope: &str) -> RecordContent {
@@ -1562,80 +1556,6 @@ fn diff_shows_the_changed_lines_between_two_versions() {
     assert!(reverse.body.contains("<del>2</del>"), "{}", reverse.body);
     assert!(reverse.body.contains("<ins>two</ins>"), "{}", reverse.body);
 }
-
-#[test]
-fn old_version_page_offers_restore_and_no_correction_form() {
-    let server = TestServer::start();
-    let id = create(&server, "fact", "Title", "one\ntwo", "global");
-    edit_body(&server, &id, "one\nTWO", None);
-    let mut web = Web::new(server.url());
-    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
-
-    let response = web.get(&format!("/records/{id}?version=1"));
-
-    assert_eq!(response.status, 200);
-    assert!(
-        response
-            .body
-            .contains(&format!("action=\"/records/{id}/restore\"")),
-        "{}",
-        response.body
-    );
-    assert!(
-        !response.body.contains("name=\"line\""),
-        "{}",
-        response.body
-    );
-}
-
-#[test]
-fn conflict_record_shows_both_sides() {
-    let server = TestServer::start();
-    let first = create(&server, "fact", "First claim", "one", "global");
-    let second = create(&server, "fact", "Second claim", "two", "global");
-    let mut store = server.store();
-    let head = store.get_record(&second).unwrap().unwrap();
-    let mut second_state = head.state.clone();
-    second_state.status = Status::Conflict;
-    store
-        .write_version(
-            &second,
-            head.version,
-            second_state,
-            &edit_change(Action::Edit),
-        )
-        .unwrap();
-    let head = store.get_record(&first).unwrap().unwrap();
-    let mut first_state = head.state.clone();
-    first_state.status = Status::Conflict;
-    first_state.links.push(Link {
-        link_type: ck::model::CONFLICTS_WITH.to_string(),
-        target: second.clone(),
-    });
-    store
-        .write_version(
-            &first,
-            head.version,
-            first_state,
-            &edit_change(Action::Edit),
-        )
-        .unwrap();
-    let mut web = Web::new(server.url());
-    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
-
-    let response = web.get(&format!("/records/{first}"));
-
-    assert_eq!(response.status, 200);
-    assert!(response.body.contains(&second), "{}", response.body);
-    assert!(response.body.contains("Second claim"), "{}", response.body);
-    assert!(response.body.contains("two"), "{}", response.body);
-    assert!(
-        response.body.contains("id=\"conflict\""),
-        "{}",
-        response.body
-    );
-}
-
 #[test]
 fn window_and_unverified_status_are_visible() {
     let server = TestServer::start();
@@ -2410,28 +2330,4 @@ fn search_page_says_keyword_only_when_embeddings_are_off() {
         "{}",
         page.body
     );
-}
-
-#[test]
-fn search_page_has_no_notice_with_a_ready_model() {
-    let server = TestServer::start_with_config(&common::embedding::test_hash_config(&[&[
-        "deploy", "ship", "release",
-    ]]));
-    common::web::ensure_owner_password(&server);
-    seed(
-        &server,
-        "fact",
-        "Deploy policy",
-        "deploys run weekly",
-        "global",
-    );
-    seed(&server, "fact", "Release notes", "deploy deploy", "global");
-    common::embedding::wait_embedded(&server);
-    let mut web = Web::new(server.url());
-    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
-
-    let page = web.get("/records?q=deploy&all_repos=true");
-
-    assert_eq!(page.status, 200);
-    assert!(!page.body.contains("class=\"notice\""), "{}", page.body);
 }

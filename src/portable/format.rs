@@ -213,7 +213,7 @@ fn compare_values(raw: &toml::Value, typed: &toml::Value, path: &str, problems: 
 
 pub fn parse(text: &str) -> Result<ParsedFile, String> {
     let (header_text, raw, body_text) = split_document(text)?;
-    let header: VersionHeader =
+    let mut header: VersionHeader =
         toml::from_str(header_text).map_err(|error| header_error(&error, header_text))?;
 
     let typed_value = toml::Value::try_from(&header)
@@ -259,8 +259,8 @@ pub fn parse(text: &str) -> Result<ParsedFile, String> {
     }
 
     let mut seen = HashSet::new();
-    for link in &header.links {
-        model::validate_link_type(&link.link_type)
+    for link in &mut header.links {
+        let link_type = model::validate_link_type(&link.link_type)
             .map_err(|_| format!("invalid link type {:?}", link.link_type))?;
         if !ids::is_valid_id(&link.target) {
             return Err(format!("invalid link target {:?}", link.target));
@@ -268,9 +268,10 @@ pub fn parse(text: &str) -> Result<ParsedFile, String> {
         if link.target == header.id {
             return Err("links to itself".to_string());
         }
-        if !seen.insert((link.link_type.clone(), link.target.clone())) {
-            return Err(format!("duplicate link {} {}", link.link_type, link.target));
+        if !seen.insert((link_type.clone(), link.target.clone())) {
+            return Err(format!("duplicate link {link_type} {}", link.target));
         }
+        link.link_type = link_type;
     }
 
     Ok(ParsedFile {
@@ -607,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn padded_link_type_round_trips() {
+    fn padded_link_type_is_trimmed() {
         let mut record = plain_record("body");
         record.state.links = vec![Link {
             link_type: " consumes ".to_string(),
@@ -617,7 +618,9 @@ mod tests {
         let text = render(&record, true).unwrap();
         let parsed = parse(&text).unwrap();
 
-        assert_eq!(parsed.state.links[0].link_type, " consumes ");
+        // The store writes the type `ck link` writes, so a hand edit to either
+        // spelling lands on one relation.
+        assert_eq!(parsed.state.links[0].link_type, "consumes");
     }
 
     #[test]

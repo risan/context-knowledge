@@ -145,7 +145,16 @@ fn sorted_entries(
                 continue;
             }
         };
-        let name = entry.file_name().to_string_lossy().to_string();
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(name) => {
+                problems.push(Problem {
+                    path: relative.join(&name),
+                    message: "the file name is not UTF-8".to_string(),
+                });
+                continue;
+            }
+        };
         let path = entry.path();
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,

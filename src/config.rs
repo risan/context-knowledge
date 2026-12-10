@@ -406,6 +406,7 @@ pub fn load_server_config(input: ServerConfigInput<'_>) -> Result<ServerConfig, 
         file.consolidation.as_ref(),
         file.export.as_ref(),
         &config_path,
+        input.home,
     )?;
 
     Ok(ServerConfig {
@@ -1234,10 +1235,41 @@ struct RawExport {
     push: Option<bool>,
 }
 
+/// An absolute path, or one under `~`; a relative path would be taken from the
+/// server's working directory.
+fn export_dir(dir: &str, home: Option<&str>, path: &Path) -> Result<PathBuf, String> {
+    let rest = if dir == "~" {
+        Some("")
+    } else {
+        dir.strip_prefix("~/")
+    };
+    if let Some(rest) = rest {
+        let home = home
+            .filter(|home| Path::new(home).is_absolute())
+            .ok_or_else(|| {
+                format!(
+                    "invalid [export] in {}: dir starts with ~ but HOME is not set",
+                    path.display()
+                )
+            })?;
+
+        return Ok(Path::new(home).join(rest));
+    }
+    if !Path::new(dir).is_absolute() {
+        return Err(format!(
+            "invalid [export] in {}: dir must be an absolute path",
+            path.display()
+        ));
+    }
+
+    Ok(PathBuf::from(dir))
+}
+
 fn parse_schedules(
     consolidation: Option<&toml::Table>,
     export: Option<&toml::Table>,
     path: &Path,
+    home: Option<&str>,
 ) -> Result<ScheduleSettings, String> {
     let mut settings = ScheduleSettings::default();
     if let Some(table) = consolidation {
@@ -1266,7 +1298,7 @@ fn parse_schedules(
                 .map_err(|error| format!("invalid [export] in {}: {error}", path.display()))?;
         }
         if let Some(dir) = raw.dir {
-            settings.export_dir = Some(PathBuf::from(dir));
+            settings.export_dir = Some(export_dir(&dir, home, path)?);
         }
         if let Some(push) = raw.push {
             settings.export_push = push;
@@ -1276,8 +1308,13 @@ fn parse_schedules(
     Ok(settings)
 }
 
+/// The `routes` key of `[jobs] judge`.
+pub const JUDGE_ROUTE: &str = "judge";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobSettings {
+    /// Provider name per job type; `judge` routes the judge step of extraction
+    /// jobs.
     pub routes: std::collections::BTreeMap<String, String>,
     pub settle_minutes: i64,
     pub poll_secs: u64,
@@ -1371,6 +1408,8 @@ pub struct ProviderConfig {
     pub command: Option<String>,
     pub effort: Option<String>,
     pub home: Option<PathBuf>,
+    /// Extra top-level fields of the chat-completions body (`extra_body`).
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 // The API key must never reach a log line, a panic message or a stored error.
@@ -1408,6 +1447,76 @@ struct RawProvider {
     command: Option<String>,
     effort: Option<String>,
     home: Option<String>,
+    extra_body: Option<toml::Table>,
+}
+
+/// Body fields `extra_body` must not set: they carry the step itself.
+const RESERVED_BODY_KEYS: [&str; 3] = ["model", "messages", "stream"];
+const EXTRA_BODY_MAX_BYTES: usize = 8 * 1024;
+const EXTRA_BODY_MAX_DEPTH: usize = 8;
+
+fn json_of_toml(value: &toml::Value, depth: usize) -> Result<serde_json::Value, String> {
+    if depth > EXTRA_BODY_MAX_DEPTH {
+        return Err(format!(
+            "is nested deeper than {EXTRA_BODY_MAX_DEPTH} levels"
+        ));
+    }
+
+    Ok(match value {
+        toml::Value::String(text) => serde_json::Value::String(text.clone()),
+        toml::Value::Integer(number) => serde_json::Value::from(*number),
+        toml::Value::Float(number) => serde_json::Number::from_f64(*number)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| "holds a float that is not finite".to_string())?,
+        toml::Value::Boolean(flag) => serde_json::Value::Bool(*flag),
+        toml::Value::Datetime(datetime) => serde_json::Value::String(datetime.to_string()),
+        toml::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| json_of_toml(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
+        toml::Value::Table(table) => serde_json::Value::Object(json_of_table(table, depth + 1)?),
+    })
+}
+
+fn json_of_table(
+    table: &toml::Table,
+    depth: usize,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    table
+        .iter()
+        .map(|(key, value)| Ok((key.clone(), json_of_toml(value, depth)?)))
+        .collect()
+}
+
+fn parse_extra_body(
+    name: &str,
+    path: &Path,
+    table: &toml::Table,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if let Some(key) = RESERVED_BODY_KEYS
+        .iter()
+        .find(|key| table.contains_key(**key))
+    {
+        return Err(provider_error(
+            name,
+            path,
+            format!("extra_body must not set {key}: ck sets model, messages and stream itself"),
+        ));
+    }
+    let body = json_of_table(table, 1)
+        .map_err(|error| provider_error(name, path, format!("extra_body {error}")))?;
+    let size = serde_json::to_string(&body).map_or(usize::MAX, |text| text.len());
+    if size > EXTRA_BODY_MAX_BYTES {
+        return Err(provider_error(
+            name,
+            path,
+            format!("extra_body must be at most {EXTRA_BODY_MAX_BYTES} bytes as JSON"),
+        ));
+    }
+
+    Ok(body)
 }
 
 pub(crate) fn valid_provider_name(name: &str) -> bool {
@@ -1514,6 +1623,7 @@ fn build_provider(
             (raw.base_url.is_some(), "base_url"),
             (raw.json_mode.is_some(), "json_mode"),
             (raw.max_output_tokens.is_some(), "max_output_tokens"),
+            (raw.extra_body.is_some(), "extra_body"),
         ] {
             if present {
                 return Err(provider_error(
@@ -1574,6 +1684,7 @@ fn build_provider(
             command: raw.command,
             effort: raw.effort,
             home,
+            extra_body: None,
         });
     }
 
@@ -1596,6 +1707,10 @@ fn build_provider(
         .ok_or_else(|| provider_error(name, path, "api_key is required"))?;
     let base_url = check_base_url(name, path, raw.kind, raw.base_url)?;
     let json_mode = raw.json_mode.unwrap_or(raw.kind == ProviderKind::Deepseek);
+    let extra_body = match &raw.extra_body {
+        Some(table) => Some(parse_extra_body(name, path, table)?),
+        None => None,
+    };
 
     Ok(ProviderConfig {
         name: name.to_string(),
@@ -1611,6 +1726,7 @@ fn build_provider(
         command: None,
         effort: None,
         home: None,
+        extra_body,
     })
 }
 
@@ -1646,6 +1762,7 @@ pub fn parse_providers(
 #[serde(deny_unknown_fields)]
 struct RawJobSettings {
     extraction: Option<String>,
+    judge: Option<String>,
     correction: Option<String>,
     consolidation: Option<String>,
     repo_check: Option<String>,
@@ -1692,7 +1809,10 @@ fn parse_jobs(table: Option<&toml::Table>, path: &Path) -> Result<JobSettings, S
         }
         settings.routes.insert("correction".to_string(), route);
     }
+    // A route for the judge step of extraction jobs; `routes` holds it under
+    // `judge`, which is not a job type.
     for (job_type, route) in [
+        (JUDGE_ROUTE, raw.judge),
         ("consolidation", raw.consolidation),
         ("repo_check", raw.repo_check),
     ] {
@@ -2199,6 +2319,125 @@ mod provider_tests {
             config.jobs.routes.get("extraction").map(String::as_str),
             Some("claude")
         );
+    }
+
+    #[test]
+    fn judge_route_is_optional_and_validated() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(temp.path(), "[jobs]\nextraction = \"fake\"\n").unwrap();
+        assert!(!config.jobs.routes.contains_key(JUDGE_ROUTE));
+
+        let config = server(
+            temp.path(),
+            "[jobs]\nextraction = \"fake\"\njudge = \"cheap-judge\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.jobs.routes.get(JUDGE_ROUTE).map(String::as_str),
+            Some("cheap-judge")
+        );
+        assert_eq!(
+            config.jobs.routes.get("extraction").map(String::as_str),
+            Some("fake")
+        );
+
+        let error = server(temp.path(), "[jobs]\njudge = \"Not A Name\"\n").unwrap_err();
+        assert!(error.contains("invalid [jobs] judge in "), "{error}");
+        assert!(error.contains("is not a provider name"), "{error}");
+    }
+
+    fn provider_body(extra: &str) -> Result<ServerConfig, String> {
+        let temp = tempfile::tempdir().unwrap();
+        server(
+            temp.path(),
+            &format!(
+                "[providers.fake]\nkind = \"deepseek\"\napi_key = \"sk-test\"\nextra_body = {extra}\n"
+            ),
+        )
+    }
+
+    #[test]
+    fn extra_body_becomes_json_fields() {
+        let config = provider_body(
+            "{ thinking = { type = \"disabled\" }, top_k = 3, temperature = 0.5, stop = [\"a\"] }",
+        )
+        .unwrap();
+        let body = config.providers[0].extra_body.as_ref().unwrap();
+        assert_eq!(
+            serde_json::Value::Object(body.clone()),
+            serde_json::json!({
+                "thinking": {"type": "disabled"},
+                "top_k": 3,
+                "temperature": 0.5,
+                "stop": ["a"],
+            })
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(
+            temp.path(),
+            "[providers.fake]\nkind = \"deepseek\"\napi_key = \"sk-test\"\n",
+        )
+        .unwrap();
+        assert!(config.providers[0].extra_body.is_none());
+    }
+
+    #[test]
+    fn extra_body_rejects_reserved_keys_and_bad_values() {
+        for key in ["model", "messages", "stream"] {
+            let error = provider_body(&format!("{{ {key} = \"x\" }}")).unwrap_err();
+            assert!(
+                error.contains("invalid provider fake in") && error.contains(key),
+                "{error}"
+            );
+            assert!(error.contains("extra_body must not set"), "{error}");
+        }
+        let error = provider_body("{ x = nan }").unwrap_err();
+        assert!(error.contains("not finite"), "{error}");
+        let error = provider_body(&format!("{{ big = \"{}\" }}", "a".repeat(9_000))).unwrap_err();
+        assert!(error.contains("extra_body must be at most"), "{error}");
+        let error = provider_body(
+            "{ a = { b = { c = { d = { e = { f = { g = { h = { i = 1 } } } } } } } } }",
+        )
+        .unwrap_err();
+        assert!(error.contains("nested deeper"), "{error}");
+        let error = provider_body("\"text\"").unwrap_err();
+        assert!(error.contains("invalid provider fake"), "{error}");
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[providers.claude]\nkind = \"claude\"\nextra_body = { a = 1 }\n",
+        )
+        .unwrap();
+        let error = load_client_providers(&path).unwrap_err();
+        assert!(
+            error.contains("extra_body is not allowed for a cli provider"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn export_dir_must_be_absolute_or_under_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = server(temp.path(), "[export]\ndir = \"~/ck-export\"\n").unwrap();
+        assert_eq!(
+            config.schedules.export_dir.as_deref(),
+            Some(home.join("ck-export").as_path())
+        );
+        let config = server(temp.path(), "[export]\ndir = \"~\"\n").unwrap();
+        assert_eq!(config.schedules.export_dir.as_deref(), Some(home.as_path()));
+
+        for dir in ["", "export", "./export", "~other/export"] {
+            let error = server(temp.path(), &format!("[export]\ndir = {dir:?}\n")).unwrap_err();
+            assert!(
+                error.contains("invalid [export] in ")
+                    && error.contains("dir must be an absolute path"),
+                "{dir:?}: {error}"
+            );
+        }
     }
 
     #[test]

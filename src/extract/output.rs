@@ -65,7 +65,51 @@ struct RawDecision {
 }
 
 pub fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut collapsed = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+
+    collapsed
+}
+
+/// The turns of a part with their whitespace-collapsed text, each collapsed at
+/// most once however many quotes look it up.
+struct CollapsedPart<'a> {
+    turns: &'a [PartTurn],
+    collapsed: Vec<std::cell::OnceCell<String>>,
+}
+
+impl<'a> CollapsedPart<'a> {
+    fn new(turns: &'a [PartTurn]) -> CollapsedPart<'a> {
+        CollapsedPart {
+            turns,
+            collapsed: turns.iter().map(|_| std::cell::OnceCell::new()).collect(),
+        }
+    }
+
+    fn contains(&self, position: usize, quote: &str) -> bool {
+        self.collapsed[position]
+            .get_or_init(|| collapse_whitespace(&self.turns[position].text))
+            .contains(quote)
+    }
+
+    /// The turn a quote is found in: the turn it names, else the first turn
+    /// that holds it.
+    fn find(&self, turn: i64, quote: &str) -> Option<&'a PartTurn> {
+        let named = self
+            .turns
+            .iter()
+            .position(|candidate| candidate.turn == turn)
+            .filter(|position| self.contains(*position, quote));
+        let position = named
+            .or_else(|| (0..self.turns.len()).find(|position| self.contains(*position, quote)));
+
+        position.map(|position| &self.turns[position])
+    }
 }
 
 pub fn json_object_of(text: &str) -> Result<serde_json::Map<String, Value>, String> {
@@ -112,7 +156,11 @@ struct Built {
     links: Vec<(String, usize)>,
 }
 
-fn build_finding(raw: RawFinding, part: &[PartTurn], scope: &str) -> Result<Option<Built>, String> {
+fn build_finding(
+    raw: RawFinding,
+    part: &CollapsedPart<'_>,
+    scope: &str,
+) -> Result<Option<Built>, String> {
     if raw.body.chars().count() > MAX_BODY_CHARS {
         return Err("body is longer than 4000 characters".to_string());
     }
@@ -126,11 +174,13 @@ fn build_finding(raw: RawFinding, part: &[PartTurn], scope: &str) -> Result<Opti
     if raw.quotes.is_empty() || raw.quotes.len() > MAX_QUOTES {
         return Err("a finding needs 1 to 10 quotes".to_string());
     }
+    let mut collapsed_quotes = Vec::with_capacity(raw.quotes.len());
     for raw_quote in &raw.quotes {
         let collapsed = collapse_whitespace(&raw_quote.text);
         if collapsed.is_empty() || collapsed.chars().count() > MAX_QUOTE_CHARS {
             return Err("a quote must be 1 to 2000 characters".to_string());
         }
+        collapsed_quotes.push(collapsed);
     }
 
     let valid_from = optional_time(raw.valid_from)?;
@@ -148,17 +198,8 @@ fn build_finding(raw: RawFinding, part: &[PartTurn], scope: &str) -> Result<Opti
 
     let mut quotes = Vec::new();
     let mut confirmed = false;
-    for raw_quote in &raw.quotes {
-        let collapsed = collapse_whitespace(&raw_quote.text);
-        let named = part
-            .iter()
-            .find(|turn| turn.turn == raw_quote.turn)
-            .filter(|turn| collapse_whitespace(&turn.text).contains(&collapsed));
-        let matched = named.or_else(|| {
-            part.iter()
-                .find(|turn| collapse_whitespace(&turn.text).contains(&collapsed))
-        });
-        let Some(turn) = matched else {
+    for (raw_quote, collapsed) in raw.quotes.iter().zip(&collapsed_quotes) {
+        let Some(turn) = part.find(raw_quote.turn, collapsed) else {
             return Ok(None);
         };
         if turn.author == Author::User && raw_quote.states_fact {
@@ -247,6 +288,7 @@ fn parse_extract_inner(
         .clone();
 
     let overflow = items.len() > MAX_FINDINGS;
+    let part = CollapsedPart::new(part);
     let mut kept: Vec<(usize, Built)> = Vec::new();
     let mut rejected = 0i64;
     let mut invalid = 0i64;
@@ -260,7 +302,7 @@ fn parse_extract_inner(
             continue;
         };
         let scope = resolved_scope(&raw, default_scope, offered);
-        match build_finding(raw, part, &scope) {
+        match build_finding(raw, &part, &scope) {
             Ok(Some(built)) => kept.push((index, built)),
             Ok(None) => rejected += 1,
             Err(_) => invalid += 1,

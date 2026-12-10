@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 
 use super::touched;
@@ -14,6 +14,9 @@ use crate::model::{Author, Harness};
 
 pub const OPENCODE_KNOWN_MAJOR: i64 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// An unfinished assistant message with a later message after it counts as
+/// done once nothing touched it for this long.
+const ABANDONED_AFTER: Duration = Duration::from_secs(3600);
 const READ_MESSAGES: usize = 500;
 
 #[derive(Debug, Deserialize)]
@@ -262,7 +265,7 @@ fn read_in_transaction(
         if kind == "assistant" {
             let complete = data.time.as_ref().and_then(|time| time.completed).is_some()
                 || data.error.is_some()
-                || has_later_message(&transaction, session, seq)?;
+                || abandoned(&transaction, session, seq, &message_id)?;
             if !complete {
                 break;
             }
@@ -294,20 +297,34 @@ fn read_in_transaction(
     Ok(read)
 }
 
-fn has_later_message(
+/// Whether an unfinished assistant message was left behind: a later message
+/// exists and nothing touched the message or its parts for `ABANDONED_AFTER`.
+/// OpenCode keeps adding parts to an earlier message after a later one exists,
+/// so a later message alone does not end it; `time.completed` does.
+fn abandoned(
     transaction: &rusqlite::Transaction<'_>,
     session: &str,
     seq: i64,
+    message_id: &str,
 ) -> Result<bool, String> {
-    let exists: i64 = transaction
+    let last_change: Option<i64> = transaction
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_message WHERE session_id = ?1 AND seq > ?2)",
-            params![session, seq],
+            "SELECT max(m.time_updated, COALESCE(
+                 (SELECT max(p.time_updated) FROM session_part p WHERE p.message_id = m.id), 0))
+             FROM session_message m
+             WHERE m.id = ?2
+               AND EXISTS(SELECT 1 FROM session_message WHERE session_id = ?1 AND seq > ?3)",
+            params![session, message_id, seq],
             |row| row.get(0),
         )
+        .optional()
         .map_err(|error| format!("cannot read the next message: {error}"))?;
+    let Some(last_change) = last_change else {
+        return Ok(false);
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
 
-    Ok(exists != 0)
+    Ok(now - last_change > ABANDONED_AFTER.as_millis() as i64)
 }
 
 struct Part {
@@ -828,6 +845,49 @@ CREATE TABLE session_part (
             turns(&read),
             vec![(Author::Assistant, "not yet".to_string())]
         );
+    }
+
+    #[test]
+    fn superseded_assistant_with_a_recent_part_waits() {
+        let (_temp, db, conn) = fixture();
+        add_session(&conn, "s1", None, "2.4.5", "2026-12-01T10:00:00Z");
+        add_message(
+            &conn,
+            "m1",
+            "s1",
+            "assistant",
+            0,
+            "2026-12-01T10:00:01Z",
+            json!({"time":{"created":millis("2026-12-01T10:00:01Z")}}),
+        );
+        add_part(
+            &conn,
+            "m1",
+            "s1",
+            0,
+            "text",
+            json!({"text":"still streaming"}),
+        );
+        add_message(
+            &conn,
+            "m2",
+            "s1",
+            "user",
+            1,
+            "2026-12-01T10:00:02Z",
+            json!({"text":"next"}),
+        );
+        let now = jiff::Timestamp::now().as_millisecond();
+        conn.execute(
+            "UPDATE session_part SET time_updated = ?1 WHERE message_id = 'm1'",
+            [now],
+        )
+        .unwrap();
+
+        let read = read_turns(&source(&db, "s1"), -1, false).unwrap();
+
+        assert!(turns(&read).is_empty(), "{:?}", turns(&read));
+        assert_eq!(read.end, -1);
     }
 
     #[test]

@@ -287,7 +287,8 @@ A `JobView` is:
 - `last_error` — the last failure's message, or `null`.
 - `retry_at` — when an automatic retry runs, or `null`.
 - `worker`, `provider` — who ran the last step and through which provider.
-- `route` — the provider name configured for this job type, or `null`.
+- `route` — the provider name configured for this job type, or `null`; the
+  `judge` step of an extraction job shows `[jobs] judge` when it is set.
 - `created_at`, `updated_at`, `finished_at` — the job's first, last and
   finishing times.
 

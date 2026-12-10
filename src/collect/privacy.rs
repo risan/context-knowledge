@@ -42,11 +42,17 @@ static SECRETS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
             "${1}[redacted token]",
         ),
         (
-            r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]+:)[^\s@/]+@",
+            // Everything between the user-info's `:` and the last `@` of the
+            // authority, so a password holding `@` or `:` is redacted whole. A
+            // `@` in a query is outside the authority and not matched.
+            r"\b([a-zA-Z][a-zA-Z0-9+.-]*://[^\s/?#:]*:)[^\s/?#]*@",
             "${1}[redacted password]@",
         ),
         (
-            r#"(?i)\b(password|passwd|pwd)(\s*=\s*)(\\"(?:[^\\]|\\[^"]|\\"\\")*\\"|"(?:[^"]|"")*"|'(?:[^']|'')*'|\{(?:[^}]|\}\})*\}|[^;\s"'\[{][^;\s"']*)"#,
+            // Whitespace around the separator excludes a newline: `password:`
+            // ending a line is a nested value (a Kubernetes `secretKeyRef`,
+            // say), not the secret itself.
+            r#"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd)|pwd)([ \t]*\\?"?[ \t]*[:=][ \t]*)(\\"(?:[^\\]|\\[^"]|\\"\\")*\\"|"(?:[^"]|"")*"|'(?:[^']|'')*'|\{(?:[^}]|\}\})*\}|[^;\s"'\[{][^;\s"']*)"#,
             "${1}${2}[redacted password]",
         ),
         (
@@ -309,6 +315,27 @@ mod tests {
             ("pwd=\"a\"\"b;c\";next", "pwd=[redacted password];next"),
             ("PWD = 'x;y'", "PWD = [redacted password]"),
             (
+                "export DB_PASSWORD=hunter2",
+                "export DB_PASSWORD=[redacted password]",
+            ),
+            (
+                "POSTGRES_PASSWORD: example",
+                "POSTGRES_PASSWORD: [redacted password]",
+            ),
+            ("password: admin1", "password: [redacted password]"),
+            (
+                "postgres://app:p@ss@db/x",
+                "postgres://app:[redacted password]@db/x",
+            ),
+            (
+                "postgres://app:pa:ss@db/x",
+                "postgres://app:[redacted password]@db/x",
+            ),
+            (
+                "postgres://app:hunter2@db:5432/x",
+                "postgres://app:[redacted password]@db:5432/x",
+            ),
+            (
                 "\"api_key\": \"abcd1234efgh\"",
                 "\"api_key\": \"[redacted secret]\"",
             ),
@@ -398,6 +425,7 @@ mod tests {
             "max_tokens = 4096",
             "sk-short",
             "https://github.com/acme/widgets",
+            "https://example.com:8080/path?u=a@b",
             "password_policy: strict",
         ] {
             assert_eq!(redact_secrets(input), input, "input {input:?}");
@@ -439,7 +467,7 @@ mod tests {
             redact_secrets(
                 "{\"connection\":\"Server=db;Password=\\\"quokka7;wombat9\\\"\",\"command\":\"export DB_PASSWORD=\\\"numbat42x\\\"\"}"
             ),
-            "{\"connection\":\"Server=db;Password=[redacted password]\",\"command\":\"export DB_PASSWORD=\\\"[redacted secret]\\\"\"}"
+            "{\"connection\":\"Server=db;Password=[redacted password]\",\"command\":\"export DB_PASSWORD=[redacted password]\"}"
         );
         assert_eq!(
             redact_secrets("{\\\"api_key\\\":\\\"abcd1234efgh\\\"}"),

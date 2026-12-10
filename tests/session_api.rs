@@ -343,9 +343,16 @@ fn metadata_only_upload_keeps_updated_at_over_http() {
         Some(upload("s1")),
     );
     assert_eq!(status, 200);
+    // Pin the stored time, so a metadata-only upload that kept it and one that
+    // bumped it are told apart without waiting for the clock.
+    let pinned = "2026-11-01T00:00:00Z";
+    rusqlite::Connection::open(server.db_path())
+        .unwrap()
+        .execute("UPDATE sessions SET updated_at = ?1", [pinned])
+        .unwrap();
     let before = server.store().list_sessions(false, 10).unwrap()[0].updated_at;
+    assert_eq!(before.to_string(), pinned);
 
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
     let mut metadata = upload("s1");
     metadata["first_turn"] = json!(2);
     metadata["turns"] = json!([]);
@@ -367,7 +374,6 @@ fn metadata_only_upload_keeps_updated_at_over_http() {
         vec!["github.com/acme/other".to_string()]
     );
 
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
     let mut newer = upload("s1");
     newer["first_turn"] = json!(2);
     newer["turns"] = json!([turn("user", "three")]);

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 
 use jiff::Timestamp;
 
@@ -140,7 +140,9 @@ impl VectorIndex {
         if query.values.len() != self.dims {
             return Vec::new();
         }
-        let mut found: Vec<(String, f32)> = Vec::new();
+        // A bounded heap keeps the `k` best, so only the winners' ids are cloned.
+        let mut best: BinaryHeap<Ranked<'_>> =
+            BinaryHeap::with_capacity(k.min(self.ids.len()).saturating_add(1));
         for slot in 0..self.ids.len() {
             if !accept(
                 self.scope_name(self.scopes[slot]),
@@ -157,20 +159,26 @@ impl VectorIndex {
                 .map(|(left, right)| i32::from(*left) * i32::from(*right))
                 .sum();
             let cosine = dot as f32 * query.scale * self.scales[slot];
-            if cosine >= min_cosine {
-                found.push((self.ids[slot].clone(), cosine));
+            if cosine < min_cosine {
+                continue;
+            }
+            let candidate = Ranked {
+                cosine,
+                id: &self.ids[slot],
+            };
+            if best.len() < k {
+                best.push(candidate);
+            } else if let Some(mut worst) = best.peek_mut()
+                && candidate < *worst
+            {
+                *worst = candidate;
             }
         }
-        found.sort_by(|left, right| {
-            right
-                .1
-                .partial_cmp(&left.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.0.cmp(&right.0))
-        });
-        found.truncate(k);
 
-        found
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|ranked| (ranked.id.to_string(), ranked.cosine))
+            .collect()
     }
 
     fn intern(&mut self, scope: &str) -> u32 {
@@ -188,6 +196,37 @@ impl VectorIndex {
         &self.scope_names[id as usize]
     }
 }
+
+/// A candidate of `nearest`; the better one orders first: the higher cosine,
+/// then the smaller id.
+struct Ranked<'a> {
+    cosine: f32,
+    id: &'a str,
+}
+
+impl Ord for Ranked<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .cosine
+            .partial_cmp(&self.cosine)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| self.id.cmp(other.id))
+    }
+}
+
+impl PartialOrd for Ranked<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Ranked<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Ranked<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -217,6 +256,43 @@ mod tests {
         assert_eq!(found[0].0, "a");
         assert_eq!(found[1].0, "b");
         assert_eq!(found[2].0, "c");
+    }
+
+    #[test]
+    fn nearest_keeps_the_best_k_when_cosines_tie() {
+        // Four directions over 200 records: most cosines tie exactly, so the
+        // k-th place is decided by the id.
+        let mut index = VectorIndex::new(4);
+        let mut stored = Vec::new();
+        let mut state = 7_u64;
+        for slot in 0..200_u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut values = [0.1_f32; 4];
+            values[(state >> 33) as usize % 4] = 1.0;
+            let id = format!("r{:03}", (slot * 37) % 200);
+            upsert(&mut index, &id, &values);
+            stored.push((id, vector(&values)));
+        }
+        let query = vector(&[1.0, 0.1, 0.1, 0.1]);
+        let mut expected: Vec<(String, f32)> = stored
+            .iter()
+            .map(|(id, embedding)| (id.clone(), query.cosine(embedding)))
+            .collect();
+        expected.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+
+        for k in [1, 5, 16, 63, 200, 500] {
+            let found = index.nearest(&query, k, 0.0, &all);
+
+            assert_eq!(found, expected[..k.min(expected.len())].to_vec(), "k = {k}");
+        }
+        assert!(index.nearest(&query, 0, 0.0, &all).is_empty());
     }
 
     #[test]

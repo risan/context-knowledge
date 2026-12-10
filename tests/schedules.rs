@@ -298,7 +298,9 @@ fn off_schedules_never_run() {
         "\n[consolidation]\nevery = \"off\"\n[export]\nevery = \"off\"\n",
     ));
     let root = server.root().to_path_buf();
-    std::thread::sleep(Duration::from_secs(5));
+    // The schedule loop ticks once a second; two ticks with `every = "off"`
+    // and no run started is what the test asserts.
+    std::thread::sleep(Duration::from_secs(2));
 
     let body = status_json(&server, &root);
     assert_eq!(schedule(&body, "consolidation")["state"], "off");

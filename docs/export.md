@@ -69,7 +69,8 @@ and lists every problem:
   earlier than the current one is listed.
 - Every history directory belongs to a record file in the import.
 - Link targets name records in the same import; link types pass the store's own
-  check.
+  check, and the stored type is the trimmed one (`ck link` writes the same).
+- File names under the import are UTF-8.
 - Symbolic links are not imported.
 
 Any problem means nothing is written. With `--replace`, the old store stays
