@@ -635,8 +635,9 @@ Defaults per kind:
   large-context model needs fewer calls. A run reviews at most about 400
   records; a large backlog takes several runs (`ck consolidate` queues the next
   one at once).
-- A model answer may carry text before or after its JSON object; the first
-  complete object is read.
+- A model answer is read from its first `{` to the end of that JSON object;
+  text after it is ignored. An answer whose object is broken fails the step
+  (and is retried) rather than being read from an object nested inside it.
 
 ## Workers
 
