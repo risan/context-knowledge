@@ -77,7 +77,9 @@ pub fn run_step(
     let reply = match check_ready(provider) {
         Err(error) => ProviderReply::unknown(Err(error)),
         Ok(()) => match provider.kind {
-            ProviderKind::Deepseek | ProviderKind::OpencodeGo => http::run(provider, step),
+            ProviderKind::Deepseek | ProviderKind::OpencodeGo | ProviderKind::Anthropic => {
+                http::run(provider, step)
+            }
             ProviderKind::Claude | ProviderKind::Codex => {
                 ProviderReply::unknown(cli::run(provider, step, job_dir))
             }

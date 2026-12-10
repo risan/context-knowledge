@@ -8,6 +8,7 @@ pub mod pause;
 pub mod portable;
 pub mod records;
 pub mod repo_checks;
+pub mod rescope;
 pub mod schema;
 pub mod search;
 pub mod sessions;

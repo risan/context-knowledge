@@ -751,7 +751,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.job_passages(step.job, crate::model::now()).unwrap(),
+            store
+                .job_passages(
+                    step.job,
+                    crate::consolidate::MIN_BATCH_ITEMS,
+                    crate::model::now()
+                )
+                .unwrap(),
             Vec::<String>::new()
         );
         assert_eq!(

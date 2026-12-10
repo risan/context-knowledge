@@ -18,7 +18,21 @@ use crate::model::{RecordContent, RecordState};
 pub const MAX_INPUT_JOBS: i64 = 200;
 pub const MAX_RUN_RECORDS: usize = 400;
 pub const MAX_RUN_QUERIES: usize = 100;
-pub const MAX_BATCH_ITEMS: usize = 20;
+/// Items one review or query batch takes at most, whatever the budget; the
+/// passages for the next batch are prepared up to this many.
+pub const MAX_BATCH_ITEMS: usize = 60;
+/// Items a batch takes at the smallest budget (and at DeepSeek's default).
+pub const MIN_BATCH_ITEMS: usize = 20;
+/// Budget chars one more batch item needs: a record with its candidates,
+/// quotes and handles.
+const CHARS_PER_BATCH_ITEM: usize = 7_500;
+
+/// Items one batch takes for a provider allowing `max_input_chars`: 20 at the
+/// default 150 000, more for a provider that reads more, so a large-context
+/// model needs fewer calls for the same records.
+pub fn batch_items(max_input_chars: usize) -> usize {
+    (max_input_chars / CHARS_PER_BATCH_ITEM).clamp(MIN_BATCH_ITEMS, MAX_BATCH_ITEMS)
+}
 pub const MAX_CANDIDATES: usize = 4;
 pub const QUERY_CANDIDATES: usize = 5;
 pub const MAX_PHRASINGS: usize = 5;
@@ -279,5 +293,16 @@ mod tests {
             added_at: "2026-12-01T00:00:00Z".parse().unwrap(),
         });
         assert_eq!(claim_key(&with_source), key);
+    }
+
+    #[test]
+    fn batch_size_follows_the_provider_budget() {
+        // DeepSeek's default budget keeps the batch it always had.
+        assert_eq!(batch_items(150_000), 20);
+        assert_eq!(batch_items(32_000), 20);
+        // A large-context model takes more records per call, up to the cap
+        // the passages are prepared for.
+        assert_eq!(batch_items(300_000), 40);
+        assert_eq!(batch_items(1_000_000), MAX_BATCH_ITEMS);
     }
 }

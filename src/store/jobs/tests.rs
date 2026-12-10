@@ -3462,7 +3462,13 @@ fn passage_reads_never_write() {
     judge_job(&mut store, &settings);
     let before = store.conn.total_changes();
 
-    assert_eq!(store.job_passages(1, at(T3)).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .job_passages(1, crate::consolidate::MIN_BATCH_ITEMS, at(T3))
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
         store
             .submit_passages(1, "wrong lease", "{}")
@@ -3475,7 +3481,12 @@ fn passage_reads_never_write() {
             .unwrap()
             .is_empty()
     );
-    assert!(store.job_passages(999, at(T3)).unwrap().is_empty());
+    assert!(
+        store
+            .job_passages(999, crate::consolidate::MIN_BATCH_ITEMS, at(T3))
+            .unwrap()
+            .is_empty()
+    );
 
     assert_eq!(store.conn.total_changes(), before);
 }
@@ -3539,7 +3550,9 @@ fn job_passages_are_what_claim_embeds() {
     let (embedder, calls) = counting_semantic();
     store.set_semantic(std::sync::Arc::clone(&embedder));
     let offers = offers(&[("fake", 100_000)]);
-    let texts = store.job_passages(1, at(T3)).unwrap();
+    let texts = store
+        .job_passages(1, crate::consolidate::MIN_BATCH_ITEMS, at(T3))
+        .unwrap();
     assert_eq!(
         embedder.prepare(1, &texts, None),
         crate::embedding::Preparation::Done
@@ -3601,7 +3614,9 @@ fn job_passages_cover_the_extract_again_path() {
     let (embedder, calls) = counting_semantic();
     store.set_semantic(std::sync::Arc::clone(&embedder));
     let offers = offers(&[("fake", 100_000)]);
-    let texts = store.job_passages(1, at(T3)).unwrap();
+    let texts = store
+        .job_passages(1, crate::consolidate::MIN_BATCH_ITEMS, at(T3))
+        .unwrap();
     assert_eq!(texts.len(), 2);
     assert_eq!(
         embedder.prepare(1, &texts, None),
@@ -3762,7 +3777,9 @@ fn a_due_retry_is_named_by_its_miss() {
         error,
         StoreError::NotPrepared { job: Some(1), .. }
     ));
-    let texts = store.job_passages(1, at(T3)).unwrap();
+    let texts = store
+        .job_passages(1, crate::consolidate::MIN_BATCH_ITEMS, at(T3))
+        .unwrap();
     embedder.prepare(1, &texts, None);
     let step = {
         let _guard = embedder.strict(&[1]);

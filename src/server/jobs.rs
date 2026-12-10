@@ -222,12 +222,13 @@ pub async fn claim(
     // The budget counts from the request, not from when a blocking thread is free.
     let deadline = std::time::Instant::now() + state.prepare_budget;
     let prepare_state = state.clone();
+    let batch = crate::store::consolidation::consolidation_batch(&settings, &providers);
     let step = tokio::task::spawn_blocking(move || {
         run_prepared(
             &prepare_state.store,
             Some(deadline),
             None,
-            |store, job| store.job_passages(job, model::now()),
+            |store, job| store.job_passages(job, batch, model::now()),
             |store| {
                 store.claim_step_with_repos(&worker, &providers, &repos, &settings, model::now())
             },
@@ -331,11 +332,13 @@ fn host_error(error: crate::store::StoreError) -> HostError {
 
 impl JobHost for ServerHost {
     fn claim(&self, request: &ClaimRequest) -> Result<Option<crate::api::ClaimedStep>, HostError> {
+        let batch =
+            crate::store::consolidation::consolidation_batch(&self.settings, &request.providers);
         run_prepared(
             &self.store,
             None,
             None,
-            |store, job| store.job_passages(job, model::now()),
+            |store, job| store.job_passages(job, batch, model::now()),
             |store| {
                 store.claim_step(
                     crate::store::jobs::BUILTIN_WORKER,
@@ -899,8 +902,12 @@ mod tests {
                 [&second_progress],
             )
             .unwrap();
-        let first = store.job_passages(1, model::now()).unwrap();
-        let second = store.job_passages(2, model::now()).unwrap();
+        let first = store
+            .job_passages(1, crate::consolidate::MIN_BATCH_ITEMS, model::now())
+            .unwrap();
+        let second = store
+            .job_passages(2, crate::consolidate::MIN_BATCH_ITEMS, model::now())
+            .unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 2);
         assert!(second.iter().all(|text| !first.contains(text)));

@@ -1359,6 +1359,8 @@ pub enum ToolResults {
 pub enum ProviderKind {
     Deepseek,
     OpencodeGo,
+    /// Anthropic's OpenAI-compatible chat-completions endpoint.
+    Anthropic,
     Claude,
     Codex,
 }
@@ -1368,6 +1370,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Deepseek => "deepseek",
             ProviderKind::OpencodeGo => "opencode-go",
+            ProviderKind::Anthropic => "anthropic",
             ProviderKind::Claude => "claude",
             ProviderKind::Codex => "codex",
         }
@@ -1381,6 +1384,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Deepseek => Some("https://api.deepseek.com"),
             ProviderKind::OpencodeGo => Some("https://opencode.ai/inference/go/openai/v1"),
+            ProviderKind::Anthropic => Some("https://api.anthropic.com/v1"),
             ProviderKind::Claude | ProviderKind::Codex => None,
         }
     }
@@ -1389,6 +1393,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Deepseek => "deepseek-flash",
             ProviderKind::OpencodeGo => "deepseek-v4.1-flash",
+            ProviderKind::Anthropic => "claude-sonnet-5-5",
             ProviderKind::Claude => "sonnet",
             ProviderKind::Codex => "gpt-6-luna",
         }
@@ -1707,6 +1712,15 @@ fn build_provider(
         .ok_or_else(|| provider_error(name, path, "api_key is required"))?;
     let base_url = check_base_url(name, path, raw.kind, raw.base_url)?;
     let json_mode = raw.json_mode.unwrap_or(raw.kind == ProviderKind::Deepseek);
+    // Anthropic's endpoint refuses `response_format: json_object`; every step
+    // already parses a JSON object out of the answer text.
+    if json_mode && raw.kind == ProviderKind::Anthropic {
+        return Err(provider_error(
+            name,
+            path,
+            "json_mode is not supported by anthropic; leave it unset",
+        ));
+    }
     let extra_body = match &raw.extra_body {
         Some(table) => Some(parse_extra_body(name, path, table)?),
         None => None,
@@ -2041,6 +2055,35 @@ mod provider_tests {
         assert_eq!(config.jobs.settle_minutes, 30);
         assert_eq!(config.jobs.poll_secs, 10);
         assert_eq!(config.jobs.step_timeout_secs, 900);
+    }
+
+    #[test]
+    fn anthropic_kind_uses_its_endpoint_without_json_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = server(
+            temp.path(),
+            "listen = [\"127.0.0.1:7878\"]\n\
+             [providers.claude-api]\nkind = \"anthropic\"\napi_key = \"sk-ant-test\"\n",
+        )
+        .unwrap();
+
+        let claude = &config.providers[0];
+        assert_eq!(
+            claude.base_url.as_deref(),
+            Some("https://api.anthropic.com/v1")
+        );
+        assert_eq!(claude.model, "claude-sonnet-5-5");
+        assert!(!claude.json_mode);
+
+        // The endpoint refuses `response_format: json_object`, so asking for
+        // it fails at load instead of failing every step.
+        let error = server(
+            temp.path(),
+            "listen = [\"127.0.0.1:7878\"]\n\
+             [providers.claude-api]\nkind = \"anthropic\"\napi_key = \"sk-ant-test\"\njson_mode = true\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("json_mode is not supported"), "{error}");
     }
 
     #[test]

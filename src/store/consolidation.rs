@@ -21,9 +21,9 @@ use crate::consolidate::prompt::{
 use crate::consolidate::rules::{Side, loser_cut, merge_into, settle, settle_time, survivor};
 use crate::consolidate::{
     Answer, BODY_CUT, Batch, BatchKind, ConsolidationProgress, InputCounts, ItemInput,
-    MAX_BATCH_ITEMS, MAX_CANDIDATES, MAX_INPUT_JOBS, MAX_NOTES, MAX_PROPOSALS, MAX_RECOMPUTES,
-    MAX_REDOS, MAX_RUN_QUERIES, MAX_RUN_RECORDS, MAX_SWEEP_RECORDS, Op, Operation, QueryInput,
-    SUMMARIES_SHOWN, SUMMARY_CUT, StoredReport, claim_key,
+    MAX_CANDIDATES, MAX_INPUT_JOBS, MAX_NOTES, MAX_PROPOSALS, MAX_RECOMPUTES, MAX_REDOS,
+    MAX_RUN_QUERIES, MAX_RUN_RECORDS, MAX_SWEEP_RECORDS, Op, Operation, QueryInput,
+    SUMMARIES_SHOWN, SUMMARY_CUT, StoredReport, batch_items, claim_key,
 };
 use crate::correct::state_fingerprint;
 use crate::embedding::Semantic;
@@ -1081,7 +1081,7 @@ pub(crate) fn claim_consolidation(
         if progress.next_answer < progress.queries.len() {
             let mut work: Vec<(usize, Vec<StoredRecord>)> = Vec::new();
             let mut index = progress.next_answer;
-            while index < progress.queries.len() && work.len() < MAX_BATCH_ITEMS {
+            while index < progress.queries.len() && work.len() < batch_items(max_input_chars) {
                 let found = query_candidates(conn, semantic, &progress.queries[index])
                     .map_err(|error| error.in_job(row.id))?;
                 if found.is_empty() {
@@ -1181,7 +1181,7 @@ fn review_pack(
     let mut entry_indexes: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut scanned_ids = Vec::new();
     let mut scanned = 0usize;
-    while progress.next_record < progress.records.len() && scanned < MAX_BATCH_ITEMS {
+    while progress.next_record < progress.records.len() && scanned < batch_items(max_input_chars) {
         let id = progress.records[progress.next_record].clone();
         progress.next_record += 1;
         scanned += 1;
@@ -1297,9 +1297,19 @@ fn review_pack(
 /// review batch scans, or once they are all reviewed, each query still to answer
 /// with its phrasings. An unbound run is bound on a copy, read-only, with the
 /// same `now` its claim uses, so its first request prepares its first batch.
+/// Records one consolidation claim reviews for a worker offering `offers`:
+/// the batch the routed provider's budget allows.
+pub fn consolidation_batch(settings: &JobSettings, offers: &[crate::api::ProviderOffer]) -> usize {
+    provider_for("consolidation", settings, offers)
+        .map_or(crate::consolidate::MIN_BATCH_ITEMS, |(_, chars)| {
+            batch_items(chars)
+        })
+}
+
 pub(crate) fn run_passages(
     conn: &Connection,
     row: &JobRow,
+    batch: usize,
     now: Timestamp,
 ) -> Result<Vec<String>, StoreError> {
     let mut progress = progress_of(row)?;
@@ -1308,7 +1318,7 @@ pub(crate) fn run_passages(
     }
     let mut texts = Vec::new();
     if progress.next_record < progress.records.len() {
-        let end = (progress.next_record + MAX_BATCH_ITEMS).min(progress.records.len());
+        let end = (progress.next_record + batch).min(progress.records.len());
         for id in &progress.records[progress.next_record..end] {
             if let Some(record) = load_record(conn, id, None)? {
                 let content = &record.state.content;

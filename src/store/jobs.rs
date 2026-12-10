@@ -2540,13 +2540,20 @@ fn passage_text(content: &crate::model::RecordContent) -> String {
 
 impl Store {
     /// The passage texts of a job's stored findings; an unknown job is empty.
-    pub fn job_passages(&self, job: i64, now: Timestamp) -> Result<Vec<String>, StoreError> {
+    /// `review_batch` is how many records a consolidation claim will review
+    /// (`consolidation_batch`), so only those are prepared.
+    pub fn job_passages(
+        &self,
+        job: i64,
+        review_batch: usize,
+        now: Timestamp,
+    ) -> Result<Vec<String>, StoreError> {
         let Some(row) = load_job(&self.conn, job)? else {
             return Ok(Vec::new());
         };
         // A consolidation run searches with its records and queries.
         if row.job_type == "consolidation" {
-            return crate::store::consolidation::run_passages(&self.conn, &row, now);
+            return crate::store::consolidation::run_passages(&self.conn, &row, review_batch, now);
         }
         // Only extraction progress holds findings; a correction embeds nothing.
         if row.job_type != "extraction" {

@@ -149,20 +149,30 @@ schedules                                 consolidation (daily), Markdown export
   judge can be configured; neither has been tried on live data.
 - **Invalid model JSON.** An extraction step with malformed JSON fails (seen on
   2 of ~600 jobs); automatic retries wait 1/4/16/64/256 minutes, then a manual
-  `ck jobs retry` is needed. DeepSeek JSON mode is already on; JSON repair was
-  not tried. Consolidation retries a malformed answer twice at once, and a
+  `ck jobs retry` is needed. DeepSeek JSON mode is already on; answers are read
+  up to the first complete JSON object, so trailing text no longer fails a step.
+  Consolidation retries a malformed answer twice at once, and a
   failed run resumes at the next scheduled slot; one run saw 271 invalid answers
   and left 2 sweeps unfinished.
+- **Consolidation throughput.** A run reviews at most ~400 records
+  (`MAX_RUN_RECORDS`), so the nightly schedule alone cannot catch up after a
+  large extraction (11k records would take weeks). 2026-12-11 the backlog was
+  cleared with back-to-back `ck consolidate` runs on Claude Sonnet with
+  600 000-char batches (60 records per call, ~60 records/minute).
 - **Search quality:** `ck eval` v2 paraphrased hit@5 0.87 (gate 0.85), held-out
   0.78, cross-language 0.75. `RRF_K` 20 came from the v1 work; `VECTOR_WEIGHT` 3
   was chosen on v2 TUNE only. These are retrieval scores on a fixed synthetic
   question set; extraction quality on real sessions is unmeasured.
 - **Scope:** records stored before PR #20 may be filed `global` when they belong
   to a repo the session read through a Codex script; many JB 2027-switch records
-  are `global` but project-specific. One record can be re-scoped with
-  `ck edit`; bulk re-filing does not exist.
-- **Repo checks are off** (`[checks] repos` not set). Consolidation queued 250
-  repo-check jobs that wait idle. The owner deferred turning them on.
+  are `global` but project-specific: they span several repositories, so they
+  stay `global`. `ck rescope` moves only records whose title names one of their
+  sessions' repositories (2026-12-11: 266 of 4,777 moved; DB backup
+  `~/.local/share/ck/ck.db.pre-rescope`). A session-level rule ("all sessions
+  sat in repo X") is wrong: `global` there was usually the model's own choice.
+- **Repo checks run** since 2026-12-11: `[checks] repos` in the client config
+  lists 16 checkouts (the limit), and `ck-worker.service` (`ck worker --follow`)
+  gathers. The first 250 checks: 45 supported, 57 contradicted, 148 unknown.
 - **Skipped sub-agent sessions** keep their turns forever (~239M chars).
 - Never done on real hardware: `ck search` p95 over the LAN on the server host
   (AC18), the owner's browser check over Tailscale, smoke runs with
@@ -179,7 +189,6 @@ schedules                                 consolidation (daily), Markdown export
   that day's session, not from a work folder); a draft exists. It must never be written into the owner's
   existing `CLAUDE.md` or `AGENTS.md`; the owner chooses where it lives.
 - An MCP server, only if a harness cannot run shell commands.
-- Bulk re-filing of records under the right repo.
 - Ranking user-stated records higher was considered and rejected: the owner can
   be wrong and the agent may correct them, so the speaker is not a truth signal.
 - Local LLM pre-summaries were rejected: no GPU on the server, and summaries

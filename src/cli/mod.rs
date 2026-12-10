@@ -150,6 +150,16 @@ pub enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// File `global` records under the repository their title names (dry run
+    /// unless `--apply`).
+    Rescope {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     Model {
         #[command(subcommand)]
         command: ModelCommand,
@@ -421,6 +431,7 @@ pub fn run() -> ExitCode {
             config,
             db,
         } => portable_commands::import(&dir, replace, config, db),
+        Command::Rescope { apply, config, db } => server_commands::rescope(apply, config, db),
         Command::Model { command } => match command {
             ModelCommand::Install { from, config } => eval_commands::model_install(from, config),
         },

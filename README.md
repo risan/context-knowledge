@@ -285,6 +285,25 @@ older version is rejected as a version conflict and the edited file is kept.
 
 `--valid-from` and `--valid-until` take RFC 3339 or `YYYY-MM-DD`.
 
+### Re-filing records under their repository
+
+A finding is filed `global` when it is not about one repository, but also when
+the repository it is about was not known at extraction (a session started in
+`~/code`, or one whose repositories arrived later). On the server host:
+
+```sh
+ck rescope           # lists the global records that name their repository
+ck rescope --apply   # files them there, one new version each
+```
+
+A record moves only when its title or an alias names exactly one repository its
+sessions touched (the full identity, or the repository's own lowercase name as a
+whole word, not part of a path, a longer name or a SQL schema such as
+`widgets.sp_x`), and its body names none of the other ones. A record that names
+several repositories stays `global`, where every repository's search finds it.
+Status, sources and links are kept; each move is a version by `@rescope`, so
+`ck restore` undoes one. A record that changed since the listing is skipped.
+
 ## Export and import
 
 Like the device commands, these open the server's database directly, so run them
@@ -490,7 +509,7 @@ job settings:
 
 ```toml
 [providers.deepseek]
-kind = "deepseek"                 # deepseek | opencode-go (server); plus claude | codex (client)
+kind = "deepseek"                 # deepseek | opencode-go | anthropic (server); plus claude | codex (client)
 api_key = "sk-..."
 # model = "deepseek-flash"        # defaults per kind, below
 # base_url = "https://api.deepseek.com"
@@ -557,7 +576,8 @@ must have an `origin` remote; its normalized URL is the repository identity.
 ck never fetches: a gather reads `origin/HEAD` as your last `git fetch` left
 it, so run `git remote set-head origin --auto` once if it is missing. A
 `ck worker` with only `[checks] repos` and no providers is valid: it runs the
-read-only gather steps and leaves the verify steps to a provider worker.
+read-only gather steps and leaves the verify steps to a provider worker. At
+most 16 checkouts are listed; a check for a repository not listed waits.
 
 Defaults per kind:
 
@@ -565,6 +585,7 @@ Defaults per kind:
 |---|---|---|---|
 | `deepseek` | `https://api.deepseek.com` | `deepseek-flash` | on |
 | `opencode-go` | `https://opencode.ai/inference/go/openai/v1` | `deepseek-v4.1-flash` | off |
+| `anthropic` | `https://api.anthropic.com/v1` | `claude-sonnet-5-5` | off (refused) |
 | `claude` | — | `sonnet` | — |
 | `codex` | — | `gpt-6-luna` | — |
 
@@ -609,6 +630,13 @@ Defaults per kind:
   overlapping pieces; if one judge item (a finding with all its candidates)
   cannot fit, the job fails visibly so you can raise the limit or route
   extraction (or the judge step) to a provider with a larger context.
+- A consolidation call reviews 20 records at the default 150 000 and more for
+  a provider that allows more (one per 7 500 chars, at most 60), so a
+  large-context model needs fewer calls. A run reviews at most about 400
+  records; a large backlog takes several runs (`ck consolidate` queues the next
+  one at once).
+- A model answer may carry text before or after its JSON object; the first
+  complete object is read.
 
 ## Workers
 

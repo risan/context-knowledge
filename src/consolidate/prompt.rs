@@ -8,8 +8,8 @@ use crate::model::Source;
 use crate::store::StoredRecord;
 
 use super::{
-    ALIASES_SHOWN, BODY_CUT, Base, BatchItem, BatchKind, ItemInput, MAX_BATCH_ITEMS,
-    MAX_CANDIDATES, QUERY_CANDIDATES, QUOTE_CUT, QUOTES_SHOWN, SUMMARIES_SHOWN, SUMMARY_CUT,
+    ALIASES_SHOWN, BODY_CUT, Base, BatchItem, BatchKind, ItemInput, MAX_CANDIDATES,
+    QUERY_CANDIDATES, QUOTE_CUT, QUOTES_SHOWN, SUMMARIES_SHOWN, SUMMARY_CUT, batch_items,
 };
 
 pub const REVIEW_MARKER: &str = "ck consolidation review.";
@@ -160,7 +160,7 @@ pub fn pack_review(
     let no_summaries: Vec<String> = Vec::new();
 
     for entry in entries {
-        if batches.len() >= MAX_BATCH_ITEMS {
+        if batches.len() >= batch_items(max_input_chars) {
             break;
         }
 
@@ -297,7 +297,7 @@ pub fn pack_queries(
     let mut next_record = 1usize;
 
     for (index, (query_index, text, records)) in queries.iter().enumerate() {
-        if batches.len() >= MAX_BATCH_ITEMS {
+        if batches.len() >= batch_items(max_input_chars) {
             break;
         }
 

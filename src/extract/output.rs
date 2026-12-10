@@ -112,6 +112,9 @@ impl<'a> CollapsedPart<'a> {
     }
 }
 
+/// How many `{` positions `json_object_of` tries before it gives up.
+const MAX_OBJECT_STARTS: usize = 64;
+
 pub fn json_object_of(text: &str) -> Result<serde_json::Map<String, Value>, String> {
     let trimmed = text.trim();
     let body = match trimmed.strip_prefix("```") {
@@ -126,24 +129,25 @@ pub fn json_object_of(text: &str) -> Result<serde_json::Map<String, Value>, Stri
         }
         None => trimmed,
     };
-    let candidate = if body.starts_with('{') {
-        body
-    } else {
-        match (body.find('{'), body.rfind('}')) {
-            (Some(start), Some(end)) if end > start => &body[start..=end],
-            _ => {
-                return Err(
-                    "model output is not a JSON object: no JSON object in the output".to_string(),
-                );
+    // The first complete JSON object from the first `{` that starts one: prose
+    // or a stray line after the answer (or a brace in prose before it) does
+    // not make an otherwise valid answer invalid.
+    let mut first_error = None;
+    for (start, _) in body.match_indices('{').take(MAX_OBJECT_STARTS) {
+        let mut values = serde_json::Deserializer::from_str(&body[start..]).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(Value::Object(object))) => return Ok(object),
+            Some(Ok(_)) | None => {}
+            Some(Err(error)) => {
+                first_error.get_or_insert_with(|| error.to_string());
             }
         }
-    };
-    let value: Value = serde_json::from_str(candidate)
-        .map_err(|error| format!("model output is not a JSON object: {error}"))?;
-    match value {
-        Value::Object(object) => Ok(object),
-        _ => Err("model output is not a JSON object: the JSON value is not an object".to_string()),
     }
+
+    Err(match first_error {
+        Some(error) => format!("model output is not a JSON object: {error}"),
+        None => "model output is not a JSON object: no JSON object in the output".to_string(),
+    })
 }
 
 fn optional_time(text: Option<String>) -> Result<Option<jiff::Timestamp>, String> {
@@ -478,6 +482,12 @@ mod tests {
 
         let prose = json_object_of("Here it is: {\"summary\":\"s\",\"findings\":[]} done").unwrap();
         assert_eq!(prose["summary"], json!("s"));
+
+        // Text after the object, including braces, is not part of the answer.
+        let trailing = json_object_of("{\"result\":\"supported\"}\nNote: see {path}.").unwrap();
+        assert_eq!(trailing["result"], json!("supported"));
+        let braced_prose = json_object_of("Use {x} here: {\"summary\":\"s\"}").unwrap();
+        assert_eq!(braced_prose["summary"], json!("s"));
 
         assert!(
             json_object_of("[1]")

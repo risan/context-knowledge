@@ -59,6 +59,39 @@ pub fn serve(
     server::serve(config).map_err(Failure::error)
 }
 
+/// Lists, or with `apply` files, the `global` records whose title names one
+/// repository their sessions touched.
+pub fn rescope(
+    apply: bool,
+    config_flag: Option<PathBuf>,
+    db_flag: Option<PathBuf>,
+) -> Result<(), Failure> {
+    let path = db_path(config_flag.as_deref(), db_flag.as_deref())?;
+    if !path.is_file() {
+        return Err(Failure::error(format!("no database at {}", path.display())));
+    }
+    let mut store = open_store(&path)?;
+    let found = store.rescope_candidates().map_err(store_failure)?;
+    for candidate in &found {
+        println!(
+            "{} -> {}  {}",
+            candidate.id, candidate.target, candidate.title
+        );
+    }
+    if !apply {
+        println!(
+            "{} global records name one repository; run with --apply to file them there",
+            found.len()
+        );
+
+        return Ok(());
+    }
+    let moved = store.apply_rescopes(&found).map_err(store_failure)?;
+    println!("filed {moved} records under their repository");
+
+    Ok(())
+}
+
 pub fn device_add(
     name: &str,
     config_flag: Option<PathBuf>,

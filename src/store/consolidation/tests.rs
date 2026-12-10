@@ -4207,7 +4207,7 @@ fn a_run_with_embeddings_ready_completes_through_the_prepared_path() {
             &store,
             None,
             None,
-            |store, job| store.job_passages(job, now),
+            |store, job| store.job_passages(job, crate::consolidate::MIN_BATCH_ITEMS, now),
             |store| store.claim_step("worker", &offers, &settings, now),
         )
         .unwrap();
@@ -4274,7 +4274,9 @@ fn a_bound_run_lists_the_passages_its_next_claim_searches() {
             .submit_step(step.job, &step.lease, &output, &settings, now)
             .unwrap();
     }
-    let texts = store.job_passages(run, now).unwrap();
+    let texts = store
+        .job_passages(run, crate::consolidate::MIN_BATCH_ITEMS, now)
+        .unwrap();
     assert!(texts.contains(&crate::embedding::record_text("shipping frequency", "", "")));
 
     semantic.prepare(run, &texts, None);
