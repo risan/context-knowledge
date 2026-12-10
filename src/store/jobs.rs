@@ -241,6 +241,20 @@ pub(crate) fn cut_error(error: &str) -> String {
     error.chars().take(2_000).collect()
 }
 
+/// Whether a failure is a transport problem likely to pass on its own: a
+/// dropped connection, a timeout, a 5xx. A bad answer or a refused key is not.
+pub(crate) fn transient_failure(error: &str) -> bool {
+    [
+        "io: ",
+        "timed out",
+        "connection",
+        "Peer disconnected",
+        "HTTP 5",
+    ]
+    .iter()
+    .any(|mark| error.contains(mark))
+}
+
 pub(crate) fn backoff_seconds(failures: i64) -> i64 {
     60 * 4i64.pow(u32::try_from(failures.saturating_sub(1)).unwrap_or(0))
 }
@@ -880,8 +894,14 @@ pub(crate) fn set_failed(
 ) -> Result<StepOutcome, StoreError> {
     let failures = row.failures + 1;
     let retry_at = if row.job_type == "consolidation" {
-        // A run resumes its own progress at the next schedule slot (D18).
-        None
+        // A run resumes its own progress, so a transport failure (a dropped
+        // connection, a timeout, a 5xx) retries on its own; anything else waits
+        // for the next schedule slot (D18).
+        if transient_failure(error) && failures <= AUTO_RETRY_LIMIT {
+            Some(now + SignedDuration::from_secs(backoff_seconds(failures)))
+        } else {
+            None
+        }
     } else if failures <= AUTO_RETRY_LIMIT {
         Some(now + SignedDuration::from_secs(backoff_seconds(failures)))
     } else {

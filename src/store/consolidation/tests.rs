@@ -1342,6 +1342,68 @@ fn ck_answer_system() -> &'static str {
 }
 
 #[test]
+fn a_dropped_connection_retries_the_run_but_a_bad_answer_waits_for_the_schedule() {
+    // A transport failure resumes the run on its own; a run that failed for
+    // another reason waits for the next schedule slot.
+    for (error, retries) in [
+        ("provider deepseek: io: Peer disconnected", true),
+        (
+            "provider deepseek: model output is not a JSON object",
+            false,
+        ),
+    ] {
+        let mut store = Store::open_in_memory().unwrap();
+        extract_session(
+            &mut store,
+            "s1",
+            None,
+            &[(Author::Assistant, Some(at(T0)), "deploy cadence notes")],
+            &[("fact", "Deploy cadence", "Deploys happen weekly.")],
+            at(T0),
+        );
+        let now = t_run();
+        let settings = settings();
+        let offers = offers();
+        let (run, _) = store
+            .start_consolidation(super::Trigger::Manual, 90, now)
+            .unwrap();
+        let step = store
+            .claim_step("worker", &offers, &settings, now)
+            .unwrap()
+            .unwrap();
+        let before: i64 = store
+            .conn
+            .query_row(
+                "SELECT json_extract(progress, '$.next_record') FROM jobs WHERE id = ?1",
+                [run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        store
+            .fail_step(step.job, &step.lease, error, &settings, now)
+            .unwrap();
+        assert_eq!(run_state(&store, run).0, "failed");
+
+        store
+            .job_tick(&settings, now + Duration::from_secs(3600))
+            .unwrap();
+        let (state, _) = run_state(&store, run);
+        assert_eq!(state == "pending", retries, "{error}");
+        if retries {
+            let after: i64 = store
+                .conn
+                .query_row(
+                    "SELECT json_extract(progress, '$.next_record') FROM jobs WHERE id = ?1",
+                    [run],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(after, before, "a retried run keeps its progress");
+        }
+    }
+}
+
+#[test]
 fn provider_failure_applies_nothing() {
     let mut store = Store::open_in_memory().unwrap();
     extract_session(

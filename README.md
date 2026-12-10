@@ -580,8 +580,10 @@ changes in one transaction. `ck consolidate report` lists every
 change with its reason and evidence, and `ck consolidate revert` restores the
 prior versions (the web view at `/consolidation` offers the same with the
 owner's session). Archived records stay in history and in
-`ck search --history`. A run that fails is reported and
-retried at the next slot, resuming its progress. A new run's first claim
+`ck search --history`. A run that fails is reported. A transport failure (a
+dropped connection, a timeout, a 5xx) retries on its own with a backoff, five
+times at most; any other failure waits for the next slot. Either way the run
+resumes its progress. A new run's first claim
 prepares its first review batch in that request. A query whose candidates do
 not all fit an answer batch waits for the next batch; a query too large for an
 empty batch is asked with fewer candidates and the run report says how many were
