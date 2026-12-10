@@ -79,9 +79,10 @@ schedules                                 consolidation (daily), Markdown export
   stating it in a session (a user quote with `states_fact`), or a repo check at
   the default branch. An assistant's statement alone stays `unverified`. An
   unverified finding never supersedes confirmed knowledge; that is a conflict.
-- **Order.** Extraction jobs finalize in `(order_at, id)` order so a later
-  session is judged against an earlier one's records. Extraction itself runs in
-  parallel; judging is serial. This is the throughput limit (see below).
+- **Order.** Among in-progress extraction jobs, `(order_at, id)` gates judging
+  and applying, so a later session is judged against an earlier one's records.
+  A failed job releases later work. Extraction itself runs in parallel; judging
+  is serial. This is the throughput limit (see below).
 - **Repo identity** is the normalized git remote; every trailing `.git` is
   stripped. A renamed clone keeps its records; a same-named repo with another
   remote does not.
@@ -90,23 +91,25 @@ schedules                                 consolidation (daily), Markdown export
   logic → bump the version, or old sessions are never re-counted.
 - **Turn retention.** Turns are deleted 30 days after their extraction is done.
   Turns of skipped or never-finished jobs are kept.
-- **Server config** (`~/.config/ck/server.toml`) holds the provider key and the
-  owner password hash. `[jobs]` uses `deny_unknown_fields`: a new key breaks an
-  older binary. Never print that file.
+- **Secrets.** `~/.config/ck/server.toml` holds provider credentials; the owner
+  password hash lives in the database. Never print either. `[jobs]` uses
+  `deny_unknown_fields`: a new key breaks an older binary.
 
 ## The owner's live setup (2026-12-10)
 
 - Runs on the owner's WSL: `ck-serve.service` (user unit) on 127.0.0.1:7878,
   `ck-collect.timer` every 15 min, binary `~/.local/bin/ck`, DB
   `~/.local/share/ck/ck.db`, embedding model multilingual-e5-small (int8 ONNX).
-  Upgrade = release build, install, `systemctl --user restart ck-serve`.
-- `[jobs] workers = 16`, sub-agent sessions skipped, tool results cut to the
-  first/last 2,000 chars (the defaults since PR #19).
+  Upgrade: follow README's **Upgrading** section (back up the stopped DB with
+  its WAL/SHM files first; older binaries refuse a migrated DB).
+- Live override `[jobs] workers = 16` (default 4). Defaults since PR #19:
+  sub-agent sessions skipped, tool results cut to the first/last 2,000 chars.
 - Provider: DeepSeek `deepseek-flash`. The balance belongs to Sasi, not the
   owner; HTTP 402 pauses the provider server-wide.
-- First full main-session run (2026-12-09/10): ~595 jobs, records 1,998 →
-  ~11,100, about $28–35. Measured: ~0.17 input tokens per session char after
-  cutting; output (likely the model's reasoning) is ~60% of the cost.
+- First full main-session run (2026-12-09/10, from `ck status` token counts and
+  DeepSeek's price page): ~595 jobs, records 1,998 → ~11,100, about $28–35.
+  ~0.17 input tokens per session char after cutting; output (likely the model's
+  reasoning) is ~60% of the cost.
 
 ## Known limits and open items
 
@@ -114,12 +117,14 @@ schedules                                 consolidation (daily), Markdown export
   hold up every later job. Throughput ~25–45 sessions/hour regardless of workers.
 - **Output tokens dominate cost.** Turning off the model's thinking mode, or a
   cheaper judge, was never tried.
-- **Invalid model JSON** fails a job after 5 tries (seen 2 of ~600); it retries
-  hours later. JSON repair or JSON mode was not tried. Consolidation saw 271
-  invalid answers in one run and left 2 sweeps unfinished.
+- **Invalid model JSON** fails the step (seen on 2 of ~600 jobs). Automatic
+  retries wait 1/4/16/64/256 minutes, then a manual `ck jobs retry` is needed.
+  DeepSeek JSON mode is already on; JSON repair was not tried. Consolidation saw
+  271 invalid answers in one run and left 2 sweeps unfinished.
 - **Search quality:** `ck eval` v2 paraphrased hit@5 0.87 (gate 0.85), held-out
-  0.78, cross-language 0.75. `VECTOR_WEIGHT` 3 and `RRF_K` 20 were tuned on v2
-  only.
+  0.78, cross-language 0.75. `RRF_K` 20 came from the v1 work; `VECTOR_WEIGHT` 3
+  was chosen on v2 TUNE only. These are retrieval scores on a fixed synthetic
+  question set; extraction quality on real sessions is unmeasured.
 - **Scope:** records stored before PR #20 may be filed `global` when they belong
   to a repo the session read through a Codex script; many JB 2027-switch records
   are `global` but project-specific. No re-filing tool exists.
@@ -131,14 +136,14 @@ schedules                                 consolidation (daily), Markdown export
   `opencode-go` and the `codex` CLI provider.
 - Small known issues: the shell lexer reads paths in heredoc patch bodies;
   `tests/providers.rs descendant_holding_stdin_is_stopped_after_the_answer` is
-  flaky under load; a consolidation run's first claim can need up to 3
-  `preparing` retries.
+  flaky under load.
 
 ## Ideas not built
 
 - A short, owner-reviewed list of standing preferences (from records backed by
   the owner's own words) for agents to load at session start. Owner asked for it
-  on 2026-12-10; a draft exists. It must never be written into the owner's
+  on 2026-12-10 (this decision and the rejected ranking idea below come from
+  that day's session, not from a work folder); a draft exists. It must never be written into the owner's
   existing `CLAUDE.md` or `AGENTS.md`; the owner chooses where it lives.
 - An MCP server, only if a harness cannot run shell commands.
 - A tool to re-file records under the right repo.
@@ -155,8 +160,9 @@ schedules                                 consolidation (daily), Markdown export
   initiative: research, brief, roadmap and eight child folders under `work/`.
   Read the folder of the feature you touch before changing it.
 - Flow: brief → Codex `sol` review → plan → `sol` review → build test-first in a
-  worktree → check (suite + `sol` gate) → PR → squash merge. The owner gave a
-  standing go-ahead to merge after check passes.
+  worktree → check (suite + `sol` gate) → PR → squash merge. Follow the owner's
+  current merge rules (their global agent instructions), including the cases
+  that need the owner's approval first.
 - Tests: `cargo test -j 2 -- --test-threads=2`, `cargo clippy --all-targets -j 2
   -- -D warnings`, `cargo fmt --check`. The machine is shared: never more than 2
   test threads; test servers never on port 7878; read the live DB only with
