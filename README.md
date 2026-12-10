@@ -136,10 +136,12 @@ never wait for the model. After a model change, the server re-embeds every
 record in the background while keyword search keeps answering. The search also
 returns the extraction merge step's candidate matches: a finding worded
 differently from an existing record is offered to the judge as a candidate. A
-judge step is not offered while records changed in the last two minutes still
-wait for the embedder, so the judge sees the previous session's newest records
-by vector too; without a running, ready embedder (model off, missing, loading
-or indexing) it never waits. The first indexing of a large store takes about
+step that decides and applies findings waits while an earlier session's job runs
+and while the vector index is behind: the engine is loading or indexing (for at
+most 30 minutes, so a build that never finishes cannot stall the queue), a batch
+is being applied, or records changed in the last two minutes are still queued
+and the embedder runs. It never waits when the model is off, missing or failed,
+and keyword search keeps answering throughout. The first indexing of a large store takes about
 75 ms per record with two threads (50 000 records about an hour); keyword
 search keeps answering meanwhile.
 

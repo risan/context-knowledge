@@ -8469,8 +8469,7 @@ fn judge_waits_only_while_a_running_embedder_has_recent_records_queued() {
     );
 }
 
-#[test]
-fn deciding_waits_while_the_index_is_built() {
+fn waiting_claim(state: EngineState, age: Option<std::time::Duration>) -> bool {
     let mut store = Store::open_in_memory().unwrap();
     let semantic = hybrid_semantic();
     store.set_semantic(std::sync::Arc::clone(&semantic));
@@ -8478,13 +8477,30 @@ fn deciding_waits_while_the_index_is_built() {
     judge_job_with(&mut store, &settings, &REWORDED[..1]);
     let offers = offers(&[("fake", 100_000)]);
     let _running = semantic.draining();
+    semantic.set_state(state);
+    if let Some(age) = age {
+        semantic.age_state(age);
+    }
 
+    // `true` when nothing was claimable, so the step waits.
+    claim_at(&mut store, &settings, &offers, crate::model::now()).is_none()
+}
+
+#[test]
+fn deciding_waits_while_the_index_is_built() {
     // A finding decided against a half-built index becomes a duplicate.
-    semantic.set_state(EngineState::Indexing);
-    assert!(claim_at(&mut store, &settings, &offers, crate::model::now()).is_none());
-    semantic.set_state(EngineState::Loading);
-    assert!(claim_at(&mut store, &settings, &offers, crate::model::now()).is_none());
-    // A model that never loads must not hold the queue.
-    semantic.set_state(EngineState::Failed("broken".to_string()));
-    assert!(claim_at(&mut store, &settings, &offers, crate::model::now()).is_some());
+    assert!(waiting_claim(EngineState::Indexing, None));
+    assert!(waiting_claim(EngineState::Loading, None));
+    // A build that never finishes must not stall judging: after the grace the
+    // step runs against the keyword index, as a broken model always did.
+    assert!(!waiting_claim(
+        EngineState::Indexing,
+        Some(EMBED_BUILD_GRACE + std::time::Duration::from_secs(1))
+    ));
+    // A model that is off, missing or broken never holds the queue.
+    assert!(!waiting_claim(
+        EngineState::Failed("broken".to_string()),
+        None
+    ));
+    assert!(!waiting_claim(EngineState::Missing, None));
 }

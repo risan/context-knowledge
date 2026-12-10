@@ -93,9 +93,10 @@ schedules                                 consolidation (daily), Markdown export
   through `must_wait` while an earlier session's job is in progress or the
   vector index is behind: the engine is still loading or indexing, a batch is
   being applied, or a record changed in the last two minutes is still queued.
-  A model that is off, missing or failed never holds the queue. Without this,
-  a finding judged against a partial index is filed `new` and becomes a
-  duplicate.
+  A model that is off, missing or failed never holds the queue, and neither does
+  a build that has not finished within 30 minutes (`EMBED_BUILD_GRACE`): a
+  stalled index build costs accuracy, never liveness. Without this gate, a
+  finding judged against a partial index is filed `new` and becomes a duplicate.
 - **An assistant message is complete, not merely superseded.** OpenCode keeps
   adding parts to an earlier assistant message after a later message exists, so
   the reader ends a message only on `time.completed`, an `error`, or one hour

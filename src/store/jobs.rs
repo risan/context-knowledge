@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -747,6 +748,9 @@ pub(crate) fn blocked(conn: &Connection, job: i64) -> Result<bool, StoreError> {
 /// `embedding_behind`.
 const EMBED_LAG_SECS: i64 = 120;
 
+/// How long a step waits for an engine that is loading or building its index.
+const EMBED_BUILD_GRACE: Duration = Duration::from_secs(30 * 60);
+
 /// Whether a judge step should wait for the embedder. A judge compares through
 /// the vector index, so the step waits while the engine is still loading or
 /// indexing, and while a running embedder serves a ready engine and a record
@@ -767,9 +771,11 @@ fn embedding_behind(
     }
     // Still building the index: a judge that runs now compares against a
     // partial one, and a finding it calls new is a duplicate the index would
-    // have matched a second later.
-    if semantic.is_building() {
-        return Ok(true);
+    // have matched a second later. Bounded: an engine that never finishes (a
+    // dead thread leaves `Indexing` behind) must not stall judging forever, so
+    // after the grace the step runs against the keyword index as it always did.
+    if let Some(building) = semantic.building_for() {
+        return Ok(building < EMBED_BUILD_GRACE);
     }
     if semantic.state() != EngineState::Ready || !semantic.is_draining() {
         return Ok(false);

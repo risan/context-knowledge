@@ -720,6 +720,8 @@ pub struct Semantic {
     strict: std::sync::atomic::AtomicBool,
     draining: std::sync::atomic::AtomicBool,
     applying: std::sync::atomic::AtomicBool,
+    /// When the state last changed, so a build that never ends is visible.
+    state_since: std::sync::Mutex<std::time::Instant>,
 }
 
 struct Engine {
@@ -807,6 +809,7 @@ impl Semantic {
             strict: std::sync::atomic::AtomicBool::new(false),
             draining: std::sync::atomic::AtomicBool::new(false),
             applying: std::sync::atomic::AtomicBool::new(false),
+            state_since: std::sync::Mutex::new(std::time::Instant::now()),
         })
     }
 
@@ -823,6 +826,7 @@ impl Semantic {
             strict: std::sync::atomic::AtomicBool::new(false),
             draining: std::sync::atomic::AtomicBool::new(false),
             applying: std::sync::atomic::AtomicBool::new(false),
+            state_since: std::sync::Mutex::new(std::time::Instant::now()),
         };
 
         Arc::new(semantic)
@@ -846,6 +850,37 @@ impl Semantic {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+        *self
+            .state_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::time::Instant::now();
+    }
+
+    /// How long the engine has been loading or building, while it is.
+    pub fn building_for(&self) -> Option<std::time::Duration> {
+        if !self.is_building() {
+            return None;
+        }
+
+        Some(
+            self.state_since
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .elapsed(),
+        )
+    }
+
+    /// Ages the current state, so a test can reach the build grace without
+    /// waiting for it.
+    #[cfg(test)]
+    pub(crate) fn age_state(&self, age: std::time::Duration) {
+        let mut since = self
+            .state_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(past) = std::time::Instant::now().checked_sub(age) {
+            *since = past;
+        }
     }
 
     pub fn state(&self) -> EngineState {
