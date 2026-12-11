@@ -36,6 +36,7 @@ pub struct AppState {
     pub semantic: Arc<Semantic>,
     pub usage: Arc<UsageBuffer>,
     pub prepare_budget: Duration,
+    pub topics: Arc<crate::web::topics::TopicCache>,
 }
 
 pub const PREPARE_BUDGET: Duration = Duration::from_secs(15);
@@ -297,6 +298,7 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
         semantic,
         usage: Arc::new(UsageBuffer::new()),
         prepare_budget: PREPARE_BUDGET,
+        topics: Arc::new(crate::web::topics::TopicCache::default()),
     };
     let app = router(state.clone());
 
@@ -419,6 +421,7 @@ pub(crate) fn test_state(store: Store) -> AppState {
         semantic,
         usage: Arc::new(UsageBuffer::new()),
         prepare_budget: PREPARE_BUDGET,
+        topics: Arc::new(crate::web::topics::TopicCache::default()),
     }
 }
 

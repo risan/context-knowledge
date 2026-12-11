@@ -4,6 +4,7 @@ pub mod consolidation;
 pub mod diff;
 pub mod markdown;
 pub mod records;
+pub mod topics;
 pub mod view;
 
 use axum::Router;
