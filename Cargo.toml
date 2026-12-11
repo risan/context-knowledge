@@ -27,6 +27,7 @@ unicode-segmentation = "1.14.0"
 maud = "0.27.0"
 similar = "3.2.1"
 serde_urlencoded = "0.7.1"
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 
 [profile.dev.package.argon2]
 opt-level = 3

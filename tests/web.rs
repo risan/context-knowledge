@@ -144,6 +144,16 @@ fn protected_routes(id: &str, job: i64) -> Vec<Protected> {
             fields: Vec::new(),
         },
         Protected {
+            method: "GET",
+            path: "/docs".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
+            method: "GET",
+            path: "/docs/global".to_string(),
+            fields: Vec::new(),
+        },
+        Protected {
             method: "POST",
             path: "/logout".to_string(),
             fields: Vec::new(),
@@ -544,6 +554,9 @@ fn every_page_is_self_contained() {
         web.get("/consolidation"),
         web.get(&format!("/consolidation/{run}")),
         web.get("/records?status=bogus"),
+        web.get("/docs"),
+        web.get("/docs/global"),
+        web.get("/docs/global?with=archived"),
     ];
     for page in &pages {
         assert_security_headers(page);
@@ -592,7 +605,7 @@ fn content_pages_mark_their_section_in_the_top_bar() {
     let stale_page = post_pairs(&web, &format!("/records/{id}/edit"), &stale);
     assert_eq!(stale_page.status, 409);
 
-    let records_nav = r#"<nav><a href="/records" aria-current="page">Records</a><a href="/consolidation">Consolidation</a></nav>"#;
+    let records_nav = r#"<nav><a href="/records" aria-current="page">Records</a><a href="/docs">Docs</a><a href="/consolidation">Consolidation</a></nav>"#;
     for page in [
         web.get("/records"),
         web.get("/records?q=Title&all_repos=true"),
@@ -613,7 +626,7 @@ fn content_pages_mark_their_section_in_the_top_bar() {
         assert!(page.body.contains(r#"action="/logout""#), "{}", page.body);
     }
 
-    let consolidation_nav = r#"<nav><a href="/records">Records</a><a href="/consolidation" aria-current="page">Consolidation</a></nav>"#;
+    let consolidation_nav = r#"<nav><a href="/records">Records</a><a href="/docs">Docs</a><a href="/consolidation" aria-current="page">Consolidation</a></nav>"#;
     for page in [
         web.get("/consolidation"),
         web.get(&format!("/consolidation/{run}")),
@@ -1624,6 +1637,15 @@ fn user_text_is_escaped_everywhere() {
     });
     let id = create_state(&server, state);
     edit_body(&server, &id, hostile, Some(&format!("{hostile} x")));
+    let markup_id = create(
+        &server,
+        "fact",
+        hostile,
+        &format!(
+            "{hostile}\n\n<img src=x onerror=alert(1)>\n\n[x](javascript:alert(1)) <b onclick=y>"
+        ),
+        "global",
+    );
 
     let mut store = server.store();
     let head = store.get_record(&id).unwrap().unwrap();
@@ -1682,6 +1704,26 @@ fn user_text_is_escaped_everywhere() {
             page.body
         );
     }
+
+    let docs = web.get("/docs/global");
+    assert_eq!(docs.status, 200, "{}", docs.body);
+    assert!(docs.body.contains(&markup_id), "{}", docs.body);
+    assert!(docs.body.contains("&lt;script&gt;"), "{}", docs.body);
+    let lowered = docs.body.to_lowercase();
+    for live in [
+        "<script",
+        "<img",
+        "<b ",
+        "<a href=\"javascript",
+        "href=\"javascript",
+    ] {
+        assert!(!lowered.contains(live), "{live:?}: {}", docs.body);
+    }
+    assert!(
+        docs.body.contains("x (javascript:alert(1))"),
+        "{}",
+        docs.body
+    );
 }
 
 #[test]
@@ -2330,4 +2372,381 @@ fn search_page_says_keyword_only_when_embeddings_are_off() {
         "{}",
         page.body
     );
+}
+
+fn set_status(server: &TestServer, id: &str, status: Status) {
+    let mut store = server.store();
+    let head = store.get_record(id).unwrap().unwrap();
+    let mut state = head.state.clone();
+    state.status = status;
+    store
+        .write_version(id, head.version, state, &edit_change(Action::Edit))
+        .unwrap();
+}
+
+fn set_updated(server: &TestServer, id: &str, at: &str) {
+    rusqlite::Connection::open(server.db_path())
+        .unwrap()
+        .execute("UPDATE records SET updated_at = ?2 WHERE id = ?1", [id, at])
+        .unwrap();
+}
+
+fn logged_in(server: &TestServer) -> Web {
+    let mut web = Web::new(server.url());
+    assert_eq!(web.login(OWNER_PASSWORD).status, 303);
+
+    web
+}
+
+fn position(body: &str, needle: &str) -> usize {
+    body.find(needle)
+        .unwrap_or_else(|| panic!("no {needle:?} in {body}"))
+}
+
+#[test]
+fn docs_index_groups_scopes_by_owner() {
+    let server = TestServer::start();
+    create(&server, "fact", "g1", "b", "global");
+    create(&server, "fact", "g2", "b", "global");
+    create(&server, "fact", "a1", "b", "github.com/acme/api");
+    create(&server, "fact", "w1", "b", "github.com/acme/web");
+    create(&server, "fact", "w2", "b", "github.com/acme/web");
+    create(&server, "fact", "z1", "b", "github.com/zed/tool");
+    create(&server, "fact", "x1", "b", "gitlab.com/acme/x");
+    let gone = create(&server, "fact", "o1", "b", "github.com/old/gone");
+    archive(&server, &gone);
+    let web = logged_in(&server);
+
+    let page = web.get("/docs");
+
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert_security_headers(&page);
+    assert!(
+        page.body
+            .contains(r#"<a href="/docs" aria-current="page">Docs</a>"#),
+        "{}",
+        page.body
+    );
+    let body = &page.body;
+    let order = [
+        r#"<a href="/docs/global">Global</a> <span class="count">2</span>"#,
+        "<h2>acme</h2>",
+        r#"<a href="/docs/github.com/acme/api">api</a> <span class="count">1</span>"#,
+        r#"<a href="/docs/github.com/acme/web">web</a> <span class="count">2</span>"#,
+        "<h2>gitlab.com/acme</h2>",
+        r#"<a href="/docs/gitlab.com/acme/x">x</a>"#,
+        "<h2>zed</h2>",
+        r#"<a href="/docs/github.com/zed/tool">tool</a>"#,
+    ];
+    let positions: Vec<usize> = order.iter().map(|needle| position(body, needle)).collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
+    assert!(!body.contains("gone"), "{body}");
+
+    let archived = web.get("/docs?with=archived");
+    assert!(
+        archived
+            .body
+            .contains(r#"<a href="/docs/github.com/old/gone?with=archived">gone</a>"#),
+        "{}",
+        archived.body
+    );
+    assert!(
+        archived
+            .body
+            .contains(r#"<a href="/docs?with=archived" aria-current="page">"#),
+        "{}",
+        archived.body
+    );
+
+    let empty = web.get("/docs/github.com/old/gone");
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert!(
+        empty.body.contains("No records with these statuses."),
+        "{}",
+        empty.body
+    );
+    assert!(!empty.body.contains("<details"), "{}", empty.body);
+}
+
+#[test]
+fn docs_scope_page_lists_each_record_once_in_order() {
+    let server = TestServer::start();
+    let scope = "github.com/acme/api";
+    let decision = create(&server, "decision", "Alpha decision", "a", scope);
+    set_status(&server, &decision, Status::Confirmed);
+    let unverified = create(&server, "fact", "Bravo unverified", "b", scope);
+    let conflict = create(&server, "fact", "Charlie conflict", "c", scope);
+    set_status(&server, &conflict, Status::Conflict);
+    let confirmed = create(&server, "fact", "Delta confirmed", "d", scope);
+    set_status(&server, &confirmed, Status::Confirmed);
+    let outdated = create(&server, "gotcha", "Echo outdated", "e", scope);
+    set_status(&server, &outdated, Status::Outdated);
+    let archived = create(&server, "fact", "Foxtrot archived", "f", scope);
+    archive(&server, &archived);
+    create(&server, "fact", "Elsewhere", "x", "global");
+    for (id, at) in [
+        (&decision, "2026-01-01T00:00:00Z"),
+        (&unverified, "2026-01-02T00:00:00Z"),
+        (&conflict, "2026-01-03T00:00:00Z"),
+        (&confirmed, "2025-12-01T00:00:00Z"),
+        (&outdated, "2026-01-04T00:00:00Z"),
+        (&archived, "2025-06-01T00:00:00Z"),
+    ] {
+        set_updated(&server, id, at);
+    }
+    let web = logged_in(&server);
+    let path = format!("/docs/{scope}");
+
+    let cases = [
+        (
+            path.clone(),
+            vec![&decision, &confirmed, &conflict, &unverified],
+        ),
+        (
+            format!("{path}?with=outdated"),
+            vec![&decision, &outdated, &confirmed, &conflict, &unverified],
+        ),
+        (
+            format!("{path}?with=archived"),
+            vec![
+                &decision,
+                &outdated,
+                &confirmed,
+                &conflict,
+                &unverified,
+                &archived,
+            ],
+        ),
+    ];
+    for (url, expected) in cases {
+        let page = web.get(&url);
+
+        assert_eq!(page.status, 200, "{url}: {}", page.body);
+        let positions: Vec<usize> = expected
+            .iter()
+            .map(|id| {
+                let link = format!(r#"href="/records/{id}""#);
+                assert_eq!(page.body.matches(&link).count(), 1, "{url} {id}");
+
+                position(&page.body, &link)
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{url}: {}",
+            page.body
+        );
+        assert_eq!(
+            page.body.matches(r#"<details class="doc">"#).count(),
+            expected.len(),
+            "{url}"
+        );
+        assert!(!page.body.contains("<details open"), "{}", page.body);
+        assert!(
+            !page.body.contains(r#"<h2 id="topic-"#),
+            "a small scope has no headings: {}",
+            page.body
+        );
+        assert!(!page.body.contains("Elsewhere"), "{}", page.body);
+    }
+    let default = web.get(&path);
+    for hidden in [&outdated, &archived] {
+        assert!(!default.body.contains(hidden.as_str()), "{}", default.body);
+    }
+}
+
+#[test]
+fn docs_scope_page_renders_markdown() {
+    let server = TestServer::start();
+    let id = create(
+        &server,
+        "fact",
+        "Markdown body",
+        "use `cargo test` now\n\n- one\n- two\n\n```\nlet x = 1;\n```",
+        "global",
+    );
+    let web = logged_in(&server);
+
+    let docs = web.get("/docs/global");
+
+    assert!(
+        docs.body.contains("<code>cargo test</code>"),
+        "{}",
+        docs.body
+    );
+    assert!(docs.body.contains("<li>one</li>"), "{}", docs.body);
+    assert!(docs.body.contains("<pre><code>"), "{}", docs.body);
+    let record = web.get(&format!("/records/{id}"));
+    assert_eq!(record.status, 200, "{}", record.body);
+    assert!(
+        record.body.contains("use `cargo test` now"),
+        "{}",
+        record.body
+    );
+    assert!(
+        !record.body.contains("<code>cargo test</code>"),
+        "{}",
+        record.body
+    );
+    assert!(record.body.contains(r#"name="line""#), "{}", record.body);
+}
+
+#[test]
+fn docs_bad_inputs() {
+    let server = TestServer::start();
+    create(&server, "fact", "Title", "body", "global");
+    let web = logged_in(&server);
+
+    assert_eq!(web.get("/docs?with=bogus").status, 400);
+    assert_eq!(web.get("/docs?with=").status, 200);
+    assert_eq!(web.get("/docs/global?with=").status, 200);
+    assert_eq!(web.get("/docs/global?with=bogus").status, 400);
+    assert_eq!(web.get("/docs/not%20a%20repo").status, 404);
+    assert_eq!(web.get("/docs/GitHub.com/Acme/Api").status, 404);
+    assert_eq!(web.get("/docs/github.com/none/such").status, 404);
+}
+
+fn subject_records(server: &TestServer, scope: &str) -> (Vec<String>, Vec<String>) {
+    let mut billing = Vec::new();
+    let mut worker = Vec::new();
+    for number in 0..20 {
+        billing.push(create(
+            server,
+            "fact",
+            &format!("billing invoice aa{number:02}x"),
+            "billing invoice ledger entry",
+            scope,
+        ));
+        worker.push(create(
+            server,
+            "fact",
+            &format!("worker queue bb{number:02}x"),
+            "worker queue retry job",
+            scope,
+        ));
+    }
+
+    (billing, worker)
+}
+
+fn indexed_count(server: &TestServer) -> i64 {
+    let output = server.ck(server.root(), &["status", "--json"]);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+
+    value["embedding"]["indexed"].as_i64().unwrap_or(-1)
+}
+
+#[test]
+fn docs_topics_with_test_hash() {
+    let server = TestServer::start_with_config(&common::embedding::test_hash_config(&[
+        &["billing", "invoice"],
+        &["worker", "queue"],
+    ]));
+    let scope = "github.com/acme/api";
+    let (billing, worker) = subject_records(&server, scope);
+    let loose = create(&server, "fact", "???", "!!!", scope);
+    common::embedding::wait_embedded(&server);
+    common::wait_until(30, "forty vectors indexed", || indexed_count(&server) == 40);
+    let web = logged_in(&server);
+
+    let page = web.get(&format!("/docs/{scope}"));
+
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains(r#"<h2 id="topic-"#), "{}", page.body);
+    let sections: Vec<&str> = page.body.split(r#"<h2 id="topic-"#).skip(1).collect();
+    let contents = between(&page.body, r#"<ol class="contents">"#, "</ol>");
+    let heading_ids = Regex::new(r#"<h2 id="(topic-\d+)">"#).unwrap();
+    let targets = Regex::new(r##"href="#(topic-\d+)""##).unwrap();
+    let headed: Vec<&str> = heading_ids
+        .captures_iter(&page.body)
+        .map(|captures| captures.get(1).unwrap().as_str())
+        .collect();
+    let linked: Vec<&str> = targets
+        .captures_iter(contents)
+        .map(|captures| captures.get(1).unwrap().as_str())
+        .collect();
+    assert_eq!(headed.len(), sections.len(), "{}", page.body);
+    assert_eq!(linked, headed, "{}", page.body);
+    for section in &sections {
+        let has_billing = billing.iter().any(|id| section.contains(id.as_str()));
+        let has_worker = worker.iter().any(|id| section.contains(id.as_str()));
+
+        assert!(!(has_billing && has_worker), "{section}");
+    }
+    for ids in [&billing, &worker] {
+        for id in ids {
+            assert_eq!(
+                page.body
+                    .matches(&format!(r#"href="/records/{id}""#))
+                    .count(),
+                1
+            );
+        }
+    }
+    let last = sections.last().unwrap();
+    assert!(last.contains("Not yet sorted"), "{last}");
+    assert!(last.contains(&loose), "{last}");
+    assert_eq!(
+        sections
+            .iter()
+            .filter(|section| section.contains(&loose))
+            .count(),
+        1
+    );
+    for (ids, words) in [
+        (&billing, ["billing", "invoice"]),
+        (&worker, ["worker", "queue"]),
+    ] {
+        let section = sections
+            .iter()
+            .find(|section| section.contains(ids[0].as_str()))
+            .unwrap();
+        let heading = between(section, ">", "</h2>");
+
+        assert!(words.iter().any(|word| heading.contains(word)), "{heading}");
+    }
+
+    let again = web.get(&format!("/docs/{scope}"));
+    assert_eq!(again.body, page.body);
+}
+
+#[test]
+fn docs_groups_by_kind_when_embeddings_off() {
+    let server = TestServer::start_with_config("[embedding]\nmodel = \"none\"\n");
+    let big = "github.com/acme/big";
+    for (kind, count) in [
+        ("fact", 10),
+        ("convention", 4),
+        ("gotcha", 7),
+        ("preference", 3),
+        ("decision", 8),
+    ] {
+        for number in 0..count {
+            create(&server, kind, &format!("{kind} note {number}"), "body", big);
+        }
+    }
+    let small = "github.com/acme/small";
+    for number in 0..5 {
+        create(&server, "fact", &format!("small {number}"), "body", small);
+    }
+    let web = logged_in(&server);
+
+    let page = web.get(&format!("/docs/{big}"));
+
+    assert_eq!(page.status, 200, "{}", page.body);
+    let headings = Regex::new(r#"<h2 id="topic-\d+">([a-z]+) <span"#).unwrap();
+    let kinds: Vec<&str> = headings
+        .captures_iter(&page.body)
+        .map(|captures| captures.get(1).unwrap().as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["decision", "gotcha", "fact", "preference", "convention"],
+        "{}",
+        page.body
+    );
+    let few = web.get(&format!("/docs/{small}"));
+    assert_eq!(few.status, 200, "{}", few.body);
+    assert!(!few.body.contains(r#"<h2 id="topic-"#), "{}", few.body);
+    assert_eq!(few.body.matches(r#"<details class="doc">"#).count(), 5);
 }

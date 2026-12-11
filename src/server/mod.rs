@@ -16,6 +16,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use rusqlite::Connection;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::ErrorBody;
@@ -25,6 +26,7 @@ use crate::model;
 use crate::server::owner::OwnerGate;
 use crate::server::usage::UsageBuffer;
 use crate::store::jobs::BUILTIN_WORKER;
+use crate::store::reader::DocsReader;
 use crate::store::{Store, StoreError};
 
 #[derive(Clone)]
@@ -36,6 +38,9 @@ pub struct AppState {
     pub semantic: Arc<Semantic>,
     pub usage: Arc<UsageBuffer>,
     pub prepare_budget: Duration,
+    pub topics: Arc<crate::web::topics::TopicCache>,
+    /// `None` for an in-memory store, which a second connection cannot see.
+    pub docs_reader: Option<Arc<DocsReader>>,
 }
 
 pub const PREPARE_BUDGET: Duration = Duration::from_secs(15);
@@ -151,6 +156,30 @@ where
             format!("the store task failed: {error}"),
         )
     })?;
+
+    result.map_err(ApiError::from)
+}
+
+/// Runs a read for the docs pages. With a docs reader it never touches the
+/// shared store lock; without one (an in-memory store) it reads the store's own
+/// connection in a snapshot.
+pub async fn run_docs_read<T, F>(state: &AppState, work: F) -> Result<T, ApiError>
+where
+    F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
+    T: Send + 'static,
+{
+    let Some(reader) = state.docs_reader.as_ref().map(Arc::clone) else {
+        return run_store(state, move |store| store.read_in_snapshot(work)).await;
+    };
+    let result = tokio::task::spawn_blocking(move || reader.read(work))
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                format!("the docs read task failed: {error}"),
+            )
+        })?;
 
     result.map_err(ApiError::from)
 }
@@ -289,6 +318,12 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
             .prepare_schedules(&schedules_settings, now)
             .map_err(|error| format!("cannot prepare the schedules: {error}"))?;
     }
+    let docs_reader = DocsReader::open(&config.db).map_err(|error| {
+        format!(
+            "cannot open the docs reader on {}: {error}",
+            config.db.display()
+        )
+    })?;
     let state = AppState {
         store: Arc::new(Mutex::new(store)),
         owner_gate: Arc::new(OwnerGate::new()),
@@ -297,6 +332,8 @@ async fn run(config: ServerConfig, mut store: Store) -> Result<(), String> {
         semantic,
         usage: Arc::new(UsageBuffer::new()),
         prepare_budget: PREPARE_BUDGET,
+        topics: Arc::new(crate::web::topics::TopicCache::default()),
+        docs_reader: Some(Arc::new(docs_reader)),
     };
     let app = router(state.clone());
 
@@ -419,6 +456,8 @@ pub(crate) fn test_state(store: Store) -> AppState {
         semantic,
         usage: Arc::new(UsageBuffer::new()),
         prepare_budget: PREPARE_BUDGET,
+        topics: Arc::new(crate::web::topics::TopicCache::default()),
+        docs_reader: None,
     }
 }
 

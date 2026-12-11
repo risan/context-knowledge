@@ -1,5 +1,5 @@
 use jiff::Timestamp;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::correct::state_fingerprint;
 use crate::ids;
@@ -27,6 +27,71 @@ pub struct BrowseRow {
     pub updated_at: Timestamp,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DocsStatuses {
+    Default,
+    WithOutdated,
+    WithArchived,
+}
+
+impl DocsStatuses {
+    pub fn parse(with: Option<&str>) -> Option<DocsStatuses> {
+        match with {
+            None => Some(DocsStatuses::Default),
+            Some("outdated") => Some(DocsStatuses::WithOutdated),
+            Some("archived") => Some(DocsStatuses::WithArchived),
+            Some(_) => None,
+        }
+    }
+
+    pub fn statuses(self) -> &'static [Status] {
+        match self {
+            DocsStatuses::Default => &[Status::Confirmed, Status::Unverified, Status::Conflict],
+            DocsStatuses::WithOutdated => &[
+                Status::Confirmed,
+                Status::Unverified,
+                Status::Conflict,
+                Status::Outdated,
+            ],
+            DocsStatuses::WithArchived => &[
+                Status::Confirmed,
+                Status::Unverified,
+                Status::Conflict,
+                Status::Outdated,
+                Status::Archived,
+            ],
+        }
+    }
+
+    pub fn query_value(self) -> Option<&'static str> {
+        match self {
+            DocsStatuses::Default => None,
+            DocsStatuses::WithOutdated => Some("outdated"),
+            DocsStatuses::WithArchived => Some("archived"),
+        }
+    }
+
+    // The names are compiled-in literals, never request text.
+    fn sql_list(self) -> String {
+        self.statuses()
+            .iter()
+            .map(|status| format!("'{}'", status.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocRecord {
+    pub id: String,
+    pub version: i64,
+    pub kind: String,
+    pub title: String,
+    pub status: Status,
+    pub updated_at: Timestamp,
+    pub body: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facets {
     pub scopes: Vec<(String, i64)>,
@@ -44,11 +109,97 @@ pub struct VersionSummary {
     pub created_at: Timestamp,
 }
 
+pub fn owner_digest(conn: &Connection) -> Result<Option<String>, StoreError> {
+    Ok(crate::store::owner::owner_password_hash(conn)?.map(|hash| ids::token_hash(&hash)))
+}
+
+pub fn web_session_valid(
+    conn: &Connection,
+    token_hash: &str,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let Some(current) = owner_digest(conn)? else {
+        return Ok(false);
+    };
+    let digest: Option<String> = conn
+        .query_row(
+            "SELECT owner_digest FROM web_sessions WHERE token_hash = ?1 AND expires_at > ?2",
+            params![token_hash, now.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    Ok(digest.as_deref() == Some(current.as_str()))
+}
+
+pub fn docs_scopes(
+    conn: &Connection,
+    statuses: DocsStatuses,
+) -> Result<Vec<(String, i64)>, StoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT scope, COUNT(*) FROM records WHERE status IN ({}) GROUP BY scope ORDER BY scope",
+        statuses.sql_list()
+    ))?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn docs_records(
+    conn: &Connection,
+    scope: &str,
+    statuses: DocsStatuses,
+) -> Result<Vec<DocRecord>, StoreError> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT r.id, r.version, r.kind, r.title, r.status, r.updated_at, v.body
+         FROM records r
+         JOIN record_versions v ON v.record_id = r.id AND v.version = r.version
+         WHERE r.scope = ?1 AND r.status IN ({})
+         ORDER BY r.id",
+        statuses.sql_list()
+    ))?;
+    let rows = statement.query_map([scope], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+        ))
+    })?;
+
+    let mut records = Vec::new();
+    for row in rows {
+        let (id, version, kind, title, status, updated_at, body) = row?;
+        let status = Status::parse(&status)
+            .ok_or_else(|| StoreError::Data(format!("unknown record status {status:?}")))?;
+        records.push(DocRecord {
+            id,
+            version,
+            kind,
+            title,
+            status,
+            updated_at: parse_time(&updated_at, "updated_at")?,
+            body,
+        });
+    }
+
+    Ok(records)
+}
+
+pub fn scope_has_records(conn: &Connection, scope: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM records WHERE scope = ?1)",
+        [scope],
+        |row| row.get(0),
+    )?)
+}
+
 impl Store {
     pub fn owner_digest(&self) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .owner_password_hash()?
-            .map(|hash| ids::token_hash(&hash)))
+        owner_digest(&self.conn)
     }
 
     pub fn create_web_session(
@@ -90,19 +241,7 @@ impl Store {
     }
 
     pub fn web_session_valid(&self, token_hash: &str, now: Timestamp) -> Result<bool, StoreError> {
-        let Some(current) = self.owner_digest()? else {
-            return Ok(false);
-        };
-        let digest: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT owner_digest FROM web_sessions WHERE token_hash = ?1 AND expires_at > ?2",
-                params![token_hash, now.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        Ok(digest.as_deref() == Some(current.as_str()))
+        web_session_valid(&self.conn, token_hash, now)
     }
 
     pub fn delete_web_session(&mut self, token_hash: &str) -> Result<(), StoreError> {
@@ -193,6 +332,22 @@ impl Store {
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
 
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn docs_scopes(&self, statuses: DocsStatuses) -> Result<Vec<(String, i64)>, StoreError> {
+        docs_scopes(&self.conn, statuses)
+    }
+
+    pub fn docs_records(
+        &self,
+        scope: &str,
+        statuses: DocsStatuses,
+    ) -> Result<Vec<DocRecord>, StoreError> {
+        docs_records(&self.conn, scope, statuses)
+    }
+
+    pub fn scope_has_records(&self, scope: &str) -> Result<bool, StoreError> {
+        scope_has_records(&self.conn, scope)
     }
 
     pub fn version_list(&self, id: &str) -> Result<Option<Vec<VersionSummary>>, StoreError> {
@@ -389,6 +544,119 @@ mod tests {
                 params![id, text],
             )
             .unwrap();
+    }
+
+    fn edit_body(store: &mut Store, record: &StoredRecord, body: &str) {
+        let mut state = record.state.clone();
+        state.content.body = body.to_string();
+        store
+            .write_version(
+                &record.id,
+                record.version,
+                state,
+                &Change {
+                    action: Action::Edit,
+                    device: Some("dev".to_string()),
+                    restored_from: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn seed_every_status(store: &mut Store, title: &str, scope: &str) {
+        for status in Status::ALL {
+            let record = seed(
+                store,
+                &format!("{title} {}", status.as_str()),
+                scope,
+                "fact",
+            );
+            set_status(store, &record.id, status);
+        }
+    }
+
+    #[test]
+    fn docs_scopes_counts_by_status_set() {
+        let mut store = Store::open_in_memory().unwrap();
+        seed_every_status(&mut store, "g", "global");
+        seed_every_status(&mut store, "a", "github.com/a/b");
+        seed_every_status(&mut store, "c", "gitlab.com/c/d");
+
+        let counts = |statuses| store.docs_scopes(statuses).unwrap();
+
+        assert_eq!(
+            counts(DocsStatuses::Default),
+            vec![
+                ("github.com/a/b".to_string(), 3),
+                ("gitlab.com/c/d".to_string(), 3),
+                ("global".to_string(), 3),
+            ]
+        );
+        assert_eq!(counts(DocsStatuses::WithOutdated)[0].1, 4);
+        assert_eq!(counts(DocsStatuses::WithArchived)[0].1, 5);
+    }
+
+    #[test]
+    fn docs_records_returns_current_body() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed(&mut store, "edited", "global", "fact");
+        edit_body(&mut store, &record, "the second body");
+
+        let records = store.docs_records("global", DocsStatuses::Default).unwrap();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, record.id);
+        assert_eq!(records[0].version, 2);
+        assert_eq!(records[0].body, "the second body");
+        assert_eq!(records[0].title, "edited");
+    }
+
+    #[test]
+    fn docs_records_filters_scope_and_status() {
+        let mut store = Store::open_in_memory().unwrap();
+        let kept = seed(&mut store, "kept", "github.com/a/b", "fact");
+        seed(&mut store, "elsewhere", "global", "fact");
+        let outdated = seed(&mut store, "outdated", "github.com/a/b", "fact");
+        set_status(&store, &outdated.id, Status::Outdated);
+        let archived = seed(&mut store, "archived", "github.com/a/b", "fact");
+        set_status(&store, &archived.id, Status::Archived);
+
+        let ids = |statuses| {
+            store
+                .docs_records("github.com/a/b", statuses)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(ids(DocsStatuses::Default), vec![kept.id.clone()]);
+        assert_eq!(ids(DocsStatuses::WithOutdated).len(), 2);
+        assert_eq!(ids(DocsStatuses::WithArchived).len(), 3);
+    }
+
+    #[test]
+    fn scope_has_records_sees_archived() {
+        let mut store = Store::open_in_memory().unwrap();
+        let record = seed(&mut store, "gone", "github.com/a/b", "fact");
+        set_status(&store, &record.id, Status::Archived);
+
+        assert!(store.scope_has_records("github.com/a/b").unwrap());
+        assert!(!store.scope_has_records("github.com/none/such").unwrap());
+    }
+
+    #[test]
+    fn docs_statuses_parse() {
+        assert_eq!(DocsStatuses::parse(None), Some(DocsStatuses::Default));
+        assert_eq!(
+            DocsStatuses::parse(Some("outdated")),
+            Some(DocsStatuses::WithOutdated)
+        );
+        assert_eq!(
+            DocsStatuses::parse(Some("archived")),
+            Some(DocsStatuses::WithArchived)
+        );
+        assert_eq!(DocsStatuses::parse(Some("bogus")), None);
     }
 
     fn session_store() -> (Store, String) {

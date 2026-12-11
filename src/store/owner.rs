@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Store, StoreError};
 use crate::model;
@@ -17,13 +17,16 @@ impl Store {
     }
 
     pub fn owner_password_hash(&self) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .conn
-            .query_row("SELECT password_hash FROM owner WHERE id = 1", [], |row| {
-                row.get(0)
-            })
-            .optional()?)
+        owner_password_hash(&self.conn)
     }
+}
+
+pub fn owner_password_hash(conn: &Connection) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row("SELECT password_hash FROM owner WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .optional()?)
 }
 
 #[cfg(test)]

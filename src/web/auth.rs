@@ -7,7 +7,8 @@ use jiff::SignedDuration;
 
 use crate::ids;
 use crate::model;
-use crate::server::{AppState, run_store};
+use crate::server::{AppState, run_docs_read, run_store};
+use crate::store::web::web_session_valid;
 use crate::web::{
     FORM_LIMIT, FormPairs, SESSION_COOKIE, SESSION_HOURS, WebError, html_response, view,
 };
@@ -119,23 +120,59 @@ fn not_logged_in(request: &Request) -> Response {
     WebError::new(StatusCode::UNAUTHORIZED, "log in first").into_response()
 }
 
+/// Which connection validates the session cookie. The docs routes read it on
+/// the docs reader, so they never wait for the shared store lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionLane {
+    Store,
+    Docs,
+}
+
 /// Checks the session cookie and, for a form post, its Origin and CSRF token.
 /// Both live here so no handler can skip them.
 pub async fn require_session(
     State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    check_session(state, request, next, SessionLane::Store).await
+}
+
+/// The same checks as `require_session`, reading the session on the docs reader.
+pub async fn require_docs_session(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    check_session(state, request, next, SessionLane::Docs).await
+}
+
+async fn check_session(
+    state: AppState,
     mut request: Request,
     next: Next,
+    lane: SessionLane,
 ) -> Response {
     let Some(token) = session_token(request.headers()) else {
         return not_logged_in(&request);
     };
     let token_hash = ids::token_hash(&token);
     let hash = token_hash.clone();
-    let valid = match run_store(&state, move |store| {
-        store.web_session_valid(&hash, model::now())
-    })
-    .await
-    {
+    let valid = match lane {
+        SessionLane::Store => {
+            run_store(&state, move |store| {
+                store.web_session_valid(&hash, model::now())
+            })
+            .await
+        }
+        SessionLane::Docs => {
+            run_docs_read(&state, move |conn| {
+                web_session_valid(conn, &hash, model::now())
+            })
+            .await
+        }
+    };
+    let valid = match valid {
         Ok(valid) => valid,
         Err(error) => {
             return WebError::from(error).into_response();

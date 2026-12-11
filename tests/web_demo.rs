@@ -615,9 +615,7 @@ fn demo_fixture_reaches_every_page_state() {
     assert_eq!(web.get("/records?status=bogus").status, 400);
 }
 
-#[test]
-#[ignore]
-fn seed_web_demo() {
+fn fresh_demo_dir() -> std::path::PathBuf {
     let dir = std::env::var("CK_WEB_DEMO_DIR").expect("CK_WEB_DEMO_DIR must be set");
     let dir = std::path::PathBuf::from(dir);
     assert!(
@@ -631,20 +629,24 @@ fn seed_web_demo() {
             .is_none();
     assert!(empty, "CK_WEB_DEMO_DIR must be missing or empty");
 
+    dir
+}
+
+fn open_demo_store(dir: &Path, server_toml: &str) -> (Store, std::path::PathBuf) {
     let config = dir.join("config").join("ck");
     std::fs::create_dir_all(&config).expect("cannot create the demo config dir");
-    std::fs::write(config.join("server.toml"), EMBEDDING_OFF)
-        .expect("cannot write the demo config");
+    std::fs::write(config.join("server.toml"), server_toml).expect("cannot write the demo config");
     let db = dir.join("ck.db");
-    let demo = {
-        let mut store = Store::open(&db).expect("cannot open the demo database");
-        let hash = ck::owner::hash_password(OWNER_PASSWORD).expect("cannot hash the password");
-        store
-            .set_owner_password_hash(&hash)
-            .expect("cannot set the demo password");
-        seed_demo(&mut store, &db)
-    };
+    let mut store = Store::open(&db).expect("cannot open the demo database");
+    let hash = ck::owner::hash_password(OWNER_PASSWORD).expect("cannot hash the password");
+    store
+        .set_owner_password_hash(&hash)
+        .expect("cannot set the demo password");
 
+    (store, db)
+}
+
+fn finish_demo(dir: &Path, urls: &[(&'static str, String)]) {
     let serve = dir.join("serve.sh");
     std::fs::write(&serve, SERVE_SH).expect("cannot write serve.sh");
     use std::os::unix::fs::PermissionsExt;
@@ -654,11 +656,197 @@ fn seed_web_demo() {
     let mut readme = String::new();
     readme.push_str(&format!("password: {OWNER_PASSWORD}\n"));
     readme.push_str("usage: serve.sh <ck binary> <port>\n");
-    for (label, path) in &demo.urls {
+    for (label, path) in urls {
         readme.push_str(&format!("{label} {path}\n"));
     }
     std::fs::write(dir.join("README.txt"), &readme).expect("cannot write README.txt");
     println!("{readme}");
+}
+
+#[test]
+#[ignore]
+fn seed_web_demo() {
+    let dir = fresh_demo_dir();
+    let (mut store, db) = open_demo_store(&dir, EMBEDDING_OFF);
+    let demo = seed_demo(&mut store, &db);
+    drop(store);
+
+    finish_demo(&dir, &demo.urls);
+}
+
+const DOCS_GROUPS: [(&str, [&str; 4], [&str; 15]); 3] = [
+    (
+        "billing",
+        ["billing", "invoice", "payment", "refund"],
+        [
+            "Invoice numbering restarts every fiscal year",
+            "Refunds above the limit need a second approver",
+            "Payment retries stop after three failures",
+            "Billing runs close on the last business day",
+            "Credit notes keep the original invoice number",
+            "Partial refunds are issued per line item",
+            "Payment webhooks arrive out of order",
+            "Invoice PDFs are generated once and stored",
+            "Tax rounding happens per invoice, not per line",
+            "Billing contacts receive the invoice by email",
+            "Chargebacks freeze the customer's refund path",
+            "Payment methods are tokenised before storage",
+            "Overdue invoices trigger a reminder after 14 days",
+            "Refund reasons are a fixed list",
+            "Billing exports use the accounting calendar",
+        ],
+    ),
+    (
+        "deploy",
+        ["deploy", "release", "rollout", "pipeline"],
+        [
+            "Deploys wait for every health check",
+            "Release branches are cut on Tuesday",
+            "Rollouts go to one region first",
+            "The pipeline caches build artifacts for a day",
+            "Rollback is a redeploy of the previous release",
+            "Database migrations run before the rollout",
+            "Release notes are generated from merged pull requests",
+            "Pipeline secrets come from the vault, not the repo",
+            "Canary deploys receive five percent of traffic",
+            "Freeze the release during the change window",
+            "Deploy tokens expire after one hour",
+            "The pipeline fails on any new lint warning",
+            "Rollout status is posted to the release channel",
+            "Hotfix releases skip the staging soak",
+            "Deploy previews are removed after seven days",
+        ],
+    ),
+    (
+        "cache",
+        ["cache", "redis", "ttl", "invalidation"],
+        [
+            "Product pages are cached for ten minutes",
+            "Redis keys carry the schema version",
+            "Cache invalidation is event driven",
+            "A short TTL protects against stale prices",
+            "Never cache responses that carry a session",
+            "Redis memory is capped with an eviction policy",
+            "Cache stampedes are avoided with a lock",
+            "Invalidation of a category clears its children",
+            "The TTL of search results is one minute",
+            "Redis failover can drop recent writes",
+            "Warm the cache after every deploy",
+            "Cache keys never contain user input verbatim",
+            "Invalidation messages are idempotent",
+            "Redis is not the source of truth",
+            "Cache hit rate is reviewed weekly",
+        ],
+    ),
+];
+
+const DOCS_KINDS: [&str; 5] = ["decision", "gotcha", "procedure", "fact", "preference"];
+
+fn docs_body(subject: &str, number: usize) -> String {
+    match number % 3 {
+        0 => format!(
+            "Run `ck check {subject}` before changing anything here.\n\nThe check fails when the **{subject}** state is stale."
+        ),
+        1 => format!(
+            "Steps:\n\n1. Pause the {subject} job\n2. Run `ck check {subject}`\n3. Resume and watch the dashboard\n\n- keep the old settings for a day\n- tell the on-call owner"
+        ),
+        _ => format!(
+            "Use this snippet:\n\n```\nck check {subject} --dry-run\n```\n\nSee the *{subject}* runbook for the exceptions."
+        ),
+    }
+}
+
+#[test]
+#[ignore]
+fn seed_docs_demo() {
+    let dir = fresh_demo_dir();
+    let (mut store, _db) = open_demo_store(
+        &dir,
+        &common::embedding::test_hash_config(&[
+            &DOCS_GROUPS[0].1,
+            &DOCS_GROUPS[1].1,
+            &DOCS_GROUPS[2].1,
+        ]),
+    );
+    for (group, (subject, _, titles)) in DOCS_GROUPS.iter().enumerate() {
+        for (number, title) in titles.iter().enumerate() {
+            let kind = DOCS_KINDS[(group + number) % DOCS_KINDS.len()];
+            let mut state = RecordState::new_from_client(
+                seed_content(
+                    kind,
+                    title,
+                    &docs_body(subject, number),
+                    "github.com/acme/api",
+                ),
+                "seed",
+                model::now(),
+            );
+            if number % 4 == 0 {
+                state.status = Status::Confirmed;
+            }
+            add(&mut store, state);
+        }
+    }
+    for (scope, kind, title, body) in [
+        (
+            "global",
+            "preference",
+            "Commit messages are short imperative sentences",
+            "Write `Fix the retry loop`, not a paragraph.",
+        ),
+        (
+            "global",
+            "fact",
+            "The owner reads the web view on a laptop",
+            "Pages stay readable at **1440 px** and below.",
+        ),
+        (
+            "github.com/acme/web-frontend-monorepo",
+            "procedure",
+            "Build the storefront bundle",
+            "1. Run `npm ci`\n2. Run `npm run build`\n3. Check the bundle size",
+        ),
+        (
+            "github.com/acme/web-frontend-monorepo",
+            "gotcha",
+            "Image URLs are signed for one hour",
+            "Do not cache a signed URL longer than its lifetime.",
+        ),
+        (
+            "github.com/zed/tool",
+            "decision",
+            "The tool writes JSON, not YAML",
+            "YAML anchors confused two consumers, so output is plain JSON.",
+        ),
+    ] {
+        add_named(&mut store, kind, title, body, scope);
+    }
+    drop(store);
+
+    finish_demo(
+        &dir,
+        &[
+            ("docs index", "/docs".to_string()),
+            (
+                "docs index with outdated",
+                "/docs?with=outdated".to_string(),
+            ),
+            ("docs global", "/docs/global".to_string()),
+            ("docs repository", "/docs/github.com/acme/api".to_string()),
+            (
+                "docs repository with archived",
+                "/docs/github.com/acme/api?with=archived".to_string(),
+            ),
+            (
+                "docs second repository",
+                "/docs/github.com/acme/web-frontend-monorepo".to_string(),
+            ),
+            (
+                "docs third repository",
+                "/docs/github.com/zed/tool".to_string(),
+            ),
+        ],
+    );
 }
 
 #[test]

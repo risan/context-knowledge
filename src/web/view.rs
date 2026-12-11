@@ -8,10 +8,11 @@ use crate::correct::{Marks, Origin, state_fingerprint};
 use crate::model::{Source, Status};
 use crate::store::StoredRecord;
 use crate::store::corrections::CorrectionJob;
-use crate::store::web::{BrowseRow, Facets, VersionSummary};
+use crate::store::web::{BrowseRow, DocRecord, DocsStatuses, Facets, VersionSummary};
 use crate::web::Notice;
 use crate::web::auth::WebSession;
 use crate::web::diff::{DiffRow, body_rows, field_changes, link_text, list_changes};
+use crate::web::markdown;
 
 pub const STYLE: &str = r#"
 :root { color-scheme: light; }
@@ -94,6 +95,20 @@ article.job:first-of-type { border-top: 0; padding-top: 0; }
 .login { max-width: 320px; margin: 48px auto 0; }
 .login label { display: block; margin-bottom: 8px; }
 .login input { display: block; width: 100%; margin-top: 4px; }
+.switch { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 8px; }
+.switch a[aria-current] { color: #1d2025; font-weight: 600; }
+ul.index { list-style: none; margin: 0; padding: 0; columns: 3 260px; }
+ul.index li { padding: 1px 0; break-inside: avoid; }
+.contents { columns: 3 260px; margin: 0 0 12px; padding-left: 18px; }
+details.doc { border-top: 1px solid #eceef1; }
+details.doc > summary { cursor: pointer; padding: 4px 6px; }
+details.doc > summary:hover { background: #f4f6f8; }
+.doc-title { margin-right: 6px; overflow-wrap: anywhere; }
+.kind { display: inline-block; padding: 0 5px; border: 1px solid #d5d9df; border-radius: 2px; color: #5f6670; font-size: 12px; line-height: 16px; }
+.doc-body { padding: 2px 10px 8px 22px; }
+.md { overflow-wrap: anywhere; }
+.md pre { margin: 0 0 6px; padding: 6px 8px; background: #f6f7f9; border: 1px solid #eceef1; border-radius: 3px; white-space: pre-wrap; }
+.md ol { margin: 0 0 6px; padding-left: 22px; }
 @media (max-width: 1100px) { .detail { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 900px) { .fields label { grid-template-columns: minmax(0, 1fr); gap: 2px; } .fields .submit { padding-left: 0; } }
 "#;
@@ -107,6 +122,7 @@ fn status_span(status: Status) -> Markup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Records,
+    Docs,
     Consolidation,
 }
 
@@ -116,6 +132,7 @@ fn top_bar(session: &WebSession, section: Section) -> Markup {
             span class="brand" { "Context Knowledge" }
             nav {
                 a href="/records" aria-current=[(section == Section::Records).then_some("page")] { "Records" }
+                a href="/docs" aria-current=[(section == Section::Docs).then_some("page")] { "Docs" }
                 a href="/consolidation" aria-current=[(section == Section::Consolidation).then_some("page")] { "Consolidation" }
             }
             form method="post" action="/logout" {
@@ -129,6 +146,7 @@ fn top_bar(session: &WebSession, section: Section) -> Markup {
 fn crumbs(section: Section, rest: Markup) -> Markup {
     let (href, label) = match section {
         Section::Records => ("/records", "Records"),
+        Section::Docs => ("/docs", "Docs"),
         Section::Consolidation => ("/consolidation", "Consolidation"),
     };
 
@@ -262,6 +280,156 @@ fn count_text(count: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{count} {noun}s")
+    }
+}
+
+pub struct DocsIndexRepo {
+    pub name: String,
+    pub scope: String,
+    pub count: i64,
+}
+
+pub struct DocsIndexOwner {
+    pub label: String,
+    pub repos: Vec<DocsIndexRepo>,
+}
+
+/// One heading and the records under it, already in display order.
+pub struct DocsGroup<'a> {
+    pub label: &'a str,
+    pub records: Vec<&'a DocRecord>,
+}
+
+fn path_segments(scope: &str) -> String {
+    let mut out = String::new();
+    for byte in scope.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+
+    out
+}
+
+fn docs_url(path: &str, statuses: DocsStatuses) -> String {
+    match statuses.query_value() {
+        Some(with) => format!("{path}?with={with}"),
+        None => path.to_string(),
+    }
+}
+
+fn docs_switch(path: &str, current: DocsStatuses) -> Markup {
+    let choices = [
+        (DocsStatuses::Default, "Confirmed, unverified, conflict"),
+        (DocsStatuses::WithOutdated, "Also outdated"),
+        (DocsStatuses::WithArchived, "Also outdated and archived"),
+    ];
+
+    html! {
+        nav class="switch" aria-label="Statuses shown" {
+            @for (statuses, text) in choices {
+                a href=(docs_url(path, statuses)) aria-current=[(statuses == current).then_some("page")] { (text) }
+            }
+        }
+    }
+}
+
+pub fn docs_index(
+    global: Option<i64>,
+    owners: &[DocsIndexOwner],
+    statuses: DocsStatuses,
+) -> Markup {
+    html! {
+        h1 { "Docs" }
+        (docs_switch("/docs", statuses))
+        @if global.is_none() && owners.is_empty() {
+            p class="muted" { "No records with these statuses." }
+        }
+        @if let Some(count) = global {
+            section class="panel" {
+                ul class="index" {
+                    li {
+                        a href=(docs_url("/docs/global", statuses)) { "Global" }
+                        " " span class="count" { (count) }
+                    }
+                }
+            }
+        }
+        @for owner in owners {
+            section class="panel" {
+                h2 { (owner.label) }
+                ul class="index" {
+                    @for repo in &owner.repos {
+                        li {
+                            a href=(docs_url(&format!("/docs/{}", path_segments(&repo.scope)), statuses)) { (repo.name) }
+                            " " span class="count" { (repo.count) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn doc_record(record: &DocRecord) -> Markup {
+    html! {
+        details class="doc" {
+            summary {
+                span class="doc-title" { (record.title) }
+                span class="kind" { (record.kind) }
+                " "
+                (status_span(record.status))
+            }
+            div class="doc-body" {
+                div class="md" { (markdown::render(&record.body)) }
+                p { a href=(format!("/records/{}", record.id)) { "Open record" } }
+            }
+        }
+    }
+}
+
+pub fn docs_scope_page(
+    scope: &str,
+    groups: &[DocsGroup<'_>],
+    headings: bool,
+    statuses: DocsStatuses,
+) -> Markup {
+    let total: usize = groups.iter().map(|group| group.records.len()).sum();
+    let heading = if scope == "global" { "Global" } else { scope };
+
+    html! {
+        (crumbs(Section::Docs, html! { (heading) }))
+        h1 { (heading) }
+        (docs_switch(&format!("/docs/{}", path_segments(scope)), statuses))
+        @if total == 0 {
+            p class="muted" { "No records with these statuses." }
+        } @else {
+            p class="muted" { (count_text(total, "record")) }
+            @if headings {
+                ol class="contents" {
+                    @for (index, group) in groups.iter().enumerate() {
+                        li {
+                            a href=(format!("#topic-{}", index + 1)) { (group.label) }
+                            " " span class="count" { (group.records.len()) }
+                        }
+                    }
+                }
+            }
+            @for (index, group) in groups.iter().enumerate() {
+                section class="panel" {
+                    @if headings {
+                        h2 id=(format!("topic-{}", index + 1)) {
+                            (group.label) " " span class="count" { (group.records.len()) }
+                        }
+                    }
+                    @for record in &group.records {
+                        (doc_record(record))
+                    }
+                }
+            }
+        }
     }
 }
 
