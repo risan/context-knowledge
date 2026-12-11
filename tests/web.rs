@@ -2598,6 +2598,8 @@ fn docs_bad_inputs() {
     let web = logged_in(&server);
 
     assert_eq!(web.get("/docs?with=bogus").status, 400);
+    assert_eq!(web.get("/docs?with=").status, 200);
+    assert_eq!(web.get("/docs/global?with=").status, 200);
     assert_eq!(web.get("/docs/global?with=bogus").status, 400);
     assert_eq!(web.get("/docs/not%20a%20repo").status, 404);
     assert_eq!(web.get("/docs/GitHub.com/Acme/Api").status, 404);
