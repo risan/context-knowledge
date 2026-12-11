@@ -2653,12 +2653,18 @@ fn docs_topics_with_test_hash() {
     assert!(page.body.contains(r#"<h2 id="topic-"#), "{}", page.body);
     let sections: Vec<&str> = page.body.split(r#"<h2 id="topic-"#).skip(1).collect();
     let contents = between(&page.body, r#"<ol class="contents">"#, "</ol>");
-    assert_eq!(
-        contents.matches(r##"href="#topic-"##).count(),
-        sections.len(),
-        "{}",
-        page.body
-    );
+    let heading_ids = Regex::new(r#"<h2 id="(topic-\d+)">"#).unwrap();
+    let targets = Regex::new(r##"href="#(topic-\d+)""##).unwrap();
+    let headed: Vec<&str> = heading_ids
+        .captures_iter(&page.body)
+        .map(|captures| captures.get(1).unwrap().as_str())
+        .collect();
+    let linked: Vec<&str> = targets
+        .captures_iter(contents)
+        .map(|captures| captures.get(1).unwrap().as_str())
+        .collect();
+    assert_eq!(headed.len(), sections.len(), "{}", page.body);
+    assert_eq!(linked, headed, "{}", page.body);
     for section in &sections {
         let has_billing = billing.iter().any(|id| section.contains(id.as_str()));
         let has_worker = worker.iter().any(|id| section.contains(id.as_str()));
