@@ -609,8 +609,8 @@ must have an `origin` remote; its normalized URL is the repository identity.
 ck never fetches: a gather reads `origin/HEAD` as your last `git fetch` left
 it, so run `git remote set-head origin --auto` once if it is missing. A
 `ck worker` with only `[checks] repos` and no providers is valid: it runs the
-read-only gather steps and leaves the verify steps to a provider worker. At
-most 16 checkouts are listed; a check for a repository not listed waits.
+read-only gather steps and leaves the verify steps to a provider worker. Up to
+64 checkouts are listed; a check for a repository not listed waits.
 
 Defaults per kind:
 

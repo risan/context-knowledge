@@ -192,8 +192,9 @@ schedules                                 consolidation (daily), Markdown export
   `~/.local/share/ck/ck.db.pre-rescope`). A session-level rule ("all sessions
   sat in repo X") is wrong: `global` there was usually the model's own choice.
 - **Repo checks run** since 2026-12-11: `[checks] repos` in the client config
-  lists 16 checkouts (the limit), and `ck-worker.service` (`ck worker --follow`)
-  gathers. The first 250 checks: 45 supported, 57 contradicted, 148 unknown.
+  lists 42 checkouts (the limit is 64, raised from 16 that day), and
+  `ck-worker.service` (`ck worker --follow`) gathers. The first 250 checks:
+  45 supported, 57 contradicted, 148 unknown.
 - **Skipped sub-agent sessions** keep their turns forever (~239M chars).
 - Never done on real hardware: `ck search` p95 over the LAN on the server host
   (AC18), the owner's browser check over Tailscale, smoke runs with
