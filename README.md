@@ -60,6 +60,17 @@ The view lets the owner browse and search records (the same ranking as
 `ck search`), read a record's sources and links in both directions, compare any
 two versions, edit, confirm and restore, and mark lines as inaccurate.
 
+The Docs section reads the knowledge as documentation instead of one record
+per page. `/docs` lists `Global` first, then each repository under its owner,
+each with its record count. A scope page shows its records on one page, grouped
+into topics that the server derives from the records' search vectors (no
+provider call; a scope under 30 records has no headings, and with embeddings
+turned off the groups are the record kinds). Every record is one line that opens
+in place to its body, rendered as basic Markdown; raw HTML in a body is shown as
+text. By default confirmed, unverified and conflict records show; `?with=outdated`
+adds outdated ones and `?with=archived` adds archived too. Editing, confirming
+and marking lines stay on the record page, which each docs entry links to.
+
 A search that ran on keywords only shows one notice with the server's reason.
 While the embedding index is being built it also shows the indexed and pending
 counts that `ck status` prints; when the model answered the search there is no
