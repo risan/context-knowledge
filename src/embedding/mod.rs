@@ -587,6 +587,39 @@ mod tests {
         }
     }
 
+    fn upsert_change(id: &str, values: &[f32]) -> crate::embedding::index::IndexChange {
+        crate::embedding::index::IndexChange::Upsert {
+            id: id.to_string(),
+            scope: "global".to_string(),
+            status: crate::model::Status::Unverified,
+            valid_until: None,
+            embedding: Embedding::from_f32(values).unwrap(),
+        }
+    }
+
+    #[test]
+    fn vectors_for_reads_the_installed_index() {
+        let (embedder, _calls) = CountingEmbedder::new();
+        let semantic = Semantic::with_embedder(Arc::new(embedder));
+        let dims = semantic.embedder().unwrap().dims();
+        let mut values = vec![0.0_f32; dims];
+        values[0] = 1.0;
+        semantic.apply(&[upsert_change("known", &values)]);
+        let ids = ["known".to_string(), "unknown".to_string()];
+
+        for state in [EngineState::Ready, EngineState::Indexing] {
+            semantic.set_state(state);
+            let found = semantic.vectors_for(&ids);
+
+            assert_eq!(found.len(), 1);
+            assert!((found["known"][0] - 1.0).abs() <= 1.0 / 127.0);
+        }
+
+        let disabled = Semantic::new("none", EngineState::Disabled);
+
+        assert!(disabled.vectors_for(&ids).is_empty());
+    }
+
     #[test]
     fn another_model_misses() {
         let (embedder, calls) = CountingEmbedder::new();
@@ -1173,6 +1206,23 @@ impl Semantic {
         self.strict.store(true, std::sync::atomic::Ordering::SeqCst);
 
         StrictGuard { semantic: self }
+    }
+
+    /// The vectors the installed index holds for `ids`, in any engine state.
+    /// The read lock is released on return. Unknown ids are left out, and no
+    /// installed engine gives an empty map.
+    pub fn vectors_for(&self, ids: &[String]) -> std::collections::HashMap<String, Vec<f32>> {
+        let engine = self
+            .engine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(engine) = engine.as_ref() else {
+            return std::collections::HashMap::new();
+        };
+
+        ids.iter()
+            .filter_map(|id| Some((id.clone(), engine.index.vector(id)?)))
+            .collect()
     }
 
     pub fn apply(&self, changes: &[index::IndexChange]) {

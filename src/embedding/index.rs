@@ -107,6 +107,20 @@ impl VectorIndex {
         }
     }
 
+    /// One record's vector, dequantized (`value × scale`).
+    pub fn vector(&self, id: &str) -> Option<Vec<f32>> {
+        let slot = *self.slots.get(id)?;
+        let start = slot * self.dims;
+        let scale = self.scales[slot];
+
+        Some(
+            self.values[start..start + self.dims]
+                .iter()
+                .map(|value| f32::from(*value) * scale)
+                .collect(),
+        )
+    }
+
     pub fn len(&self) -> usize {
         self.ids.len()
     }
@@ -242,6 +256,28 @@ mod tests {
 
     fn all(_scope: &str, _status: Status, _until: Option<Timestamp>) -> bool {
         true
+    }
+
+    #[test]
+    fn vector_dequantizes_and_misses_unknown() {
+        let mut index = VectorIndex::new(3);
+        let original = [0.6_f32, -0.8, 0.0];
+        upsert(&mut index, "a", &original);
+        upsert(&mut index, "b", &[0.0, 0.0, 1.0]);
+
+        let found = index.vector("a").unwrap();
+
+        assert_eq!(found.len(), 3);
+        for (found, expected) in found.iter().zip(original) {
+            assert!(
+                (found - expected).abs() <= 1.0 / 127.0,
+                "{found} {expected}"
+            );
+        }
+        assert!(index.vector("missing").is_none());
+        index.remove("a");
+        assert!(index.vector("a").is_none());
+        assert!(index.vector("b").is_some());
     }
 
     #[test]
