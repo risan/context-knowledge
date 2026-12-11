@@ -2,6 +2,7 @@ pub mod actions;
 pub mod auth;
 pub mod consolidation;
 pub mod diff;
+pub mod docs;
 pub mod markdown;
 pub mod records;
 pub mod topics;
@@ -192,6 +193,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/records/{id}/restore", post(actions::restore))
         .route("/records/{id}/corrections", post(actions::mark))
         .route("/records/{id}/jobs/{job}/retry", post(actions::retry))
+        .route("/docs", get(docs::index))
+        .route("/docs/{*scope}", get(docs::scope_page))
         .route("/consolidation", get(consolidation::runs))
         .route("/consolidation/{run}", get(consolidation::run))
         .route(
