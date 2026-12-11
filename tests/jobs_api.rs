@@ -420,16 +420,32 @@ fn claim_accepts_repos_and_keeps_the_provider_rule() {
     );
     assert_eq!(status, 400);
 
-    let seventeen: Vec<String> = (0..17)
+    // Up to `MAX_CHECK_REPOS` checkouts may be offered; one more is refused.
+    let limit = ck::checks::MAX_CHECK_REPOS;
+    let allowed: Vec<String> = (0..limit)
         .map(|index| format!("github.com/acme/r{index}"))
         .collect();
     let (status, _) = server.api(
         "POST",
         "/api/v1/jobs/claim",
         Some(server.token()),
-        Some(json!({"providers": [], "repos": seventeen})),
+        Some(json!({"providers": [], "repos": allowed})),
     );
-    assert_eq!(status, 400);
+    assert_ne!(status, 400);
+    let over: Vec<String> = (0..=limit)
+        .map(|index| format!("github.com/acme/r{index}"))
+        .collect();
+    let (status, body) = server.api(
+        "POST",
+        "/api/v1/jobs/claim",
+        Some(server.token()),
+        Some(json!({"providers": [], "repos": over})),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.contains(&format!("at most {limit} repos are allowed")),
+        "{body}"
+    );
 }
 
 /// The latest extraction job of the session `native_id`.

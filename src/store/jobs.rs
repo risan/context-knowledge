@@ -255,6 +255,8 @@ pub(crate) fn transient_failure(error: &str) -> bool {
         "connection",
         "Peer disconnected",
         "HTTP 5",
+        // DeepSeek answers 503 then an empty body when it is overloaded.
+        "empty response",
     ]
     .iter()
     .any(|mark| error.contains(mark))

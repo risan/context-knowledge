@@ -180,8 +180,11 @@ pub async fn claim(
     if request.providers.is_empty() && request.repos.is_empty() {
         return Err(ApiError::invalid("1 to 16 providers are required"));
     }
-    if request.repos.len() > 16 {
-        return Err(ApiError::invalid("at most 16 repos are allowed"));
+    if request.repos.len() > crate::checks::MAX_CHECK_REPOS {
+        return Err(ApiError::invalid(format!(
+            "at most {} repos are allowed",
+            crate::checks::MAX_CHECK_REPOS
+        )));
     }
     let mut repo_names = HashSet::new();
     for repo in &request.repos {

@@ -1348,6 +1348,8 @@ fn a_dropped_connection_retries_the_run_but_a_bad_answer_waits_for_the_schedule(
     for (error, retries) in [
         ("provider deepseek: io: Peer disconnected", true),
         ("provider deepseek: timeout: global", true),
+        ("provider deepseek: HTTP 503: Service is too busy.", true),
+        ("provider deepseek: empty response", true),
         (
             "provider deepseek: model output is not a JSON object",
             false,

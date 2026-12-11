@@ -13,6 +13,10 @@ pub const LINE_CUT: usize = 300;
 pub const MAX_MATCHES: usize = 50;
 /// Matching lines taken from one file, so one file cannot fill the evidence.
 pub const FILE_MATCHES: usize = 5;
+/// Checkouts one worker may read. A check for a repository not listed waits, and
+/// every listed checkout is walked for each gathering step, so this is far below
+/// what a filesystem can hold.
+pub const MAX_CHECK_REPOS: usize = 64;
 pub const DIR_ENTRIES: usize = 50;
 pub const SCAN_BYTES: usize = 1 << 20;
 
@@ -324,8 +328,10 @@ fn check_identity(dir: &std::path::Path, deadline: std::time::Instant) -> Result
 }
 
 pub fn resolve_check_repos(dirs: &[std::path::PathBuf]) -> Result<Vec<CheckRepo>, String> {
-    if dirs.len() > 16 {
-        return Err("at most 16 check repositories are supported".to_string());
+    if dirs.len() > MAX_CHECK_REPOS {
+        return Err(format!(
+            "at most {MAX_CHECK_REPOS} check repositories are supported"
+        ));
     }
     let mut repos: Vec<CheckRepo> = Vec::new();
     for dir in dirs {
