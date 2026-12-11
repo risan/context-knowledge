@@ -55,6 +55,8 @@ struct LinkText {
 
 #[cfg(test)]
 mod tests {
+    use regex::Regex;
+
     use super::*;
 
     fn html(body: &str) -> String {
@@ -111,6 +113,20 @@ mod tests {
         assert!(!out.contains("<script"), "{out}");
         assert!(out.contains("<pre><code>code"), "{out}");
         assert!(out.contains("let x = 1;"), "{out}");
+    }
+
+    #[test]
+    fn the_only_body_derived_attribute_is_a_numeric_list_start() {
+        let out = html("2. two\n3. three\n\n```a\nb\n```\n\n# head\n\n> quote\n\n---");
+
+        assert!(out.contains("<ol start=\"2\">"), "{out}");
+        let without_start = out.replace("<ol start=\"2\">", "<ol>");
+        assert!(
+            !Regex::new(r"<[a-z0-9]+ [^>]*=")
+                .unwrap()
+                .is_match(&without_start),
+            "{out}"
+        );
     }
 
     #[test]
