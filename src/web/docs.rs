@@ -10,8 +10,8 @@ use serde::Deserialize;
 use crate::embedding::EngineState;
 use crate::model::Status;
 use crate::repo;
-use crate::server::{AppState, run_store};
-use crate::store::web::{DocRecord, DocsStatuses};
+use crate::server::{AppState, run_docs_read};
+use crate::store::web::{DocRecord, DocsStatuses, docs_records, docs_scopes, scope_has_records};
 use crate::web::auth::WebSession;
 use crate::web::topics::{self, SMALL_SCOPE, TopicCache, TopicInput};
 use crate::web::view::{DocsGroup, DocsIndexOwner, DocsIndexRepo};
@@ -71,7 +71,7 @@ pub async fn index(
     Query(query): Query<DocsQuery>,
 ) -> Result<Response, WebError> {
     let statuses = statuses_of(query)?;
-    let scopes = run_store(&state, move |store| store.docs_scopes(statuses))
+    let scopes = run_docs_read(&state, move |conn| docs_scopes(conn, statuses))
         .await
         .map_err(WebError::from)?;
     let (global, owners) = index_groups(scopes);
@@ -107,13 +107,12 @@ pub async fn scope_page(
     }
 
     let lookup = scope.clone();
-    let records = run_store(&state, move |store| {
-        let _snapshot = store.read_snapshot()?;
-        if !store.scope_has_records(&lookup)? {
+    let records = run_docs_read(&state, move |conn| {
+        if !scope_has_records(conn, &lookup)? {
             return Ok(None);
         }
 
-        Ok(Some(store.docs_records(&lookup, statuses)?))
+        Ok(Some(docs_records(conn, &lookup, statuses)?))
     })
     .await
     .map_err(WebError::from)?
@@ -277,7 +276,16 @@ fn kind_groups(records: &[DocRecord]) -> Vec<(String, Vec<usize>)> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use jiff::SignedDuration;
+
     use super::*;
+    use crate::model::{Action, Change, RecordContent, RecordState};
+    use crate::server::{run_store, test_state};
+    use crate::store::Store;
+    use crate::store::reader::DocsReader;
 
     #[test]
     fn index_groups_by_owner_in_name_order() {
@@ -302,5 +310,159 @@ mod tests {
             .map(|repo| repo.name.as_str())
             .collect();
         assert_eq!(names, vec!["api", "web"]);
+    }
+
+    fn global_record(title: &str) -> RecordState {
+        RecordState::new_from_client(
+            RecordContent {
+                kind: "fact".to_string(),
+                title: title.to_string(),
+                body: "a body".to_string(),
+                aliases: Vec::new(),
+                scope: "global".to_string(),
+                valid_from: None,
+                valid_until: None,
+            },
+            "dev",
+            crate::model::now(),
+        )
+    }
+
+    fn add_change() -> Change {
+        Change {
+            action: Action::Add,
+            device: Some("dev".to_string()),
+            restored_from: None,
+        }
+    }
+
+    /// Holds the shared store lock on its own thread until released or dropped,
+    /// so a failing assertion cannot leave the lock held.
+    struct LockHolder {
+        release: Option<mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LockHolder {
+        fn hold(state: &AppState) -> LockHolder {
+            let store = Arc::clone(&state.store);
+            let (held, locked) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let _guard = store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                held.send(()).unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(30));
+            });
+            locked.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            LockHolder {
+                release: Some(release),
+                thread: Some(thread),
+            }
+        }
+
+        fn release(&mut self) {
+            drop(self.release.take());
+            if let Some(thread) = self.thread.take() {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    impl Drop for LockHolder {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    async fn get(address: std::net::SocketAddr, path: &str, cookie: &str) -> (u16, String, String) {
+        let url = format!("http://{address}{path}");
+        let cookie = format!("ck_session={cookie}");
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .build()
+            .into();
+
+        tokio::task::spawn_blocking(move || {
+            let mut response = agent
+                .get(&url)
+                .header("Cookie", &cookie)
+                .call()
+                .unwrap_or_else(|error| panic!("GET {url}: {error}"));
+            let status = response.status().as_u16();
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = response.body_mut().read_to_string().unwrap();
+
+            (status, location, body)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn docs_pages_answer_while_the_store_lock_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ck.db");
+        let mut store = Store::open(&path).unwrap();
+        store.set_owner_password_hash("$argon2id$first").unwrap();
+        let digest = store.owner_digest().unwrap().unwrap();
+        let token = "ck_docs_lock_test";
+        let now = crate::model::now();
+        store
+            .create_web_session(
+                &crate::ids::token_hash(token),
+                &digest,
+                now,
+                now + SignedDuration::from_secs(3600),
+            )
+            .unwrap();
+        store
+            .create_record(global_record("held record"), &add_change())
+            .unwrap();
+        let mut state = test_state(store);
+        state.docs_reader = Some(Arc::new(DocsReader::open(&path).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = crate::server::router(state.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut holder = LockHolder::hold(&state);
+        let (status, _, _) = get(address, "/docs", token).await;
+        assert_eq!(status, 200);
+        let (status, _, page) = get(address, "/docs/global", token).await;
+        assert_eq!(status, 200);
+        assert!(page.contains("held record"), "{page}");
+        holder.release();
+
+        run_store(&state, |store| {
+            store.create_record(global_record("later record"), &add_change())
+        })
+        .await
+        .unwrap();
+        let (_, _, page) = get(address, "/docs/global", token).await;
+        assert!(page.contains("later record"), "{page}");
+
+        run_store(&state, |store| {
+            store.set_owner_password_hash("$argon2id$second")
+        })
+        .await
+        .unwrap();
+        for url in ["/docs", "/docs/global"] {
+            let (status, location, _) = get(address, url, token).await;
+            assert_eq!(status, 303, "{url}");
+            assert_eq!(location, "/login", "{url}");
+        }
     }
 }

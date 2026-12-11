@@ -4,7 +4,9 @@
 //!   sqlite3 <live db> ".backup <copy>"
 //!   CK_DOCS_DB=<copy> cargo test --release --test docs_timing -- --ignored --nocapture
 //!
-//! It only ever opens the copy it is given.
+//! It only ever opens the copy it is given. Docs reads go through `DocsReader`,
+//! the read-only connection the server's docs pages use; the `Store` only
+//! loads the vectors and makes the edit.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +16,8 @@ use ck::embedding::index::IndexChange;
 use ck::embedding::{Embedder, Embedding, Semantic, VectorIndex};
 use ck::model::{Action, Change};
 use ck::store::Store;
-use ck::store::web::{DocRecord, DocsStatuses};
+use ck::store::reader::DocsReader;
+use ck::store::web::{DocRecord, DocsStatuses, docs_records, docs_scopes};
 use ck::web::auth::WebSession;
 use ck::web::docs::{Grouping, scope_html};
 use ck::web::topics::TopicCache;
@@ -58,7 +61,7 @@ impl Load {
 }
 
 fn load(
-    store: &Store,
+    reader: &DocsReader,
     semantic: &Semantic,
     cache: &TopicCache,
     scope: &str,
@@ -70,7 +73,9 @@ fn load(
         csrf: "timing".to_string(),
     };
     let started = Instant::now();
-    let records: Vec<DocRecord> = store.docs_records(scope, DocsStatuses::Default).unwrap();
+    let records: Vec<DocRecord> = reader
+        .read(|conn| docs_records(conn, scope, DocsStatuses::Default))
+        .unwrap();
     let records_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let started = Instant::now();
@@ -160,7 +165,10 @@ fn docs_pages_load_fast_on_a_copy() {
         index,
     );
 
-    let scopes = store.docs_scopes(DocsStatuses::Default).unwrap();
+    let reader = DocsReader::open(std::path::Path::new(&path)).expect("cannot open the reader");
+    let scopes = reader
+        .read(|conn| docs_scopes(conn, DocsStatuses::Default))
+        .unwrap();
     let largest = scopes
         .iter()
         .filter(|(scope, _)| scope != "global")
@@ -173,9 +181,9 @@ fn docs_pages_load_fast_on_a_copy() {
     for scope in ["global", largest.as_str()] {
         let cache = TopicCache::default();
         let mut loads = Vec::new();
-        loads.push(load(&store, &semantic, &cache, scope, &model, "cold"));
+        loads.push(load(&reader, &semantic, &cache, scope, &model, "cold"));
         loads.push(load(
-            &store,
+            &reader,
             &semantic,
             &cache,
             scope,
@@ -183,7 +191,9 @@ fn docs_pages_load_fast_on_a_copy() {
             "warm (repeat)",
         ));
 
-        let records = store.docs_records(scope, DocsStatuses::Default).unwrap();
+        let records = reader
+            .read(|conn| docs_records(conn, scope, DocsStatuses::Default))
+            .unwrap();
         let target = records.first().expect("the scope has no records");
         let head = store.get_record(&target.id).unwrap().unwrap();
         let mut state = head.state.clone();
@@ -201,7 +211,7 @@ fn docs_pages_load_fast_on_a_copy() {
             )
             .unwrap();
         loads.push(load(
-            &store,
+            &reader,
             &semantic,
             &cache,
             scope,
@@ -222,7 +232,7 @@ fn docs_pages_load_fast_on_a_copy() {
             embedding: Embedding::from_f32(&vector).unwrap(),
         }]);
         loads.push(load(
-            &store,
+            &reader,
             &semantic,
             &cache,
             scope,
@@ -230,7 +240,7 @@ fn docs_pages_load_fast_on_a_copy() {
             "first after new vector",
         ));
         loads.push(load(
-            &store,
+            &reader,
             &semantic,
             &cache,
             scope,

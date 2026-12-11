@@ -193,8 +193,6 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/records/{id}/restore", post(actions::restore))
         .route("/records/{id}/corrections", post(actions::mark))
         .route("/records/{id}/jobs/{job}/retry", post(actions::retry))
-        .route("/docs", get(docs::index))
-        .route("/docs/{*scope}", get(docs::scope_page))
         .route("/consolidation", get(consolidation::runs))
         .route("/consolidation/{run}", get(consolidation::run))
         .route(
@@ -210,6 +208,16 @@ pub fn router(state: AppState) -> Router<AppState> {
             auth::require_session,
         ));
 
+    // The docs routes read their session on the docs reader, not the shared
+    // store lock; every other route keeps the store lane.
+    let docs = Router::new()
+        .route("/docs", get(docs::index))
+        .route("/docs/{*scope}", get(docs::scope_page))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_docs_session,
+        ));
+
     Router::new()
         .route("/login", get(auth::login_page))
         .route(
@@ -217,5 +225,6 @@ pub fn router(state: AppState) -> Router<AppState> {
             post(auth::login).layer(DefaultBodyLimit::max(LOGIN_LIMIT)),
         )
         .merge(protected)
+        .merge(docs)
         .layer(axum::middleware::from_fn(security_headers))
 }

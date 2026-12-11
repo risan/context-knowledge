@@ -6,6 +6,7 @@ pub mod jobs;
 pub mod owner;
 pub mod pause;
 pub mod portable;
+pub mod reader;
 pub mod records;
 pub mod repo_checks;
 pub mod rescope;
