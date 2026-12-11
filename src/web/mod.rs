@@ -2,6 +2,7 @@ pub mod actions;
 pub mod auth;
 pub mod consolidation;
 pub mod diff;
+pub mod markdown;
 pub mod records;
 pub mod view;
 
