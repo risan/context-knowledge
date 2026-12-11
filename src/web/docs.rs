@@ -209,6 +209,7 @@ pub fn scope_html(
                 records.iter().map(|record| {
                     (
                         record.id.as_str(),
+                        record.title.as_str(),
                         record.version,
                         vectors.get(&record.id).map(Vec::as_slice),
                     )

@@ -438,17 +438,21 @@ fn label_groups(groups: &[Vec<usize>], words: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Changes whenever a topic input does: the model, the records, their
-/// versions, and the vector values themselves. An edit leaves the old vector in
-/// the index until the worker re-embeds, so only the bytes show the swap.
+/// Changes whenever a topic input does: the model, the records, their titles
+/// (the labels are built from them), their versions, and the vector values
+/// themselves. An edit leaves the old vector in the index until the worker
+/// re-embeds, so only the bytes show the swap. A replacing import keeps ids and
+/// versions, so only the title shows a change there.
 pub fn fingerprint<'a>(
     model: &str,
-    items: impl IntoIterator<Item = (&'a str, i64, Option<&'a [f32]>)>,
+    items: impl IntoIterator<Item = (&'a str, &'a str, i64, Option<&'a [f32]>)>,
 ) -> Fingerprint {
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
-    for (id, version, vector) in items {
+    for (id, title, version, vector) in items {
         hasher.update(id.as_bytes());
+        hasher.update(title.len().to_le_bytes());
+        hasher.update(title.as_bytes());
         hasher.update(version.to_le_bytes());
         match vector {
             Some(values) => {
@@ -740,33 +744,43 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_tracks_versions_and_vectors() {
+    fn fingerprint_tracks_titles_versions_and_vectors() {
         let first = [1.0_f32, 2.0];
         let second = [1.0_f32, 2.5];
-        let base = fingerprint("m", [("a", 1, Some(&first[..])), ("b", 1, None)]);
+        let base = fingerprint("m", [("a", "t", 1, Some(&first[..])), ("b", "t", 1, None)]);
 
         assert_eq!(
             base,
-            fingerprint("m", [("a", 1, Some(&first[..])), ("b", 1, None)])
+            fingerprint("m", [("a", "t", 1, Some(&first[..])), ("b", "t", 1, None)])
         );
         assert_ne!(
             base,
-            fingerprint("m", [("a", 2, Some(&first[..])), ("b", 1, None)])
+            fingerprint("m", [("a", "t", 2, Some(&first[..])), ("b", "t", 1, None)])
         );
         assert_ne!(
             base,
             fingerprint(
                 "m",
-                [("a", 1, Some(&first[..])), ("b", 1, Some(&first[..]))]
+                [
+                    ("a", "t", 1, Some(&first[..])),
+                    ("b", "t", 1, Some(&first[..]))
+                ]
             )
         );
         assert_ne!(
             base,
-            fingerprint("m", [("a", 1, Some(&second[..])), ("b", 1, None)])
+            fingerprint("m", [("a", "t", 1, Some(&second[..])), ("b", "t", 1, None)])
         );
         assert_ne!(
             base,
-            fingerprint("n", [("a", 1, Some(&first[..])), ("b", 1, None)])
+            fingerprint("n", [("a", "t", 1, Some(&first[..])), ("b", "t", 1, None)])
+        );
+        assert_ne!(
+            base,
+            fingerprint(
+                "m",
+                [("a", "other", 1, Some(&first[..])), ("b", "t", 1, None)]
+            )
         );
     }
 
