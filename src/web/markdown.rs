@@ -1,9 +1,10 @@
 use maud::{Markup, PreEscaped};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd, html};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd, html};
 
 /// Renders a record body as basic Markdown. Raw HTML becomes text, links lose
-/// their markup, and images become their alt text, so the output never holds a
-/// tag, attribute or URL that the body itself wrote.
+/// their markup, images become their alt text, and a code fence loses its
+/// language, so the output never holds a tag, attribute or URL that the body
+/// itself wrote.
 pub fn render(body: &str) -> Markup {
     let mut events = Vec::new();
     let mut link: Option<LinkText> = None;
@@ -26,6 +27,10 @@ pub fn render(body: &str) -> Markup {
                 }
             }
             Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => {}
+            // The info string would become a `class` attribute; drop it.
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                events.push(Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)));
+            }
             other => {
                 if let Some(open) = link.as_mut()
                     && let Event::Text(text) | Event::Code(text) = &other
@@ -95,6 +100,17 @@ mod tests {
         assert!(out.contains("t (javascript:alert(1))"), "{out}");
         assert!(out.contains("alt"), "{out}");
         assert!(out.contains("http://x.y"), "{out}");
+    }
+
+    #[test]
+    fn fence_info_string_never_reaches_an_attribute() {
+        let out =
+            html("```\"><script>alert(1)</script> rust\ncode\n```\n\n```rust\nlet x = 1;\n```");
+
+        assert!(!out.contains("class="), "{out}");
+        assert!(!out.contains("<script"), "{out}");
+        assert!(out.contains("<pre><code>code"), "{out}");
+        assert!(out.contains("let x = 1;"), "{out}");
     }
 
     #[test]
