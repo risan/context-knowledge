@@ -69,7 +69,7 @@ Already in your CLAUDE.md, so left out: worktrees, `sol` reviews, model tiers, d
 ### A6. People
 42. Sasi is VP Technology. He codes, owns the tailnet, and routes portal issues to FrogSlayer. `dev@jbwarranties.com` is his personal top-level admin account, not a shared one. <!-- szk2q3y5fr 7fpz938q6s 80y7ypkch5 f4g8k38dg9 -->
 43. The DeepSeek API key is on Sasi's account. I cannot see its dashboard or balance. <!-- z5d19y5d0x -->
-44. Write docs and reports for Sasi in plain, short, bulleted English. He follows them literally. <!-- p4ea71ekhz nyh735rqmt 789a6ecbkd xnrmskaq87 zgnvsj6nq5 jgpnh2m119 fq2ew33z1v a6xmw6kn9y -->
+44. Write docs and reports for Sasi in plain, short, bulleted English. <!-- p4ea71ekhz nyh735rqmt 789a6ecbkd xnrmskaq87 zgnvsj6nq5 jgpnh2m119 fq2ew33z1v a6xmw6kn9y -->
 45. Write PR text in plain ASCII, with short active sentences, about this PR's changes only. <!-- ekkvt2am53 m1tfa20vqn -->
 46. A third party runs the HubSpot sync, not us. Missing deals are their gap. <!-- tvrf3yp76x -->
 

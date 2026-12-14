@@ -31,8 +31,8 @@
 
 ## People and process
 
-- Write docs and reports for Sasi in plain English, short and bulleted; he follows them literally. — ids: p4ea71ekhz, nyh735rqmt, 789a6ecbkd, xnrmskaq87, zgnvsj6nq5, jgpnh2m119, fq2ew33z1v, a6xmw6kn9y — scope: global — why kept: ESL manager, repeated rework
-- Write PR text in plain ASCII, short active sentences, only this PR's changes. — ids: ekkvt2am53, m1tfa20vqn — scope: global — why kept: audience is ESL, repeats every PR
+- Write docs and reports for Sasi in plain English, short and bulleted.  — ids: p4ea71ekhz, nyh735rqmt, 789a6ecbkd, xnrmskaq87, zgnvsj6nq5, jgpnh2m119, fq2ew33z1v, a6xmw6kn9y — scope: global — why kept: repeated rework
+- Write PR text in plain ASCII, short active sentences, only this PR's changes. — ids: ekkvt2am53, m1tfa20vqn — scope: global — why kept: repeats every PR
 - Review rounds are read-only; lead with GO/NO-GO, then Blocker/Major/Minor findings with file:line and a fix. — ids: bkay602h6a, njbe45p9cj, 6zgevthc3r, 6g8hpzc5ct, x2964wvkh5, xyqkab5pmm, ptst8yhhm9, 87h5yvkwe2, d1tg1q5zhm, 084w7pw02z, f50hwt8x6j, tgj49drbeq, 2m2z7w1159, bzwd5m5ahb, pbw35b69x1, 8a1z1t1hs7, sqhcq045z7, 88msqsm1q9, 6gg492cd5c, kny2aktsdt, c428n565n8 — scope: global — why kept: format the owner keeps restating
 - When I say just get it done, skip the brief/spec/plan workflow skills. — ids: tzhxhb21mx, mrh5675dst, 1r8b4q39mk, asqx1ytt4h, r7jhbpef84 — scope: global — why kept: speed request, repeated
 - Fix the root cause instead of shipping a branch with an open finding. — ids: 4pkns3vsh4, ejwww6ne40 — scope: global — why kept: owner rejects half-baked ships
